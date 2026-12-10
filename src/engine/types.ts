@@ -264,18 +264,4 @@ export interface WorkspaceSnapshot {
   redactionPolicy: RedactionPolicy;
 }
 
-export type NavSectionId =
-  | 'overview'
-  | 'projects'
-  | 'behaviour-map'
-  | 'workflows'
-  | 'runtime-explorer'
-  | 'scenarios'
-  | 'reality-replay'
-  | 'contracts'
-  | 'comparisons'
-  | 'regressions'
-  | 'integrations'
-  | 'agent-connections'
-  | 'execution-history'
-  | 'settings';
+export type NavSectionId = 'connect' | 'projects' | 'tokens' | 'tools';

@@ -185,6 +185,39 @@ pub fn confine_path(base_dir: &Path, candidate: &Path) -> Result<PathBuf, Domain
     Ok(normalized)
 }
 
+/// Returns true if a file path points to a credential, environment secret, or private key file
+/// that autonomous workspace discovery must never read or expose to an AI harness.
+pub fn is_secret_file_path(path: &Path) -> bool {
+    let file_name = path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+
+    if file_name == ".env"
+        || (file_name.starts_with(".env.") && !file_name.ends_with(".example") && !file_name.ends_with(".sample"))
+        || file_name == ".npmrc"
+        || file_name == ".netrc"
+        || file_name == ".pypirc"
+        || file_name == "id_rsa"
+        || file_name == "id_ed25519"
+        || file_name == "credentials.json"
+        || file_name == "secrets.yaml"
+        || file_name == "secrets.yml"
+        || file_name.ends_with(".pem")
+        || file_name.ends_with(".key")
+        || file_name.ends_with(".p12")
+        || file_name.ends_with(".pfx")
+    {
+        return true;
+    }
+
+    path.components().any(|c| {
+        let s = c.as_os_str().to_string_lossy().to_ascii_lowercase();
+        s == ".ssh" || s == ".aws" || s == ".gnupg"
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

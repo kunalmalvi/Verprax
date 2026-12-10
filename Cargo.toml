@@ -3,20 +3,16 @@ resolver = "3"
 members = [
     "crates/brand",
     "crates/domain",
+    "crates/security",
+    "crates/workspace",
     "crates/telemetry",
     "crates/intelligence",
     "crates/database",
-    "crates/security",
-    "apps/api",
     "apps/mcp-server",
-    "apps/cli",
-    "apps/worker",
-    "apps/web",
-    "apps/sample-system",
 ]
 
 [workspace.package]
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
 rust-version = "1.88"
 license = "Apache-2.0"
@@ -39,37 +35,24 @@ tracing-subscriber = { version = "0.3", features = ["env-filter", "json"] }
 regex = "1.11"
 sha2 = "0.10"
 hex = "0.4"
-argon2 = "0.5"
 url = "2.5"
+dirs = "6.0"
 
-# HTTP, gRPC, OpenAPI
-axum = { version = "0.8", features = ["macros", "ws"] }
+# Optional HTTP transport & allowlisted scenario adapter
+axum = { version = "0.8", features = ["macros"] }
 tower = "0.5"
-tower-http = { version = "0.6", features = ["cors", "trace", "compression-gzip", "limit"] }
+tower-http = { version = "0.6", features = ["cors", "trace", "limit"] }
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
-tonic = "0.13"
-utoipa = { version = "5.3", features = ["axum_extras", "chrono", "uuid"] }
 
-# Database & Storage
-sqlx = { version = "0.8", features = ["runtime-tokio-rustls", "postgres", "uuid", "chrono", "json", "migrate"] }
-object_store = "0.12"
+# Local-first embedded SQLite storage (zero external DB server)
+sqlx = { version = "0.8", features = ["runtime-tokio-rustls", "sqlite", "uuid", "chrono", "json", "migrate"] }
 
-# MCP Official Rust SDK
-rmcp = { version = "3.13", features = ["server", "macros", "transport-io", "transport-streamable-http-server"] }
+# Official Rust MCP SDK
+rmcp = { version = "0.3", features = ["server", "macros", "transport-io", "transport-streamable-http-server"] }
 schemars = "1.0"
 
-# CLI
+# Minimal CLI for install / doctor / version / serve
 clap = { version = "4.5", features = ["derive", "env"] }
-clap_complete = "4.5"
-
-# Full-stack Rust Web UI (Leptos)
-leptos = { version = "0.8" }
-leptos_axum = { version = "0.8" }
-leptos_router = { version = "0.8" }
-
-# OpenTelemetry
-opentelemetry = "0.29"
-opentelemetry_sdk = { version = "0.29", features = ["rt-tokio"] }
 
 # Testing
 proptest = "1.6"
@@ -77,7 +60,8 @@ proptest = "1.6"
 # Internal Workspace Crates
 verprax-brand = { path = "crates/brand" }
 verprax-domain = { path = "crates/domain" }
+verprax-security = { path = "crates/security" }
+verprax-workspace = { path = "crates/workspace" }
 verprax-telemetry = { path = "crates/telemetry" }
 verprax-intelligence = { path = "crates/intelligence" }
 verprax-database = { path = "crates/database" }
-verprax-security = { path = "crates/security" }

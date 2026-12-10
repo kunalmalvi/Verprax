@@ -282,6 +282,243 @@ export class VerpraxApiClient {
       body: JSON.stringify(body),
     });
   }
+
+  async getMcpDiscovery(): Promise<Record<string, unknown>> {
+    const res = await fetch('/.well-known/mcp.json');
+    if (!res.ok) {
+      throw new ApiError(res.status, 'discovery_failed', `Discovery failed (${res.status})`);
+    }
+    return (await res.json()) as Record<string, unknown>;
+  }
+
+  async runMcpHandshake(): Promise<McpHandshakeReport> {
+    const steps: McpHandshakeStep[] = [];
+    const authHeader: Record<string, string> = this.token
+      ? { Authorization: `Bearer ${this.token}` }
+      : {};
+
+    let sessionId: string | null = null;
+    let negotiatedVersion = '2025-06-18';
+    let toolCount = 0;
+    let templateCount = 0;
+    let promptCount = 0;
+
+    const runStep = async (
+      name: string,
+      method: string,
+      fn: () => Promise<{ ok: boolean; httpStatus: number; detail: string }>,
+    ) => {
+      const start = performance.now();
+      try {
+        const res = await fn();
+        steps.push({
+          name,
+          method,
+          ok: res.ok,
+          httpStatus: res.httpStatus,
+          latencyMs: Math.max(1, Math.round(performance.now() - start)),
+          detail: res.detail,
+        });
+      } catch (err) {
+        steps.push({
+          name,
+          method,
+          ok: false,
+          httpStatus: 0,
+          latencyMs: Math.max(1, Math.round(performance.now() - start)),
+          detail: err instanceof Error ? err.message : 'Network error',
+        });
+      }
+    };
+
+    // 1. initialize
+    await runStep('Protocol Handshake', 'POST /mcp (initialize)', async () => {
+      const res = await fetch('/mcp', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Accept: 'application/json, text/event-stream',
+          ...authHeader,
+        },
+        body: JSON.stringify({
+          jsonrpc: '2.0',
+          id: 1,
+          method: 'initialize',
+          params: {
+            protocolVersion: '2025-06-18',
+            capabilities: {},
+            clientInfo: { name: 'verprax-harness-check', version: '1.0.0' },
+          },
+        }),
+      });
+      sessionId = res.headers.get('mcp-session-id');
+      const data = (await res.json()) as {
+        result?: { protocolVersion?: string; serverInfo?: { name?: string; version?: string } };
+        error?: { message?: string };
+      };
+      if (data.result?.protocolVersion) {
+        negotiatedVersion = data.result.protocolVersion;
+      }
+      const ok = res.ok && Boolean(sessionId) && Boolean(data.result?.protocolVersion);
+      return {
+        ok,
+        httpStatus: res.status,
+        detail: ok
+          ? `Negotiated ${negotiatedVersion} · session ${sessionId?.slice(0, 14)}…`
+          : data.error?.message ?? 'Missing session or protocol version',
+      };
+    });
+
+    const sessionHeaders: Record<string, string> = {
+      'Content-Type': 'application/json',
+      Accept: 'application/json, text/event-stream',
+      'MCP-Protocol-Version': negotiatedVersion,
+      ...authHeader,
+    };
+    if (sessionId) {
+      sessionHeaders['Mcp-Session-Id'] = sessionId;
+    }
+
+    // 2. notifications/initialized -> must return 202 Accepted with empty body
+    await runStep('Client Initialized Notification', 'POST /mcp (notifications/initialized)', async () => {
+      const res = await fetch('/mcp', {
+        method: 'POST',
+        headers: sessionHeaders,
+        body: JSON.stringify({ jsonrpc: '2.0', method: 'notifications/initialized' }),
+      });
+      const text = await res.text();
+      const ok = res.status === 202 && text.length === 0;
+      return {
+        ok,
+        httpStatus: res.status,
+        detail: ok ? 'HTTP 202 Accepted (empty body per Streamable HTTP spec)' : `Unexpected status ${res.status}`,
+      };
+    });
+
+    // 3. ping
+    await runStep('Liveness Ping', 'POST /mcp (ping)', async () => {
+      const res = await fetch('/mcp', {
+        method: 'POST',
+        headers: sessionHeaders,
+        body: JSON.stringify({ jsonrpc: '2.0', id: 2, method: 'ping' }),
+      });
+      const data = (await res.json()) as { result?: Record<string, unknown>; error?: { message?: string } };
+      const ok = res.ok && Boolean(data.result) && !data.error;
+      return {
+        ok,
+        httpStatus: res.status,
+        detail: ok ? 'Pong received with active Mcp-Session-Id' : data.error?.message ?? 'Ping failed',
+      };
+    });
+
+    // 4. tools/list
+    await runStep('Tool Schema & Annotations', 'POST /mcp (tools/list)', async () => {
+      const res = await fetch('/mcp', {
+        method: 'POST',
+        headers: sessionHeaders,
+        body: JSON.stringify({ jsonrpc: '2.0', id: 3, method: 'tools/list' }),
+      });
+      const data = (await res.json()) as {
+        result?: {
+          tools?: Array<{
+            name: string;
+            inputSchema?: { additionalProperties?: boolean };
+            annotations?: { readOnlyHint?: boolean };
+          }>;
+        };
+      };
+      const tools = data.result?.tools ?? [];
+      toolCount = tools.length;
+      const strictCount = tools.filter(
+        (t) => t.inputSchema?.additionalProperties === false && t.annotations !== undefined,
+      ).length;
+      const ok = res.ok && toolCount > 0 && strictCount === toolCount;
+      return {
+        ok,
+        httpStatus: res.status,
+        detail: `${toolCount} tools exposed (${strictCount}/${toolCount} strict schemas + annotations)`,
+      };
+    });
+
+    // 5. resources/templates/list
+    await runStep('Resource Templates', 'POST /mcp (resources/templates/list)', async () => {
+      const res = await fetch('/mcp', {
+        method: 'POST',
+        headers: sessionHeaders,
+        body: JSON.stringify({ jsonrpc: '2.0', id: 4, method: 'resources/templates/list' }),
+      });
+      const data = (await res.json()) as {
+        result?: { resourceTemplates?: Array<{ uriTemplate: string }> };
+      };
+      templateCount = data.result?.resourceTemplates?.length ?? 0;
+      const ok = res.ok && templateCount > 0;
+      return {
+        ok,
+        httpStatus: res.status,
+        detail: `${templateCount} verprax:// URI templates ready`,
+      };
+    });
+
+    // 6. prompts/list
+    await runStep('Workflow Prompts', 'POST /mcp (prompts/list)', async () => {
+      const res = await fetch('/mcp', {
+        method: 'POST',
+        headers: sessionHeaders,
+        body: JSON.stringify({ jsonrpc: '2.0', id: 5, method: 'prompts/list' }),
+      });
+      const data = (await res.json()) as { result?: { prompts?: Array<{ name: string }> } };
+      promptCount = data.result?.prompts?.length ?? 0;
+      const ok = res.ok && promptCount > 0;
+      return {
+        ok,
+        httpStatus: res.status,
+        detail: `${promptCount} structured investigation prompts available`,
+      };
+    });
+
+    // 7. DELETE /mcp session teardown
+    await runStep('Session Teardown', 'DELETE /mcp', async () => {
+      const res = await fetch('/mcp', {
+        method: 'DELETE',
+        headers: sessionHeaders,
+      });
+      const ok = res.status === 204;
+      return {
+        ok,
+        httpStatus: res.status,
+        detail: ok ? 'HTTP 204 No Content · session cleanly revoked' : `Unexpected status ${res.status}`,
+      };
+    });
+
+    return {
+      passed: steps.every((s) => s.ok),
+      protocolVersion: negotiatedVersion,
+      toolCount,
+      templateCount,
+      promptCount,
+      checkedAt: new Date().toISOString(),
+      steps,
+    };
+  }
+}
+
+export interface McpHandshakeStep {
+  name: string;
+  method: string;
+  ok: boolean;
+  httpStatus: number;
+  latencyMs: number;
+  detail: string;
+}
+
+export interface McpHandshakeReport {
+  passed: boolean;
+  protocolVersion: string;
+  toolCount: number;
+  templateCount: number;
+  promptCount: number;
+  checkedAt: string;
+  steps: McpHandshakeStep[];
 }
 
 export const apiClient = new VerpraxApiClient();

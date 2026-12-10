@@ -13,7 +13,12 @@ import {
 } from './server/auth';
 import { VerpraxDatabase, type StoredScenario } from './server/db';
 import { executeRealHttpReplay, executeRealHttpScenario } from './server/executor';
-import { handleMcpJsonRpc } from './server/mcp';
+import {
+  DEFAULT_MCP_PROTOCOL_VERSION,
+  handleMcpHttpRequest,
+  McpSessionStore,
+  SUPPORTED_MCP_PROTOCOL_VERSIONS,
+} from './server/mcp';
 import { parseAndRedactTelemetryPayload } from './server/otlp';
 import type { EnvironmentKind, RedactionPolicy, ScenarioCategory } from './src/engine/types';
 import {
@@ -662,10 +667,206 @@ export function createApp(dbPath?: string) {
     res.json({ auditLogs: db.listAuditLogs(200) });
   });
 
-  // Real Standard MCP Streamable HTTP Endpoint (JSON-RPC 2.0)
-  app.post('/mcp', requireAuth, async (req: AuthedRequest, res) => {
-    const response = await handleMcpJsonRpc(db, req.principal!, req.body);
-    res.json(response);
+  // Public MCP discovery manifest (no secrets)
+  app.get('/.well-known/mcp.json', (req, res) => {
+    const proto = String(req.headers['x-forwarded-proto'] ?? req.protocol ?? 'http').split(',')[0].trim();
+    const host = String(req.headers['x-forwarded-host'] ?? req.headers.host ?? '127.0.0.1:3000').split(',')[0].trim();
+    res.json({
+      name: 'verprax-mcp-server',
+      version: '0.2.0',
+      mode: 'headless_local_first',
+      primaryTransport: 'stdio',
+      serverInstructionsSupported: true,
+      zeroLoginLocalStdio: true,
+      description: 'Universal Autonomous Runtime Behaviour Intelligence MCP Server for AI coding harnesses.',
+      protocolVersions: SUPPORTED_MCP_PROTOCOL_VERSIONS,
+      transports: {
+        stdio: {
+          command: 'verprax',
+          args: ['serve', '--transport', 'stdio'],
+          nodeDevCommand: 'npm',
+          nodeDevArgs: ['run', '--silent', 'mcp:stdio'],
+        },
+        streamableHttp: {
+          endpoint: `${proto}://${host}/mcp`,
+          methods: ['POST', 'GET', 'DELETE'],
+          auth: { type: 'bearer_optional_local', header: 'Authorization' },
+        },
+      },
+      otlpTracesEndpoint: `${proto}://${host}/v1/traces`,
+    });
+  });
+
+  // Safe Origin helper for MCP Streamable HTTP (same-origin + localhost developer harnesses; never wildcard *)
+  const mcpSessions = new McpSessionStore();
+
+  const resolveMcpAuth: express.RequestHandler = (req: AuthedRequest, res, next) => {
+    const authHeader = String(req.headers.authorization ?? '').trim();
+    if (authHeader) {
+      requireAuth(req, res, next);
+      return;
+    }
+    const authConfigured = isEnvPasscodeConfigured() || Boolean(db.getAdminAuth());
+    if (authConfigured) {
+      res.setHeader('WWW-Authenticate', 'Bearer realm="Verprax MCP"');
+      res.status(401).json({
+        error: 'unauthorized',
+        message: 'Provide Authorization: Bearer <token> for claimed/remote MCP endpoints.',
+      });
+      return;
+    }
+    // Zero-touch local-first headless MCP mode when no admin passcode is configured
+    req.principal = {
+      kind: 'session',
+      actor: 'local-harness',
+      scopes: ['mcp', 'read'],
+      projectScope: null,
+    };
+    next();
+  };
+
+  const applySafeMcpCors = (req: express.Request, res: express.Response): boolean => {
+    const origin = req.headers.origin;
+    if (!origin) return true;
+    try {
+      const parsed = new URL(origin);
+      const reqHost = String(req.headers['x-forwarded-host'] ?? req.headers.host ?? '')
+        .split(',')[0]
+        .trim()
+        .toLowerCase();
+      const originHost = parsed.host.toLowerCase();
+      const isLocalDev =
+        parsed.hostname === 'localhost' ||
+        parsed.hostname === '127.0.0.1' ||
+        parsed.hostname === '[::1]';
+      const isSameHost = Boolean(reqHost) && originHost === reqHost;
+      if (!isSameHost && !isLocalDev) {
+        return false;
+      }
+      res.setHeader('Access-Control-Allow-Origin', origin);
+      res.setHeader('Vary', 'Origin');
+      res.setHeader('Access-Control-Allow-Methods', 'POST, GET, DELETE, OPTIONS');
+      res.setHeader(
+        'Access-Control-Allow-Headers',
+        'Content-Type, Authorization, Accept, Mcp-Session-Id, MCP-Protocol-Version',
+      );
+      res.setHeader('Access-Control-Expose-Headers', 'Mcp-Session-Id, MCP-Protocol-Version');
+      return true;
+    } catch {
+      return false;
+    }
+  };
+
+  app.options('/mcp', (req, res) => {
+    if (!applySafeMcpCors(req, res)) {
+      res.status(403).json({ error: 'forbidden_origin' });
+      return;
+    }
+    res.status(204).end();
+  });
+
+  // Universal MCP Streamable HTTP Endpoint (Spec 2025-06-18 / 2025-03-26 / 2024-11-05)
+  app.post('/mcp', (req, res, next) => {
+    if (!applySafeMcpCors(req, res)) {
+      res.status(403).json({ error: 'forbidden_origin', message: 'Cross-origin request denied.' });
+      return;
+    }
+    next();
+  }, resolveMcpAuth, async (req: AuthedRequest, res) => {
+    const incomingSessionId = req.headers['mcp-session-id']
+      ? String(req.headers['mcp-session-id']).trim()
+      : null;
+
+    const outcome = await handleMcpHttpRequest(
+      db,
+      req.principal!,
+      req.body,
+      mcpSessions,
+      incomingSessionId,
+    );
+
+    if (outcome.sessionId) {
+      res.setHeader('Mcp-Session-Id', outcome.sessionId);
+    } else if (incomingSessionId) {
+      res.setHeader('Mcp-Session-Id', incomingSessionId);
+    }
+    res.setHeader(
+      'MCP-Protocol-Version',
+      outcome.protocolVersion ??
+        String(req.headers['mcp-protocol-version'] ?? DEFAULT_MCP_PROTOCOL_VERSION),
+    );
+
+    if (outcome.httpStatus === 202 || outcome.body === null) {
+      res.status(202).end();
+      return;
+    }
+
+    res.status(outcome.httpStatus).json(outcome.body);
+  });
+
+  // Streamable HTTP SSE stream probe (used by VS Code, Claude Code, MCP SDK clients)
+  app.get('/mcp', (req, res, next) => {
+    if (!applySafeMcpCors(req, res)) {
+      res.status(403).json({ error: 'forbidden_origin' });
+      return;
+    }
+    next();
+  }, resolveMcpAuth, (req: AuthedRequest, res) => {
+    const accept = String(req.headers.accept ?? '');
+    if (!accept.includes('text/event-stream')) {
+      res.setHeader('Allow', 'POST, GET, DELETE, OPTIONS');
+      res.status(405).json({
+        error: 'method_not_allowed',
+        message: 'Use POST /mcp for JSON-RPC 2.0 requests or GET /mcp with Accept: text/event-stream.',
+      });
+      return;
+    }
+
+    const incomingSessionId = req.headers['mcp-session-id']
+      ? String(req.headers['mcp-session-id']).trim()
+      : null;
+    if (incomingSessionId && !mcpSessions.getOwned(incomingSessionId, req.principal!)) {
+      res.status(404).json({ error: 'session_not_found', message: 'MCP session not found.' });
+      return;
+    }
+
+    res.setHeader('Content-Type', 'text/event-stream');
+    res.setHeader('Cache-Control', 'no-cache, no-transform');
+    res.setHeader('Connection', 'keep-alive');
+    res.setHeader('MCP-Protocol-Version', DEFAULT_MCP_PROTOCOL_VERSION);
+    if (incomingSessionId) {
+      res.setHeader('Mcp-Session-Id', incomingSessionId);
+    }
+    res.flushHeaders?.();
+    res.write(': verprax-mcp-stream-ready\n\n');
+
+    const heartbeat = setInterval(() => {
+      if (!res.writableEnded) {
+        res.write(': keepalive\n\n');
+      }
+    }, 25000);
+
+    req.on('close', () => {
+      clearInterval(heartbeat);
+      if (!res.writableEnded) res.end();
+    });
+  });
+
+  // Streamable HTTP Session Teardown
+  app.delete('/mcp', (req, res, next) => {
+    if (!applySafeMcpCors(req, res)) {
+      res.status(403).json({ error: 'forbidden_origin' });
+      return;
+    }
+    next();
+  }, resolveMcpAuth, (req: AuthedRequest, res) => {
+    const incomingSessionId = req.headers['mcp-session-id']
+      ? String(req.headers['mcp-session-id']).trim()
+      : null;
+    if (incomingSessionId) {
+      mcpSessions.deleteOwned(incomingSessionId, req.principal!);
+    }
+    res.status(204).end();
   });
 
   return { app, db };

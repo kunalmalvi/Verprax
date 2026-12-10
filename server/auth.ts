@@ -109,12 +109,14 @@ export function createAuthMiddleware(db: VerpraxDatabase) {
   return (req: AuthedRequest, res: Response, next: NextFunction): void => {
     const header = req.headers.authorization;
     if (!header || !header.startsWith('Bearer ')) {
+      res.setHeader('WWW-Authenticate', 'Bearer realm="Verprax MCP"');
       res.status(401).json({ error: 'unauthorized', message: 'Bearer session token or API token required.' });
       return;
     }
 
     const raw = header.slice('Bearer '.length).trim();
     if (!raw) {
+      res.setHeader('WWW-Authenticate', 'Bearer realm="Verprax MCP"');
       res.status(401).json({ error: 'unauthorized', message: 'Empty Bearer token.' });
       return;
     }
@@ -122,6 +124,7 @@ export function createAuthMiddleware(db: VerpraxDatabase) {
     if (raw.startsWith('vpx_')) {
       const tokenRecord = db.verifyApiTokenHash(hashApiToken(raw));
       if (!tokenRecord) {
+        res.setHeader('WWW-Authenticate', 'Bearer realm="Verprax MCP", error="invalid_token"');
         res.status(401).json({ error: 'invalid_token', message: 'API token is invalid or revoked.' });
         return;
       }
@@ -137,6 +140,7 @@ export function createAuthMiddleware(db: VerpraxDatabase) {
 
     const session = verifySessionToken(raw);
     if (!session) {
+      res.setHeader('WWW-Authenticate', 'Bearer realm="Verprax MCP", error="invalid_token"');
       res.status(401).json({ error: 'session_expired', message: 'Session token is invalid or expired.' });
       return;
     }

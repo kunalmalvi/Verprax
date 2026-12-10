@@ -1,0 +1,12 @@
+---
+description: Autonomous runtime behaviour intelligence via Verprax MCP server
+globs: ["**/*"]
+alwaysApply: true
+---
+
+When working on non-trivial code changes, bug fixes, or refactors in this repository:
+- Call `verprax_get_workspace_context` and `verprax_get_relevant_context` to inspect observed workflows, contracts, and historical failures (no manual project ID needed).
+- Call `verprax_investigate_failure` when diagnosing errors or test failures.
+- After code edits, call `verprax_analyze_change` and `verprax_get_verification_plan`, execute real tests in Cursor's terminal, and submit real results via `verprax_record_verification_result`.
+- Call `verprax_get_completion_evidence` before finishing and distinguish observed evidence from assumptions.
+- Skip Verprax for trivial typos or formatting-only edits.

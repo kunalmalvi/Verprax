@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import http from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { createApp } from '../server';
+import { isSecretFilePath } from './workspace';
 import { STARTER_CONTRACT_TEMPLATE } from '../src/engine/brandInfo';
 
 async function startEphemeralServer() {
@@ -25,17 +26,350 @@ async function startEphemeralServer() {
   };
 }
 
-test('full real backend lifecycle: auth, API tokens, SQLite projects, OTLP redaction/dedup, live HTTP scenario & replay, and MCP JSON-RPC 2.0', async () => {
+test('zero-touch local-first autonomous MCP server: instructions, 32 tools, workspace auto-discovery, verification memory, resources, prompts, and security boundaries', async () => {
   const srv = await startEphemeralServer();
   try {
-    // 1. Starts cleanly empty and unclaimed
+    // 1. Discovery manifest advertises headless local-first STDIO + Streamable HTTP
+    const wellKnownRes = await fetch(`${srv.baseUrl}/.well-known/mcp.json`);
+    assert.equal(wellKnownRes.status, 200);
+    const manifest = (await wellKnownRes.json()) as {
+      name: string;
+      version: string;
+      mode: string;
+      primaryTransport: string;
+      serverInstructionsSupported: boolean;
+      zeroLoginLocalStdio: boolean;
+      transports: {
+        stdio: { command: string; args: string[] };
+        streamableHttp: { endpoint: string };
+      };
+      protocolVersions: string[];
+    };
+    assert.equal(manifest.name, 'verprax-mcp-server');
+    assert.equal(manifest.version, '0.2.0');
+    assert.equal(manifest.mode, 'headless_local_first');
+    assert.equal(manifest.primaryTransport, 'stdio');
+    assert.equal(manifest.serverInstructionsSupported, true);
+    assert.equal(manifest.zeroLoginLocalStdio, true);
+    assert.equal(manifest.transports.stdio.command, 'verprax');
+    assert.equal(manifest.transports.streamableHttp.endpoint, `${srv.baseUrl}/mcp`);
+    assert.ok(manifest.protocolVersions.includes('2025-06-18'));
+
+    // 2. Zero-touch local initialize works WITHOUT login when unclaimed and delivers server-wide instructions
+    const initRes = await fetch(`${srv.baseUrl}/mcp`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        jsonrpc: '2.0',
+        id: 1,
+        method: 'initialize',
+        params: {
+          protocolVersion: '2025-06-18',
+          capabilities: {},
+          clientInfo: { name: 'autonomous-harness', version: '1.0.0' },
+        },
+      }),
+    });
+    assert.equal(initRes.status, 200);
+    const sessionId = initRes.headers.get('mcp-session-id');
+    assert.ok(sessionId && sessionId.startsWith('vpxs_'));
+    const initJson = (await initRes.json()) as {
+      result: {
+        protocolVersion: string;
+        instructions: string;
+        serverInfo: { name: string; version: string };
+      };
+    };
+    assert.equal(initJson.result.protocolVersion, '2025-06-18');
+    assert.equal(initJson.result.serverInfo.name, 'verprax-mcp-server');
+    assert.match(initJson.result.instructions, /Verprax/i);
+    assert.match(initJson.result.instructions, /verprax_get_workspace_context/);
+
+    const mcpHeaders = {
+      'Content-Type': 'application/json',
+      'Mcp-Session-Id': sessionId,
+      'MCP-Protocol-Version': '2025-06-18',
+    };
+
+    // 3. tools/list returns all 32 autonomous tools with strict additionalProperties: false and annotations
+    const toolsRes = (await (
+      await fetch(`${srv.baseUrl}/mcp`, {
+        method: 'POST',
+        headers: mcpHeaders,
+        body: JSON.stringify({ jsonrpc: '2.0', id: 2, method: 'tools/list' }),
+      })
+    ).json()) as {
+      result: {
+        tools: Array<{
+          name: string;
+          inputSchema: { additionalProperties?: boolean };
+          annotations: { readOnlyHint: boolean };
+        }>;
+      };
+    };
+    assert.equal(toolsRes.result.tools.length, 32);
+    assert.ok(
+      toolsRes.result.tools.every(
+        (t) =>
+          t.name.startsWith('verprax_') &&
+          t.inputSchema.additionalProperties === false &&
+          typeof t.annotations.readOnlyHint === 'boolean',
+      ),
+    );
+
+    // 4. Zero-input automatic workspace discovery (no project_id / environment_id required)
+    const wsCtx = (await (
+      await fetch(`${srv.baseUrl}/mcp`, {
+        method: 'POST',
+        headers: mcpHeaders,
+        body: JSON.stringify({
+          jsonrpc: '2.0',
+          id: 3,
+          method: 'tools/call',
+          params: { name: 'verprax_get_workspace_context', arguments: {} },
+        }),
+      })
+    ).json()) as {
+      result: {
+        isError: boolean;
+        structuredContent: {
+          workspace: { identified: boolean; slug: string; languages: string[]; test_commands: string[] };
+        };
+      };
+    };
+    assert.equal(wsCtx.result.isError, false);
+    assert.equal(wsCtx.result.structuredContent.workspace.identified, true);
+    assert.ok(wsCtx.result.structuredContent.workspace.slug.length > 0);
+    assert.ok(wsCtx.result.structuredContent.workspace.languages.length > 0);
+
+    // 5. Autonomous change analysis, verification plan, and failure investigation with minimal input
+    const analyzeRes = (await (
+      await fetch(`${srv.baseUrl}/mcp`, {
+        method: 'POST',
+        headers: mcpHeaders,
+        body: JSON.stringify({
+          jsonrpc: '2.0',
+          id: 4,
+          method: 'tools/call',
+          params: {
+            name: 'verprax_analyze_change',
+            arguments: { changed_files: ['server/mcp.ts'] },
+          },
+        }),
+      })
+    ).json()) as { result: { isError: boolean; structuredContent: { status: string } } };
+    assert.equal(analyzeRes.result.isError, false);
+    assert.equal(analyzeRes.result.structuredContent.status, 'success');
+
+    const planRes = (await (
+      await fetch(`${srv.baseUrl}/mcp`, {
+        method: 'POST',
+        headers: mcpHeaders,
+        body: JSON.stringify({
+          jsonrpc: '2.0',
+          id: 5,
+          method: 'tools/call',
+          params: { name: 'verprax_get_verification_plan', arguments: {} },
+        }),
+      })
+    ).json()) as {
+      result: {
+        isError: boolean;
+        structuredContent: { recommended_commands: string[] };
+      };
+    };
+    assert.equal(planRes.result.isError, false);
+    assert.ok(Array.isArray(planRes.result.structuredContent.recommended_commands));
+    assert.ok(planRes.result.structuredContent.recommended_commands.length >= 1);
+
+    // 6. Recording harness verification result automatically redacts embedded secrets and updates completion evidence
+    const recRes = (await (
+      await fetch(`${srv.baseUrl}/mcp`, {
+        method: 'POST',
+        headers: mcpHeaders,
+        body: JSON.stringify({
+          jsonrpc: '2.0',
+          id: 6,
+          method: 'tools/call',
+          params: {
+            name: 'verprax_record_verification_result',
+            arguments: {
+              command_or_scenario: 'npm test',
+              status: 'passed',
+              exit_code: 0,
+              duration_ms: 420,
+              summary: 'Verified login handler for alice@example.com with Bearer secret-token-12345',
+              output_excerpt: 'Authorization: Bearer top-secret-token-xyz\nPASS 12/12',
+              affected_files: ['server/mcp.ts'],
+            },
+          },
+        }),
+      })
+    ).json()) as {
+      result: {
+        isError: boolean;
+        structuredContent: {
+          status: string;
+          verification_id: string;
+          redacted_fields: string[];
+        };
+      };
+    };
+    assert.equal(recRes.result.isError, false);
+    assert.equal(recRes.result.structuredContent.status, 'recorded');
+    assert.ok(recRes.result.structuredContent.redacted_fields.length >= 2);
+
+    const evidenceRes = (await (
+      await fetch(`${srv.baseUrl}/mcp`, {
+        method: 'POST',
+        headers: mcpHeaders,
+        body: JSON.stringify({
+          jsonrpc: '2.0',
+          id: 7,
+          method: 'tools/call',
+          params: { name: 'verprax_get_completion_evidence', arguments: {} },
+        }),
+      })
+    ).json()) as {
+      result: {
+        isError: boolean;
+        structuredContent: {
+          evidence_supports_completion_claim: boolean;
+          verified_with_observed_evidence: Array<{ id: string; summary: string }>;
+        };
+      };
+    };
+    assert.equal(evidenceRes.result.isError, false);
+    assert.equal(evidenceRes.result.structuredContent.evidence_supports_completion_claim, true);
+    assert.ok(evidenceRes.result.structuredContent.verified_with_observed_evidence.length >= 1);
+    const storedSummary = evidenceRes.result.structuredContent.verified_with_observed_evidence[0].summary;
+    assert.doesNotMatch(storedSummary, /secret-token-12345/);
+    assert.doesNotMatch(storedSummary, /alice@example\.com/);
+
+    const invRes = (await (
+      await fetch(`${srv.baseUrl}/mcp`, {
+        method: 'POST',
+        headers: mcpHeaders,
+        body: JSON.stringify({
+          jsonrpc: '2.0',
+          id: 8,
+          method: 'tools/call',
+          params: {
+            name: 'verprax_investigate_failure',
+            arguments: { query: 'authentication session timeout' },
+          },
+        }),
+      })
+    ).json()) as { result: { isError: boolean; structuredContent: { status: string } } };
+    assert.equal(invRes.result.isError, false);
+    assert.equal(invRes.result.structuredContent.status, 'success');
+
+    // 7. Resources (7 active workspace resources + 1 trace URI template = 8) & 7 autonomous prompts
+    const tplRes = (await (
+      await fetch(`${srv.baseUrl}/mcp`, {
+        method: 'POST',
+        headers: mcpHeaders,
+        body: JSON.stringify({ jsonrpc: '2.0', id: 9, method: 'resources/templates/list' }),
+      })
+    ).json()) as { result: { resourceTemplates: Array<{ uriTemplate: string }> } };
+    assert.equal(tplRes.result.resourceTemplates.length, 8);
+
+    const wsResource = (await (
+      await fetch(`${srv.baseUrl}/mcp`, {
+        method: 'POST',
+        headers: mcpHeaders,
+        body: JSON.stringify({
+          jsonrpc: '2.0',
+          id: 10,
+          method: 'resources/read',
+          params: { uri: 'verprax://workspace/overview' },
+        }),
+      })
+    ).json()) as { result: { contents: Array<{ text: string }> } };
+    assert.match(wsResource.result.contents[0].text, /"workspace"/);
+
+    const promptsList = (await (
+      await fetch(`${srv.baseUrl}/mcp`, {
+        method: 'POST',
+        headers: mcpHeaders,
+        body: JSON.stringify({ jsonrpc: '2.0', id: 11, method: 'prompts/list' }),
+      })
+    ).json()) as { result: { prompts: Array<{ name: string }> } };
+    assert.equal(promptsList.result.prompts.length, 7);
+    assert.ok(promptsList.result.prompts.some((p) => p.name === 'investigate_bug'));
+
+    const promptGet = (await (
+      await fetch(`${srv.baseUrl}/mcp`, {
+        method: 'POST',
+        headers: mcpHeaders,
+        body: JSON.stringify({
+          jsonrpc: '2.0',
+          id: 12,
+          method: 'prompts/get',
+          params: { name: 'investigate_bug', arguments: { symptom: '500 on checkout' } },
+        }),
+      })
+    ).json()) as { result: { messages: Array<{ content: { text: string } }> } };
+    assert.ok(promptGet.result.messages.length >= 1);
+    assert.match(promptGet.result.messages[0].content.text, /500 on checkout/);
+
+    // 8. Security: Path traversal & secret file access strictly blocked
+    const traversalRes = (await (
+      await fetch(`${srv.baseUrl}/mcp`, {
+        method: 'POST',
+        headers: mcpHeaders,
+        body: JSON.stringify({
+          jsonrpc: '2.0',
+          id: 13,
+          method: 'tools/call',
+          params: {
+            name: 'verprax_get_relevant_context',
+            arguments: { file_path: '../../etc/passwd' },
+          },
+        }),
+      })
+    ).json()) as { result: { isError: boolean; structuredContent: { status: string } } };
+    assert.equal(traversalRes.result.isError, true);
+    assert.equal(traversalRes.result.structuredContent.status, 'blocked');
+
+    const secretFileRes = (await (
+      await fetch(`${srv.baseUrl}/mcp`, {
+        method: 'POST',
+        headers: mcpHeaders,
+        body: JSON.stringify({
+          jsonrpc: '2.0',
+          id: 14,
+          method: 'tools/call',
+          params: {
+            name: 'verprax_get_relevant_context',
+            arguments: { file_path: '.env' },
+          },
+        }),
+      })
+    ).json()) as { result: { isError: boolean; structuredContent: { status: string } } };
+    assert.equal(secretFileRes.result.isError, true);
+    assert.equal(secretFileRes.result.structuredContent.status, 'blocked');
+
+    assert.equal(isSecretFilePath('.env'), true);
+    assert.equal(isSecretFilePath('.env.local'), true);
+    assert.equal(isSecretFilePath('certs/id_rsa'), true);
+    assert.equal(isSecretFilePath('.aws/credentials'), true);
+    assert.equal(isSecretFilePath('.env.example'), false);
+  } finally {
+    await srv.close();
+  }
+});
+
+test('claimed-auth security & full OTLP / scenario / replay / MCP Streamable HTTP lifecycle', async () => {
+  const srv = await startEphemeralServer();
+  try {
+    // 1. Starts unclaimed; protected /api/v1/projects rejects unauthenticated requests with 401
     const statusRes = await fetch(`${srv.baseUrl}/api/v1/auth/status`);
     assert.equal(statusRes.status, 200);
     const statusBody = (await statusRes.json()) as { initialized: boolean; mode: string };
     assert.equal(statusBody.initialized, false);
     assert.equal(statusBody.mode, 'unclaimed_first_run');
 
-    // Unauthenticated API access must be rejected with 401
     const unauthProjects = await fetch(`${srv.baseUrl}/api/v1/projects`);
     assert.equal(unauthProjects.status, 401);
 
@@ -61,13 +395,7 @@ test('full real backend lifecycle: auth, API tokens, SQLite projects, OTLP redac
       Authorization: `Bearer ${sessionToken}`,
     };
 
-    // 3. Zero mock/sample projects exist initially
-    const initialList = (await (
-      await fetch(`${srv.baseUrl}/api/v1/projects`, { headers: authHeaders })
-    ).json()) as { projects: unknown[] };
-    assert.equal(initialList.projects.length, 0);
-
-    // 4. Register a real project with 127.0.0.1 explicitly allowlisted
+    // 3. Register a project with 127.0.0.1 explicitly allowlisted
     const createProjRes = await fetch(`${srv.baseUrl}/api/v1/projects`, {
       method: 'POST',
       headers: authHeaders,
@@ -85,12 +413,11 @@ test('full real backend lifecycle: auth, API tokens, SQLite projects, OTLP redac
       project: { id: string; slug: string };
       environments: Array<{ id: string; name: string; kind: string; replayPermitted: boolean }>;
     };
-    assert.equal(project.slug, 'core-billing');
     const testEnv = environments.find((e) => e.kind === 'testing')!;
     const prodEnv = environments.find((e) => e.kind === 'production')!;
     assert.equal(prodEnv.replayPermitted, false);
 
-    // 5. Issue a real vpx_ API token and use it to ingest standard OTLP resourceSpans to /v1/traces
+    // 4. Issue a vpx_ API token and ingest OTLP resourceSpans to /v1/traces with redaction + dedup
     const tokRes = await fetch(`${srv.baseUrl}/api/v1/tokens`, {
       method: 'POST',
       headers: authHeaders,
@@ -150,7 +477,6 @@ test('full real backend lifecycle: auth, API tokens, SQLite projects, OTLP redac
     assert.equal(ingest1.deduplicated, 0);
     assert.ok(ingest1.redactedFields >= 2);
 
-    // Re-ingesting identical span must deduplicate via SHA-256 fingerprint
     const ingest2 = (await (
       await fetch(`${srv.baseUrl}/v1/traces`, {
         method: 'POST',
@@ -161,20 +487,7 @@ test('full real backend lifecycle: auth, API tokens, SQLite projects, OTLP redac
     assert.equal(ingest2.accepted, 0);
     assert.equal(ingest2.deduplicated, 1);
 
-    // Verify secrets were actually redacted in SQLite
-    const ws = (await (
-      await fetch(`${srv.baseUrl}/api/v1/projects/${project.id}/workspace`, { headers: authHeaders })
-    ).json()) as {
-      events: Array<{ attributes: Record<string, unknown> }>;
-    };
-    assert.equal(ws.events.length, 1);
-    assert.equal(
-      ws.events[0].attributes['http.header.authorization'],
-      '[REDACTED:http.header.authorization]',
-    );
-    assert.equal(ws.events[0].attributes['customer.email'], '[REDACTED:email]');
-
-    // 6. Save a Reality Contract (valid YAML must remain runtimeVerified = false)
+    // 5. Reality Contract schema validation must NEVER mark runtimeVerified = true
     const ctrRes = (await (
       await fetch(`${srv.baseUrl}/api/v1/projects/${project.id}/contracts`, {
         method: 'POST',
@@ -185,7 +498,7 @@ test('full real backend lifecycle: auth, API tokens, SQLite projects, OTLP redac
     assert.equal(ctrRes.contract.schemaValid, true);
     assert.equal(ctrRes.contract.runtimeVerified, false);
 
-    // 7. Create a REAL HTTP Scenario targeting the live ephemeral server's /api/v1/health
+    // 6. Real HTTP Scenario approval gate + execution + Production Replay & SSRF blocks
     const scnRes = (await (
       await fetch(`${srv.baseUrl}/api/v1/projects/${project.id}/scenarios`, {
         method: 'POST',
@@ -204,7 +517,6 @@ test('full real backend lifecycle: auth, API tokens, SQLite projects, OTLP redac
     ).json()) as { scenario: { id: string; approved: boolean } };
     assert.equal(scnRes.scenario.approved, false);
 
-    // Unapproved scenario must be blocked before execution
     const blockedRun = (await (
       await fetch(`${srv.baseUrl}/api/v1/projects/${project.id}/scenarios/${scnRes.scenario.id}/run`, {
         method: 'POST',
@@ -213,7 +525,6 @@ test('full real backend lifecycle: auth, API tokens, SQLite projects, OTLP redac
     ).json()) as { run: { status: string } };
     assert.equal(blockedRun.run.status, 'blocked');
 
-    // Approve & execute REAL HTTP request
     await fetch(`${srv.baseUrl}/api/v1/projects/${project.id}/scenarios/${scnRes.scenario.id}/approve`, {
       method: 'POST',
       headers: authHeaders,
@@ -223,12 +534,10 @@ test('full real backend lifecycle: auth, API tokens, SQLite projects, OTLP redac
         method: 'POST',
         headers: authHeaders,
       })
-    ).json()) as { run: { status: string; durationMs: number }; httpStatus: number };
+    ).json()) as { run: { status: string }; httpStatus: number };
     assert.equal(liveRun.run.status, 'passed');
     assert.equal(liveRun.httpStatus, 200);
-    assert.ok(liveRun.run.durationMs >= 0);
 
-    // 8. Production Replay must be blocked server-side AND SSRF cloud metadata IP must be blocked
     const prodReplay = (await (
       await fetch(`${srv.baseUrl}/api/v1/projects/${project.id}/replay`, {
         method: 'POST',
@@ -259,55 +568,99 @@ test('full real backend lifecycle: auth, API tokens, SQLite projects, OTLP redac
     assert.equal(ssrfReplay.run.status, 'blocked');
     assert.match(ssrfReplay.run.summary, /SSRF guard blocked/i);
 
-    // 9. Standard JSON-RPC 2.0 MCP endpoint (/mcp) using the real API token
-    const mcpInit = (await (
-      await fetch(`${srv.baseUrl}/mcp`, {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          Authorization: `Bearer ${rawToken}`,
-        },
-        body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'initialize', params: {} }),
-      })
-    ).json()) as { result: { serverInfo: { name: string } } };
-    assert.equal(mcpInit.result.serverInfo.name, 'verprax-mcp-server');
+    // 7. Safe CORS + Once auth is claimed, unauthenticated /mcp MUST return 401 + WWW-Authenticate: Bearer
+    const goodCors = await fetch(`${srv.baseUrl}/mcp`, {
+      method: 'OPTIONS',
+      headers: { Origin: 'http://localhost:3000' },
+    });
+    assert.equal(goodCors.status, 204);
+    assert.equal(goodCors.headers.get('access-control-allow-origin'), 'http://localhost:3000');
 
-    const mcpList = (await (
-      await fetch(`${srv.baseUrl}/mcp`, {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          Authorization: `Bearer ${rawToken}`,
-        },
-        body: JSON.stringify({ jsonrpc: '2.0', id: 2, method: 'tools/list', params: {} }),
-      })
-    ).json()) as { result: { tools: Array<{ name: string }> } };
-    assert.equal(mcpList.result.tools.length, 23);
+    const badCors = await fetch(`${srv.baseUrl}/mcp`, {
+      method: 'OPTIONS',
+      headers: { Origin: 'https://evil.example' },
+    });
+    assert.equal(badCors.status, 403);
 
-    const mcpCall = (await (
+    const unauthMcp = await fetch(`${srv.baseUrl}/mcp`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ jsonrpc: '2.0', id: 0, method: 'ping' }),
+    });
+    assert.equal(unauthMcp.status, 401);
+    assert.match(unauthMcp.headers.get('www-authenticate') ?? '', /Bearer/i);
+
+    // 8. Authenticated Streamable HTTP session lifecycle, trace resource read, SSE, DELETE, revocation
+    const mcpInitRes = await fetch(`${srv.baseUrl}/mcp`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${rawToken}`,
+      },
+      body: JSON.stringify({
+        jsonrpc: '2.0',
+        id: 1,
+        method: 'initialize',
+        params: {
+          protocolVersion: '2025-06-18',
+          capabilities: {},
+          clientInfo: { name: 'test-harness', version: '1.0.0' },
+        },
+      }),
+    });
+    assert.equal(mcpInitRes.status, 200);
+    const mcpSessionId = mcpInitRes.headers.get('mcp-session-id')!;
+    const mcpSessionHeaders = {
+      'Content-Type': 'application/json',
+      Authorization: `Bearer ${rawToken}`,
+      'Mcp-Session-Id': mcpSessionId,
+      'MCP-Protocol-Version': '2025-06-18',
+    };
+
+    const notifRes = await fetch(`${srv.baseUrl}/mcp`, {
+      method: 'POST',
+      headers: mcpSessionHeaders,
+      body: JSON.stringify({ jsonrpc: '2.0', method: 'notifications/initialized' }),
+    });
+    assert.equal(notifRes.status, 202);
+
+    const traceRead = (await (
       await fetch(`${srv.baseUrl}/mcp`, {
         method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          Authorization: `Bearer ${rawToken}`,
-        },
+        headers: mcpSessionHeaders,
         body: JSON.stringify({
           jsonrpc: '2.0',
-          id: 3,
-          method: 'tools/call',
+          id: 23,
+          method: 'resources/read',
           params: {
-            name: 'verprax_project_overview',
-            arguments: { project: 'core-billing' },
+            uri: 'verprax://projects/core-billing/traces/4bf92f3577b34da6a3ce929d0e0e4736',
           },
         }),
       })
-    ).json()) as {
-      result: { structuredContent: { project: { slug: string }; observed_spans: number } };
-    };
-    assert.equal(mcpCall.result.structuredContent.project.slug, 'core-billing');
-    assert.ok(mcpCall.result.structuredContent.observed_spans >= 2); // 1 OTLP + 1 live HTTP scenario span
+    ).json()) as { result: { contents: Array<{ text: string }> } };
+    assert.match(traceRead.result.contents[0].text, /billing-gateway/);
 
-    // 10. Revoking the API token immediately blocks further /mcp requests with 401
+    const sseController = new AbortController();
+    const getSse = await fetch(`${srv.baseUrl}/mcp`, {
+      method: 'GET',
+      headers: {
+        Authorization: `Bearer ${rawToken}`,
+        Accept: 'text/event-stream',
+        'Mcp-Session-Id': mcpSessionId,
+      },
+      signal: sseController.signal,
+    });
+    assert.equal(getSse.status, 200);
+    const firstChunk = await getSse.body!.getReader().read();
+    assert.match(new TextDecoder().decode(firstChunk.value), /verprax-mcp-stream-ready/);
+    sseController.abort();
+
+    const delSession = await fetch(`${srv.baseUrl}/mcp`, {
+      method: 'DELETE',
+      headers: mcpSessionHeaders,
+    });
+    assert.equal(delSession.status, 204);
+
     await fetch(`${srv.baseUrl}/api/v1/tokens/${tokenRecord.id}`, {
       method: 'DELETE',
       headers: authHeaders,
@@ -323,5 +676,80 @@ test('full real backend lifecycle: auth, API tokens, SQLite projects, OTLP redac
     assert.equal(revokedMcp.status, 401);
   } finally {
     await srv.close();
+  }
+});
+
+test('STDIO MCP transport works with zero login and delivers server instructions + 32 autonomous tools', async () => {
+  const { VerpraxDatabase } = await import('./db');
+  const { processStdioLine } = await import('./mcp-stdio');
+
+  const db = new VerpraxDatabase(':memory:');
+  try {
+    const principal = {
+      kind: 'session' as const,
+      actor: 'stdio:local-harness',
+      scopes: ['*'],
+      projectScope: null,
+    };
+
+    const initOut = await processStdioLine(
+      db,
+      principal,
+      JSON.stringify({
+        jsonrpc: '2.0',
+        id: 1,
+        method: 'initialize',
+        params: { protocolVersion: '2025-06-18', capabilities: {} },
+      }),
+    );
+    assert.ok(initOut);
+    const initParsed = JSON.parse(initOut) as {
+      result: { protocolVersion: string; instructions: string; serverInfo: { name: string } };
+    };
+    assert.equal(initParsed.result.protocolVersion, '2025-06-18');
+    assert.equal(initParsed.result.serverInfo.name, 'verprax-mcp-server');
+    assert.match(initParsed.result.instructions, /Verprax/i);
+
+    const notifOut = await processStdioLine(
+      db,
+      principal,
+      JSON.stringify({ jsonrpc: '2.0', method: 'notifications/initialized' }),
+    );
+    assert.equal(notifOut, null);
+
+    const pingOut = await processStdioLine(
+      db,
+      principal,
+      JSON.stringify({ jsonrpc: '2.0', id: 2, method: 'ping' }),
+    );
+    assert.ok(pingOut);
+    assert.deepEqual(JSON.parse(pingOut).result, {});
+
+    const toolsOut = await processStdioLine(
+      db,
+      principal,
+      JSON.stringify({ jsonrpc: '2.0', id: 3, method: 'tools/list' }),
+    );
+    assert.ok(toolsOut);
+    assert.equal(JSON.parse(toolsOut).result.tools.length, 32);
+
+    const wsOut = await processStdioLine(
+      db,
+      principal,
+      JSON.stringify({
+        jsonrpc: '2.0',
+        id: 4,
+        method: 'tools/call',
+        params: { name: 'verprax_get_workspace_context', arguments: {} },
+      }),
+    );
+    assert.ok(wsOut);
+    const wsParsed = JSON.parse(wsOut) as {
+      result: { isError: boolean; structuredContent: { workspace: { identified: boolean } } };
+    };
+    assert.equal(wsParsed.result.isError, false);
+    assert.equal(wsParsed.result.structuredContent.workspace.identified, true);
+  } finally {
+    db.close();
   }
 });

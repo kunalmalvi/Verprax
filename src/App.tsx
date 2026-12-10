@@ -1,746 +1,786 @@
-import React, { useCallback, useEffect, useState } from 'react';
-import {
-  Activity,
-  Bot,
-  FileCode2,
-  FolderKanban,
-  GitCompare,
-  History,
-  LayoutDashboard,
-  Menu,
-  Moon,
-  Network,
-  PlayCircle,
-  Plug,
-  RotateCcw,
-  Settings,
-  ShieldAlert,
-  Sun,
-  Workflow,
-  X,
-} from 'lucide-react';
-import type {
-  ApiTokenRecord,
-  AuditEntry,
-  AuthStatus,
-  DiscoveredWorkflow,
-  EnvironmentKind,
-  EnvironmentRecord,
-  NavSectionId,
-  Project,
-  RedactionPolicy,
-  ScenarioCategory,
-  ScenarioRecord,
-  WorkspaceSnapshot,
-} from './engine/types';
-import { DEFAULT_REDACTION_POLICY } from './engine/verpraxEngine';
+import React, { useEffect, useState } from 'react';
+import { Check, CheckCircle2, Copy, Moon, Play, Sun, Terminal, XCircle } from 'lucide-react';
 import { BRAND_METADATA } from './engine/brandInfo';
-import { apiClient, type HttpExecutionResponse, type OtlpIngestResponse } from './api/client';
-import { AuthGate } from './components/AuthGate';
-import {
-  OverviewView,
-  ProjectsView,
-  WorkflowsView,
-} from './components/OverviewAndProjectsViews';
-import { BehaviourMapView } from './components/BehaviourMapView';
-import { RuntimeExplorerView } from './components/RuntimeExplorerView';
-import {
-  BehaviourContractsView,
-  RealityReplayView,
-  ScenariosView,
-} from './components/ContractsAndScenariosViews';
-import {
-  AgentConnectionsView,
-  ComparisonsView,
-  ExecutionHistoryView,
-  IntegrationsView,
-  RegressionsView,
-  SettingsView,
-} from './components/IntelligenceAndAgentViews';
 
-const NAV_ITEMS: Array<{ id: NavSectionId; label: string; icon: React.ComponentType<{ className?: string }> }> = [
-  { id: 'overview', label: 'Overview', icon: LayoutDashboard },
-  { id: 'projects', label: 'Projects', icon: FolderKanban },
-  { id: 'behaviour-map', label: 'Behaviour Map', icon: Network },
-  { id: 'workflows', label: 'Workflows', icon: Workflow },
-  { id: 'runtime-explorer', label: 'Runtime Explorer', icon: Activity },
-  { id: 'scenarios', label: 'Scenarios', icon: PlayCircle },
-  { id: 'reality-replay', label: 'Reality Replay', icon: RotateCcw },
-  { id: 'contracts', label: 'Behaviour Contracts', icon: FileCode2 },
-  { id: 'comparisons', label: 'Comparisons', icon: GitCompare },
-  { id: 'regressions', label: 'Regressions', icon: ShieldAlert },
-  { id: 'integrations', label: 'Integrations', icon: Plug },
-  { id: 'agent-connections', label: 'Agent Connections', icon: Bot },
-  { id: 'execution-history', label: 'Execution History', icon: History },
-  { id: 'settings', label: 'Settings', icon: Settings },
+type HarnessId =
+  | 'claude-code'
+  | 'codex'
+  | 'cursor'
+  | 'windsurf'
+  | 'gemini-cli'
+  | 'vscode'
+  | 'claude-desktop'
+  | 'generic';
+
+interface HarnessAdapter {
+  id: HarnessId;
+  name: string;
+  configPath: string;
+  instructionPath: string;
+  primaryNote: string;
+  buildStdio: () => string;
+  buildHttp: (mcpUrl: string) => string;
+}
+
+const HARNESS_ADAPTERS: HarnessAdapter[] = [
+  {
+    id: 'claude-code',
+    name: 'Claude Code',
+    configPath: '.mcp.json (project) or CLI',
+    instructionPath: 'agent-integration/claude-code/project-instructions.md',
+    primaryNote: 'Host launches Verprax over STDIO automatically on session start. Zero daemon or login required.',
+    buildStdio: () =>
+      JSON.stringify(
+        {
+          mcpServers: {
+            verprax: {
+              command: 'verprax',
+              args: ['serve', '--transport', 'stdio'],
+            },
+          },
+        },
+        null,
+        2,
+      ),
+    buildHttp: (mcpUrl) =>
+      `claude mcp add --transport http verprax ${mcpUrl}`,
+  },
+  {
+    id: 'codex',
+    name: 'OpenAI Codex',
+    configPath: '~/.codex/config.toml',
+    instructionPath: 'agent-integration/codex/AGENTS.md',
+    primaryNote: 'Codex automatically reads Verprax server-wide instructions during MCP initialize and invokes tools with strict schemas.',
+    buildStdio: () =>
+      `[mcp_servers.verprax]\ncommand = "verprax"\nargs = ["serve", "--transport", "stdio"]`,
+    buildHttp: (mcpUrl) =>
+      `[mcp_servers.verprax]\nurl = "${mcpUrl}"`,
+  },
+  {
+    id: 'cursor',
+    name: 'Cursor',
+    configPath: '.cursor/mcp.json',
+    instructionPath: 'agent-integration/cursor/rules/verprax.mdc',
+    primaryNote: 'Pair with .cursor/rules/verprax.mdc for reliable autonomous invocation during bug fixes and refactors.',
+    buildStdio: () =>
+      JSON.stringify(
+        {
+          mcpServers: {
+            verprax: {
+              command: 'verprax',
+              args: ['serve', '--transport', 'stdio'],
+            },
+          },
+        },
+        null,
+        2,
+      ),
+    buildHttp: (mcpUrl) =>
+      JSON.stringify(
+        {
+          mcpServers: {
+            verprax: { url: mcpUrl },
+          },
+        },
+        null,
+        2,
+      ),
+  },
+  {
+    id: 'windsurf',
+    name: 'Windsurf',
+    configPath: '~/.codeium/windsurf/mcp_config.json',
+    instructionPath: 'agent-integration/windsurf/instructions/verprax.md',
+    primaryNote: 'Supports host-managed STDIO locally or remote Streamable HTTP via serverUrl.',
+    buildStdio: () =>
+      JSON.stringify(
+        {
+          mcpServers: {
+            verprax: {
+              command: 'verprax',
+              args: ['serve', '--transport', 'stdio'],
+            },
+          },
+        },
+        null,
+        2,
+      ),
+    buildHttp: (mcpUrl) =>
+      JSON.stringify(
+        {
+          mcpServers: {
+            verprax: { serverUrl: mcpUrl },
+          },
+        },
+        null,
+        2,
+      ),
+  },
+  {
+    id: 'gemini-cli',
+    name: 'Gemini CLI',
+    configPath: '~/.gemini/settings.json',
+    instructionPath: 'agent-integration/gemini/GEMINI.md',
+    primaryNote: 'Host-managed STDIO launches per session; optional remote Streamable HTTP uses httpUrl.',
+    buildStdio: () =>
+      JSON.stringify(
+        {
+          mcpServers: {
+            verprax: {
+              command: 'verprax',
+              args: ['serve', '--transport', 'stdio'],
+            },
+          },
+        },
+        null,
+        2,
+      ),
+    buildHttp: (mcpUrl) =>
+      JSON.stringify(
+        {
+          mcpServers: {
+            verprax: { httpUrl: mcpUrl },
+          },
+        },
+        null,
+        2,
+      ),
+  },
+  {
+    id: 'vscode',
+    name: 'VS Code / Copilot',
+    configPath: '.vscode/mcp.json',
+    instructionPath: 'agent-integration/vscode/copilot-instructions.md',
+    primaryNote: 'Uses top-level "servers" key with type "stdio" (local default) or "http" (remote).',
+    buildStdio: () =>
+      JSON.stringify(
+        {
+          servers: {
+            verprax: {
+              type: 'stdio',
+              command: 'verprax',
+              args: ['serve', '--transport', 'stdio'],
+            },
+          },
+        },
+        null,
+        2,
+      ),
+    buildHttp: (mcpUrl) =>
+      JSON.stringify(
+        {
+          servers: {
+            verprax: { type: 'http', url: mcpUrl },
+          },
+        },
+        null,
+        2,
+      ),
+  },
+  {
+    id: 'claude-desktop',
+    name: 'Claude Desktop',
+    configPath: 'claude_desktop_config.json',
+    instructionPath: 'agent-integration/shared/server-instructions.md',
+    primaryNote: 'Launches local STDIO binary directly; pass VERPRAX_WORKSPACE_ROOT when targeting a specific repository.',
+    buildStdio: () =>
+      JSON.stringify(
+        {
+          mcpServers: {
+            verprax: {
+              command: 'verprax',
+              args: ['serve', '--transport', 'stdio'],
+              env: { VERPRAX_WORKSPACE_ROOT: '/path/to/your/repo' },
+            },
+          },
+        },
+        null,
+        2,
+      ),
+    buildHttp: (mcpUrl) =>
+      JSON.stringify(
+        {
+          mcpServers: {
+            verprax: { command: 'npx', args: ['-y', 'mcp-remote', mcpUrl] },
+          },
+        },
+        null,
+        2,
+      ),
+  },
+  {
+    id: 'generic',
+    name: 'Generic MCP / Node Runtime',
+    configPath: 'STDIO or Streamable HTTP',
+    instructionPath: 'agent-integration/generic/MCP-INSTRUCTIONS.md',
+    primaryNote: 'Use the native Rust binary (`verprax serve --transport stdio`) or Node STDIO mirror (`npm run --silent mcp:stdio`).',
+    buildStdio: () =>
+      `# Native Rust binary (primary)\nverprax serve --transport stdio\n\n# Node.js STDIO mirror in this workspace\nnpm run --silent mcp:stdio`,
+    buildHttp: (mcpUrl) =>
+      `curl -s ${mcpUrl.replace(/\/mcp$/, '/.well-known/mcp.json')}`,
+  },
 ];
 
+interface ProbeStep {
+  label: string;
+  ok: boolean;
+  httpStatus: number;
+  latencyMs: number;
+  detail: string;
+}
+
+interface WorkspaceContextSummary {
+  slug: string;
+  root_path: string;
+  discovery_source: string;
+  languages: string[];
+  frameworks: string[];
+  test_commands: string[];
+  contract_files: string[];
+}
+
+interface LiveToolSummary {
+  name: string;
+  description: string;
+  annotations?: { readOnlyHint?: boolean };
+}
+
 export default function App() {
-  const [authStatus, setAuthStatus] = useState<AuthStatus | null>(null);
-  const [authActor, setAuthActor] = useState<string | null>(null);
-  const [bootError, setBootError] = useState<string | null>(null);
-
-  const [projects, setProjects] = useState<Project[]>([]);
-  const [allEnvironments, setAllEnvironments] = useState<EnvironmentRecord[]>([]);
-  const [activeProjectId, setActiveProjectId] = useState<string | null>(null);
-  const [snapshot, setSnapshot] = useState<WorkspaceSnapshot | null>(null);
-  const [tokens, setTokens] = useState<ApiTokenRecord[]>([]);
-  const [auditLogs, setAuditLogs] = useState<AuditEntry[]>([]);
-  const [redactionPolicy, setRedactionPolicy] = useState<RedactionPolicy>(DEFAULT_REDACTION_POLICY);
-
-  const [activeSection, setActiveSection] = useState<NavSectionId>('overview');
-  const [selectedTraceId, setSelectedTraceId] = useState<string | null>(null);
-  const [replayTraceId, setReplayTraceId] = useState<string | null>(null);
-  const [lastIngestionNotice, setLastIngestionNotice] = useState<string | null>(null);
-  const [mobileNavOpen, setMobileNavOpen] = useState(false);
   const [darkMode, setDarkMode] = useState(false);
+  const [selectedHarness, setSelectedHarness] = useState<HarnessId>('claude-code');
+  const [transportTab, setTransportTab] = useState<'stdio' | 'http'>('stdio');
+  const [copiedKey, setCopiedKey] = useState<string | null>(null);
+
+  const [workspaceCtx, setWorkspaceCtx] = useState<WorkspaceContextSummary | null>(null);
+  const [serverInstructions, setServerInstructions] = useState<string>('');
+  const [liveTools, setLiveTools] = useState<LiveToolSummary[]>([]);
+  const [probeSteps, setProbeSteps] = useState<ProbeStep[]>([]);
+  const [probing, setProbing] = useState(false);
+  const [showInstructions, setShowInstructions] = useState(false);
 
   useEffect(() => {
     document.documentElement.classList.toggle('dark', darkMode);
   }, [darkMode]);
 
-  useEffect(() => {
-    apiClient
-      .getAuthStatus()
-      .then((s) => setAuthStatus(s))
-      .catch((err) => {
-        setBootError(err instanceof Error ? err.message : 'Unable to reach Verprax server.');
+  const origin =
+    typeof window !== 'undefined' ? window.location.origin : 'http://localhost:3000';
+  const mcpUrl = `${origin}/mcp`;
+
+  const runLiveConformanceProbe = async () => {
+    setProbing(true);
+    const steps: ProbeStep[] = [];
+    let sessionId: string | null = null;
+    let negotiatedVersion = '2025-06-18';
+
+    const measure = async (
+      label: string,
+      fn: () => Promise<{ ok: boolean; httpStatus: number; detail: string }>,
+    ) => {
+      const start = performance.now();
+      try {
+        const res = await fn();
+        steps.push({
+          label,
+          ok: res.ok,
+          httpStatus: res.httpStatus,
+          latencyMs: Math.max(1, Math.round(performance.now() - start)),
+          detail: res.detail,
+        });
+      } catch (err) {
+        steps.push({
+          label,
+          ok: false,
+          httpStatus: 0,
+          latencyMs: Math.max(1, Math.round(performance.now() - start)),
+          detail: err instanceof Error ? err.message : 'Request error',
+        });
+      }
+    };
+
+    // 1. Initialize & check server-wide autonomous instructions
+    await measure('initialize + server instructions', async () => {
+      const res = await fetch('/mcp', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Accept: 'application/json, text/event-stream' },
+        body: JSON.stringify({
+          jsonrpc: '2.0',
+          id: 1,
+          method: 'initialize',
+          params: {
+            protocolVersion: '2025-06-18',
+            capabilities: {},
+            clientInfo: { name: 'verprax-conformance-probe', version: '0.2.0' },
+          },
+        }),
       });
-  }, []);
-
-  const refreshGlobalData = useCallback(async (preferredProjectId?: string | null) => {
-    const [projRes, tokRes, audRes] = await Promise.all([
-      apiClient.listProjects(),
-      apiClient.listTokens(),
-      apiClient.listAuditLogs(),
-    ]);
-    setProjects(projRes.projects);
-    setAllEnvironments(projRes.environments);
-    setTokens(tokRes.tokens);
-    setAuditLogs(audRes.auditLogs);
-
-    const nextId =
-      preferredProjectId !== undefined
-        ? preferredProjectId
-        : activeProjectId && projRes.projects.some((p) => p.id === activeProjectId)
-          ? activeProjectId
-          : projRes.projects[0]?.id ?? null;
-
-    setActiveProjectId(nextId);
-
-    if (nextId) {
-      const ws = await apiClient.getWorkspace(nextId);
-      setSnapshot(ws);
-      setRedactionPolicy(ws.redactionPolicy);
-    } else {
-      setSnapshot(null);
-    }
-  }, [activeProjectId]);
-
-  const refreshActiveWorkspace = useCallback(async (projectId: string | null) => {
-    if (!projectId) {
-      setSnapshot(null);
-      return;
-    }
-    const [ws, audRes] = await Promise.all([
-      apiClient.getWorkspace(projectId),
-      apiClient.listAuditLogs(),
-    ]);
-    setSnapshot(ws);
-    setRedactionPolicy(ws.redactionPolicy);
-    setAuditLogs(audRes.auditLogs);
-  }, []);
-
-  const handleClaim = async (email: string, password: string) => {
-    const res = await apiClient.claimWorkspace(email, password);
-    apiClient.setToken(res.token);
-    setAuthActor(res.actor);
-    setAuthStatus({ initialized: true, mode: 'claimed_password', adminEmail: email });
-    await refreshGlobalData(null);
-  };
-
-  const handleLogin = async (password: string) => {
-    const res = await apiClient.login(password);
-    apiClient.setToken(res.token);
-    setAuthActor(res.actor);
-    await refreshGlobalData();
-  };
-
-  const handleSignOut = () => {
-    apiClient.setToken(null);
-    setAuthActor(null);
-    setProjects([]);
-    setAllEnvironments([]);
-    setSnapshot(null);
-    setActiveProjectId(null);
-  };
-
-  const handleSelectProject = async (projectId: string) => {
-    setActiveProjectId(projectId);
-    setSelectedTraceId(null);
-    setReplayTraceId(null);
-    setLastIngestionNotice(null);
-    await refreshActiveWorkspace(projectId);
-  };
-
-  const handleCreateProject = async (input: {
-    name: string;
-    slug: string;
-    repositoryUrl: string;
-    languages: string[];
-    retentionDays: number;
-    allowedReplayHosts: string[];
-  }) => {
-    const res = await apiClient.createProject(input);
-    await refreshGlobalData(res.project.id);
-  };
-
-  const handleUpdateAllowedHosts = async (projectId: string, hosts: string[]) => {
-    await apiClient.updateAllowedHosts(projectId, hosts);
-    await refreshGlobalData(activeProjectId);
-  };
-
-  const handleAddEnvironment = async (projectId: string, name: string, kind: EnvironmentKind) => {
-    await apiClient.addEnvironment(projectId, name, kind);
-    await refreshGlobalData(activeProjectId);
-  };
-
-  const handleDeleteProject = async (projectId: string) => {
-    await apiClient.deleteProject(projectId);
-    await refreshGlobalData(activeProjectId === projectId ? null : activeProjectId);
-  };
-
-  const handleExportProject = async (projectId: string) => {
-    const bundle = await apiClient.exportProject(projectId);
-    const proj = projects.find((p) => p.id === projectId);
-    const blob = new Blob([JSON.stringify(bundle, null, 2)], { type: 'application/json' });
-    const url = URL.createObjectURL(blob);
-    const a = document.createElement('a');
-    a.href = url;
-    a.download = `${proj?.slug ?? projectId}-verprax-export.json`;
-    a.click();
-    URL.revokeObjectURL(url);
-  };
-
-  const handleSubmitOtlpPayload = async (
-    environmentId: string,
-    payload: Record<string, unknown>,
-  ): Promise<OtlpIngestResponse> => {
-    if (!activeProjectId) throw new Error('No active project selected.');
-    const res = await apiClient.ingestOtlpPayload(activeProjectId, environmentId, payload);
-    setLastIngestionNotice(
-      `Persisted ${res.accepted} OTLP span(s) to SQLite (${res.redactedFields} sensitive fields redacted, ${res.deduplicated} deduplicated).`,
-    );
-    await refreshActiveWorkspace(activeProjectId);
-    return res;
-  };
-
-  const handleToggleConfirmWorkflow = async (workflowId: string) => {
-    if (!activeProjectId) return;
-    await apiClient.toggleConfirmWorkflow(activeProjectId, workflowId);
-    await refreshActiveWorkspace(activeProjectId);
-  };
-
-  const handleProposeScenarios = async (wf: DiscoveredWorkflow) => {
-    if (!activeProjectId) return;
-    await apiClient.proposeScenarios(activeProjectId, wf.id);
-    await refreshActiveWorkspace(activeProjectId);
-    setActiveSection('scenarios');
-  };
-
-  const handleSaveContractYaml = async (rawYaml: string, contractId?: string) => {
-    if (!activeProjectId) throw new Error('No active project selected.');
-    const res = await apiClient.saveContract(activeProjectId, rawYaml, contractId);
-    await refreshActiveWorkspace(activeProjectId);
-    return res.contract;
-  };
-
-  const handleCreateScenario = async (input: {
-    title: string;
-    category: ScenarioCategory;
-    sourceWorkflow: string;
-    targetEnvironmentId: string;
-    httpMethod: string;
-    targetUrl: string;
-    expectedStatus: number;
-    maxLatencyMs: number;
-    expectedBodySubstring?: string;
-    prohibitedBodySubstring?: string;
-  }) => {
-    if (!activeProjectId) throw new Error('No active project selected.');
-    await apiClient.createScenario(activeProjectId, input);
-    await refreshActiveWorkspace(activeProjectId);
-  };
-
-  const handleApproveScenario = async (scenarioId: string) => {
-    if (!activeProjectId) return;
-    await apiClient.approveScenario(activeProjectId, scenarioId);
-    await refreshActiveWorkspace(activeProjectId);
-  };
-
-  const handleRunScenario = async (scn: ScenarioRecord): Promise<HttpExecutionResponse> => {
-    if (!activeProjectId) throw new Error('No active project selected.');
-    const outcome = await apiClient.runScenario(activeProjectId, scn.id);
-    await refreshActiveWorkspace(activeProjectId);
-    return outcome;
-  };
-
-  const handleExecuteReplay = async (input: {
-    sourceTraceId: string;
-    targetEnvironmentId: string;
-    method: string;
-    targetUrl: string;
-  }): Promise<HttpExecutionResponse> => {
-    if (!activeProjectId) throw new Error('No active project selected.');
-    const outcome = await apiClient.executeReplay(activeProjectId, input);
-    await refreshActiveWorkspace(activeProjectId);
-    return outcome;
-  };
-
-  const handleCreateToken = async (name: string, projectId: string | null) => {
-    const res = await apiClient.createToken({
-      name,
-      scopes: ['ingest', 'mcp', 'read'],
-      projectId,
+      sessionId = res.headers.get('mcp-session-id');
+      const data = (await res.json()) as {
+        result?: { protocolVersion?: string; instructions?: string; serverInfo?: { version?: string } };
+      };
+      if (data.result?.protocolVersion) negotiatedVersion = data.result.protocolVersion;
+      if (data.result?.instructions) setServerInstructions(data.result.instructions);
+      const ok = res.ok && Boolean(sessionId) && Boolean(data.result?.instructions);
+      return {
+        ok,
+        httpStatus: res.status,
+        detail: ok
+          ? `v${data.result?.serverInfo?.version ?? '0.2.0'} · ${negotiatedVersion} · ${data.result?.instructions?.length ?? 0} chars instructions`
+          : 'Missing session or instructions',
+      };
     });
-    const [tokRes, audRes] = await Promise.all([
-      apiClient.listTokens(),
-      apiClient.listAuditLogs(),
-    ]);
-    setTokens(tokRes.tokens);
-    setAuditLogs(audRes.auditLogs);
-    return res;
+
+    const sessionHeaders: Record<string, string> = {
+      'Content-Type': 'application/json',
+      Accept: 'application/json, text/event-stream',
+      'MCP-Protocol-Version': negotiatedVersion,
+    };
+    if (sessionId) sessionHeaders['Mcp-Session-Id'] = sessionId;
+
+    // 2. notifications/initialized -> 202 empty
+    await measure('notifications/initialized', async () => {
+      const res = await fetch('/mcp', {
+        method: 'POST',
+        headers: sessionHeaders,
+        body: JSON.stringify({ jsonrpc: '2.0', method: 'notifications/initialized' }),
+      });
+      const text = await res.text();
+      return {
+        ok: res.status === 202 && text.length === 0,
+        httpStatus: res.status,
+        detail: res.status === 202 ? 'HTTP 202 Accepted (empty body)' : `Got HTTP ${res.status}`,
+      };
+    });
+
+    // 3. tools/list -> 32 autonomous tools
+    await measure('tools/list (strict schemas)', async () => {
+      const res = await fetch('/mcp', {
+        method: 'POST',
+        headers: sessionHeaders,
+        body: JSON.stringify({ jsonrpc: '2.0', id: 2, method: 'tools/list' }),
+      });
+      const data = (await res.json()) as {
+        result?: {
+          tools?: Array<LiveToolSummary & { inputSchema?: { additionalProperties?: boolean } }>;
+        };
+      };
+      const tools = data.result?.tools ?? [];
+      setLiveTools(tools);
+      const strict = tools.filter((t) => t.inputSchema?.additionalProperties === false).length;
+      return {
+        ok: res.ok && tools.length === 32 && strict === 32,
+        httpStatus: res.status,
+        detail: `${tools.length} autonomous tools (${strict}/${tools.length} strict JSON Schemas)`,
+      };
+    });
+
+    // 4. verprax_get_workspace_context (zero-input autonomous discovery)
+    await measure('verprax_get_workspace_context (zero-input)', async () => {
+      const res = await fetch('/mcp', {
+        method: 'POST',
+        headers: sessionHeaders,
+        body: JSON.stringify({
+          jsonrpc: '2.0',
+          id: 3,
+          method: 'tools/call',
+          params: { name: 'verprax_get_workspace_context', arguments: {} },
+        }),
+      });
+      const data = (await res.json()) as {
+        result?: { structuredContent?: { workspace?: WorkspaceContextSummary } };
+      };
+      const ws = data.result?.structuredContent?.workspace;
+      if (ws) setWorkspaceCtx(ws);
+      return {
+        ok: res.ok && Boolean(ws?.slug),
+        httpStatus: res.status,
+        detail: ws
+          ? `Detected "${ws.slug}" via ${ws.discovery_source} (${ws.languages.join(', ')})`
+          : 'Workspace detection failed',
+      };
+    });
+
+    // 5. resources/list + prompts/list
+    await measure('resources/list & prompts/list', async () => {
+      const [rRes, pRes] = await Promise.all([
+        fetch('/mcp', {
+          method: 'POST',
+          headers: sessionHeaders,
+          body: JSON.stringify({ jsonrpc: '2.0', id: 4, method: 'resources/list' }),
+        }),
+        fetch('/mcp', {
+          method: 'POST',
+          headers: sessionHeaders,
+          body: JSON.stringify({ jsonrpc: '2.0', id: 5, method: 'prompts/list' }),
+        }),
+      ]);
+      const rData = (await rRes.json()) as { result?: { resources?: unknown[] } };
+      const pData = (await pRes.json()) as { result?: { prompts?: unknown[] } };
+      const rCount = rData.result?.resources?.length ?? 0;
+      const pCount = pData.result?.prompts?.length ?? 0;
+      return {
+        ok: rRes.ok && pRes.ok && rCount >= 7 && pCount >= 7,
+        httpStatus: rRes.status,
+        detail: `${rCount} workspace resources · ${pCount} autonomous workflow prompts`,
+      };
+    });
+
+    // 6. DELETE /mcp session teardown
+    await measure('DELETE /mcp session teardown', async () => {
+      const res = await fetch('/mcp', { method: 'DELETE', headers: sessionHeaders });
+      return {
+        ok: res.status === 204,
+        httpStatus: res.status,
+        detail: res.status === 204 ? 'HTTP 204 No Content · session revoked' : `Got HTTP ${res.status}`,
+      };
+    });
+
+    setProbeSteps(steps);
+    setProbing(false);
   };
 
-  const handleRevokeToken = async (tokenId: string) => {
-    await apiClient.revokeToken(tokenId);
-    const tokRes = await apiClient.listTokens();
-    setTokens(tokRes.tokens);
-  };
+  useEffect(() => {
+    runLiveConformanceProbe();
+  }, []);
 
-  const handleUpdateRedactionPolicy = async (next: RedactionPolicy) => {
-    const res = await apiClient.updateRedactionPolicy(next);
-    setRedactionPolicy(res.redactionPolicy);
-    if (activeProjectId) {
-      await refreshActiveWorkspace(activeProjectId);
+  const currentAdapter =
+    HARNESS_ADAPTERS.find((h) => h.id === selectedHarness) ?? HARNESS_ADAPTERS[0];
+  const configText =
+    transportTab === 'stdio'
+      ? currentAdapter.buildStdio()
+      : currentAdapter.buildHttp(mcpUrl);
+
+  const handleCopy = async (key: string, text: string) => {
+    try {
+      await navigator.clipboard.writeText(text);
+      setCopiedKey(key);
+      window.setTimeout(() => setCopiedKey(null), 1800);
+    } catch {
+      // ignore clipboard policy restriction
     }
   };
 
-  const handleInvokeMcpRpc = async (body: {
-    jsonrpc: '2.0';
-    id: string | number;
-    method: string;
-    params?: Record<string, unknown>;
-  }) => {
-    const res = await apiClient.invokeMcpRpc(body);
-    if (activeProjectId) {
-      await refreshActiveWorkspace(activeProjectId);
-    }
-    return res;
-  };
-
-  if (bootError) {
-    return (
-      <div className="min-h-screen flex items-center justify-center bg-slate-50 dark:bg-[#0B0F17] p-6">
-        <div className="max-w-md bg-white dark:bg-[#111827] border border-red-200 dark:border-red-900 rounded-xl p-6 space-y-2">
-          <h1 className="text-base font-semibold text-red-700 dark:text-red-400">
-            Verprax Server Unreachable
-          </h1>
-          <p className="text-xs text-slate-600 dark:text-slate-400">{bootError}</p>
-        </div>
-      </div>
-    );
-  }
-
-  if (!authStatus) {
-    return (
-      <div className="min-h-screen flex items-center justify-center bg-slate-50 dark:bg-[#0B0F17] text-xs font-mono text-slate-500">
-        Connecting to Verprax SQLite workspace...
-      </div>
-    );
-  }
-
-  if (!authActor) {
-    return <AuthGate status={authStatus} onClaim={handleClaim} onLogin={handleLogin} />;
-  }
-
-  const activeProject = snapshot?.project ?? projects.find((p) => p.id === activeProjectId) ?? null;
-  const projectEnvs = snapshot?.environments ?? [];
-  const projectEvents = snapshot?.events ?? [];
-  const projectWorkflows = snapshot?.workflows ?? [];
-  const behaviourGraph = snapshot?.graph ?? { projectId: '', nodes: [], edges: [] };
-  const projectContracts = snapshot?.contracts ?? [];
-  const projectScenarios = snapshot?.scenarios ?? [];
-  const projectRuns = snapshot?.runs ?? [];
-  const regressionFindings = snapshot?.findings ?? [];
-
-  const currentNavLabel =
-    NAV_ITEMS.find((n) => n.id === activeSection)?.label ?? 'Overview';
-
-  const requireProjectPrompt = (
-    <div className="bg-white dark:bg-[#111827] border border-slate-200 dark:border-slate-800 rounded-xl p-8 max-w-xl space-y-3">
-      <h2 className="text-base font-semibold text-slate-900 dark:text-slate-100">
-        Select or Register a Project
-      </h2>
-      <p className="text-xs text-slate-600 dark:text-slate-400 leading-relaxed">
-        No active project is registered in this workspace yet. Create a project first to scope telemetry, contracts, scenarios, and MCP invocations.
-      </p>
-      <button
-        type="button"
-        onClick={() => setActiveSection('projects')}
-        className="px-4 py-2 text-xs font-medium rounded-lg bg-blue-700 hover:bg-blue-800 text-white"
-      >
-        Go to Projects
-      </button>
-    </div>
-  );
+  const allPassed = probeSteps.length > 0 && probeSteps.every((s) => s.ok);
 
   return (
-    <div className="min-h-screen flex bg-slate-50 dark:bg-[#0B0F17] text-slate-900 dark:text-slate-100">
-      {/* Desktop Sidebar */}
-      <aside
-        aria-label="Primary Navigation"
-        className="hidden lg:flex lg:flex-col lg:w-64 shrink-0 border-r border-slate-200 dark:border-slate-800 bg-white dark:bg-[#111827]"
-      >
-        <div className="h-16 px-5 flex items-center gap-2.5 border-b border-slate-200 dark:border-slate-800">
-          <svg
-            viewBox="0 0 64 64"
-            className="w-7 h-7 shrink-0"
-            fill="none"
-            aria-hidden="true"
-          >
-            <rect width="64" height="64" rx="14" fill="#0F172A" />
-            <path
-              d="M16 18L30.5 47H33.5L48 18"
-              stroke="#E2E8F0"
-              strokeWidth="4.5"
-              strokeLinecap="round"
-              strokeLinejoin="round"
-            />
-            <path
-              d="M25 18L32 32.5L39 18"
-              stroke="#3B82F6"
-              strokeWidth="4.5"
-              strokeLinecap="round"
-              strokeLinejoin="round"
-            />
-            <circle cx="32" cy="48" r="3.5" fill="#16A34A" />
-          </svg>
-          <span className="text-base font-bold tracking-tight text-slate-900 dark:text-slate-50 whitespace-nowrap shrink-0">
-            {BRAND_METADATA.name}
-          </span>
-        </div>
+    <div className="min-h-screen bg-slate-50 dark:bg-[#0B0F17] text-slate-900 dark:text-slate-100">
+      <header className="border-b border-slate-200 dark:border-slate-800 bg-white dark:bg-[#111827]">
+        <div className="max-w-5xl mx-auto px-4 sm:px-6 h-16 flex items-center justify-between gap-4">
+          <div className="flex items-center gap-3 min-w-0">
+            <svg viewBox="0 0 64 64" className="w-7 h-7 shrink-0" fill="none" aria-hidden="true">
+              <rect width="64" height="64" rx="14" fill="#0F172A" />
+              <path
+                d="M16 18L30.5 47H33.5L48 18"
+                stroke="#E2E8F0"
+                strokeWidth="4.5"
+                strokeLinecap="round"
+                strokeLinejoin="round"
+              />
+              <path
+                d="M25 18L32 32.5L39 18"
+                stroke="#3B82F6"
+                strokeWidth="4.5"
+                strokeLinecap="round"
+                strokeLinejoin="round"
+              />
+              <circle cx="32" cy="48" r="3.5" fill="#16A34A" />
+            </svg>
+            <div className="min-w-0">
+              <h1 className="text-sm font-bold tracking-tight text-slate-900 dark:text-slate-50 truncate">
+                {BRAND_METADATA.name} — Headless Autonomous MCP Server
+              </h1>
+              <p className="text-xs text-slate-500 dark:text-slate-400 truncate">
+                One MCP. Any AI coding harness. Zero standalone dashboard or manual operation.
+              </p>
+            </div>
+          </div>
 
-        <nav className="flex-1 overflow-y-auto px-3 py-4 space-y-0.5">
-          {NAV_ITEMS.map((item) => {
-            const Icon = item.icon;
-            const active = activeSection === item.id;
-            return (
+          <button
+            type="button"
+            aria-label={darkMode ? 'Switch to light theme' : 'Switch to dark theme'}
+            onClick={() => setDarkMode((d) => !d)}
+            className="p-2 rounded-lg border border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800 shrink-0"
+          >
+            {darkMode ? <Sun className="w-4 h-4" /> : <Moon className="w-4 h-4" />}
+          </button>
+        </div>
+      </header>
+
+      <main className="max-w-5xl mx-auto px-4 sm:px-6 py-8 space-y-8">
+        {/* Headless Identity & Auto-Discovered Workspace */}
+        <section className="space-y-4">
+          <div className="flex flex-col sm:flex-row sm:items-end justify-between gap-4">
+            <div className="space-y-1.5 max-w-2xl">
+              <h2 className="text-xl font-semibold tracking-tight text-slate-900 dark:text-slate-50">
+                Attach Once. Operated Autonomously by Your AI Harness.
+              </h2>
+              <p className="text-sm text-slate-600 dark:text-slate-400">
+                Verprax is a headless, local-first Rust MCP server (with local SQLite storage and zero external daemons). Connect it once to Claude Code, Codex, Cursor, Windsurf, Gemini CLI, or VS Code Copilot—your AI automatically discovers the active workspace, investigates failures, plans verifications, and records real test evidence.
+              </p>
+            </div>
+            <button
+              type="button"
+              onClick={runLiveConformanceProbe}
+              disabled={probing}
+              className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-medium rounded-lg bg-blue-700 hover:bg-blue-800 disabled:opacity-60 text-white shrink-0 self-start sm:self-auto"
+            >
+              <Play className="w-3.5 h-3.5" aria-hidden="true" />
+              <span>{probing ? 'Probing MCP…' : 'Re-run MCP Conformance Probe'}</span>
+            </button>
+          </div>
+
+          {/* Live Auto-Discovered Workspace Strip */}
+          {workspaceCtx && (
+            <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
+              <div className="bg-white dark:bg-[#111827] border border-slate-200 dark:border-slate-800 rounded-xl p-4 space-y-1">
+                <div className="text-[11px] font-medium text-slate-500 dark:text-slate-400">
+                  Auto-Detected Active Workspace
+                </div>
+                <div className="text-sm font-semibold font-mono text-slate-900 dark:text-slate-50 truncate">
+                  {workspaceCtx.slug}
+                </div>
+                <div className="text-[11px] font-mono text-slate-500 dark:text-slate-400 truncate">
+                  via {workspaceCtx.discovery_source}
+                </div>
+              </div>
+
+              <div className="bg-white dark:bg-[#111827] border border-slate-200 dark:border-slate-800 rounded-xl p-4 space-y-1">
+                <div className="text-[11px] font-medium text-slate-500 dark:text-slate-400">
+                  Detected Stack & Test Commands
+                </div>
+                <div className="text-xs font-mono text-slate-900 dark:text-slate-100 truncate">
+                  {workspaceCtx.languages.join(' · ') || 'Generic'}
+                </div>
+                <div className="text-[11px] font-mono text-slate-500 dark:text-slate-400 truncate">
+                  {workspaceCtx.test_commands.join(' | ') || 'No test scripts indexed yet'}
+                </div>
+              </div>
+
+              <div className="bg-white dark:bg-[#111827] border border-slate-200 dark:border-slate-800 rounded-xl p-4 space-y-1">
+                <div className="text-[11px] font-medium text-slate-500 dark:text-slate-400">
+                  Headless Transports
+                </div>
+                <div className="text-xs font-mono text-slate-900 dark:text-slate-100 truncate">
+                  STDIO: verprax serve --transport stdio
+                </div>
+                <div className="text-[11px] font-mono text-slate-500 dark:text-slate-400 truncate">
+                  HTTP: {mcpUrl}
+                </div>
+              </div>
+            </div>
+          )}
+        </section>
+
+        {/* One-Time Harness Registration */}
+        <section className="bg-white dark:bg-[#111827] border border-slate-200 dark:border-slate-800 rounded-xl overflow-hidden">
+          <div className="px-5 py-4 border-b border-slate-200 dark:border-slate-800 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+            <div>
+              <h3 className="text-sm font-semibold text-slate-900 dark:text-slate-100">
+                One-Time AI Harness Integration
+              </h3>
+              <p className="text-xs text-slate-500 dark:text-slate-400">
+                Host-managed STDIO is the primary local transport; Streamable HTTP is available for remote or shared sessions.
+              </p>
+            </div>
+            <div className="inline-flex rounded-lg border border-slate-200 dark:border-slate-700 p-0.5 text-xs self-start sm:self-auto">
               <button
-                key={item.id}
                 type="button"
-                onClick={() => setActiveSection(item.id)}
-                className={`w-full flex items-center gap-2.5 px-3 py-2 text-sm rounded-lg transition-colors whitespace-nowrap shrink-0 text-left ${
-                  active
-                    ? 'bg-slate-900 dark:bg-slate-100 text-white dark:text-slate-900 font-medium'
-                    : 'text-slate-600 dark:text-slate-400 hover:bg-slate-100 dark:hover:bg-slate-800/70 hover:text-slate-900 dark:hover:text-slate-100'
+                onClick={() => setTransportTab('stdio')}
+                className={`px-3 py-1 rounded-md font-medium transition-colors ${
+                  transportTab === 'stdio'
+                    ? 'bg-slate-900 dark:bg-slate-100 text-white dark:text-slate-900'
+                    : 'text-slate-600 dark:text-slate-400'
                 }`}
               >
-                <Icon className="w-4 h-4 shrink-0" aria-hidden="true" />
-                <span className="truncate">{item.label}</span>
+                STDIO (Primary Local)
               </button>
-            );
-          })}
-        </nav>
-      </aside>
-
-      {/* Mobile Navigation Drawer */}
-      {mobileNavOpen && (
-        <div className="fixed inset-0 z-50 lg:hidden flex">
-          <div
-            className="fixed inset-0 bg-slate-950/50"
-            onClick={() => setMobileNavOpen(false)}
-          />
-          <aside className="relative w-72 max-w-[85vw] bg-white dark:bg-[#111827] h-full flex flex-col border-r border-slate-200 dark:border-slate-800">
-            <div className="h-14 px-4 flex items-center justify-between border-b border-slate-200 dark:border-slate-800">
-              <span className="text-base font-bold text-slate-900 dark:text-slate-50">
-                {BRAND_METADATA.name}
-              </span>
               <button
                 type="button"
-                aria-label="Close navigation menu"
-                onClick={() => setMobileNavOpen(false)}
-                className="p-2 rounded-lg text-slate-600 dark:text-slate-300"
+                onClick={() => setTransportTab('http')}
+                className={`px-3 py-1 rounded-md font-medium transition-colors ${
+                  transportTab === 'http'
+                    ? 'bg-slate-900 dark:bg-slate-100 text-white dark:text-slate-900'
+                    : 'text-slate-600 dark:text-slate-400'
+                }`}
               >
-                <X className="w-5 h-5" aria-hidden="true" />
+                Streamable HTTP
               </button>
             </div>
-            <nav className="flex-1 overflow-y-auto p-3 space-y-1">
-              {NAV_ITEMS.map((item) => {
-                const Icon = item.icon;
-                const active = activeSection === item.id;
-                return (
-                  <button
-                    key={item.id}
-                    type="button"
-                    onClick={() => {
-                      setActiveSection(item.id);
-                      setMobileNavOpen(false);
-                    }}
-                    className={`w-full flex items-center gap-2.5 px-3 py-2.5 text-sm rounded-lg text-left ${
-                      active
-                        ? 'bg-slate-900 dark:bg-slate-100 text-white dark:text-slate-900 font-medium'
-                        : 'text-slate-700 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800'
-                    }`}
-                  >
-                    <Icon className="w-4 h-4 shrink-0" aria-hidden="true" />
-                    <span>{item.label}</span>
-                  </button>
-                );
-              })}
-            </nav>
-          </aside>
-        </div>
-      )}
+          </div>
 
-      {/* Main Content Area */}
-      <div className="flex-1 flex flex-col min-w-0">
-        <header className="h-16 px-4 lg:px-8 border-b border-slate-200 dark:border-slate-800 bg-white dark:bg-[#111827] flex items-center justify-between gap-4 shrink-0">
-          <div className="flex items-center gap-3 min-w-0">
-            <button
-              type="button"
-              aria-label="Open navigation menu"
-              onClick={() => setMobileNavOpen(true)}
-              className="lg:hidden p-2 rounded-lg border border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-200"
-            >
-              <Menu className="w-4 h-4" aria-hidden="true" />
-            </button>
-            <div className="flex items-center gap-2 text-sm truncate">
-              <span className="text-slate-500 dark:text-slate-400 hidden sm:inline">
-                {activeProject?.name ?? 'Workspace'}
+          <div
+            role="tablist"
+            aria-label="Supported AI Coding Harnesses"
+            className="px-5 pt-2 border-b border-slate-200 dark:border-slate-800 flex items-center gap-1 overflow-x-auto"
+          >
+            {HARNESS_ADAPTERS.map((h) => {
+              const active = h.id === selectedHarness;
+              return (
+                <button
+                  key={h.id}
+                  role="tab"
+                  aria-selected={active}
+                  type="button"
+                  onClick={() => setSelectedHarness(h.id)}
+                  className={`px-3 py-2 text-xs font-medium whitespace-nowrap shrink-0 border-b-2 transition-colors ${
+                    active
+                      ? 'border-blue-700 dark:border-blue-400 text-slate-900 dark:text-slate-50'
+                      : 'border-transparent text-slate-500 dark:text-slate-400 hover:text-slate-800 dark:hover:text-slate-200'
+                  }`}
+                >
+                  {h.name}
+                </button>
+              );
+            })}
+          </div>
+
+          <div className="p-5 space-y-4">
+            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 text-xs">
+              <p className="text-slate-600 dark:text-slate-300">{currentAdapter.primaryNote}</p>
+              <span className="font-mono text-[11px] text-slate-500 dark:text-slate-400 shrink-0">
+                Config: {currentAdapter.configPath}
               </span>
-              <span className="text-slate-300 dark:text-slate-700 hidden sm:inline">/</span>
-              <h1 className="font-semibold text-slate-900 dark:text-slate-50 truncate">
-                {currentNavLabel}
-              </h1>
+            </div>
+
+            <div className="space-y-2">
+              <div className="flex items-center justify-between">
+                <span className="inline-flex items-center gap-1.5 text-xs font-medium text-slate-700 dark:text-slate-300">
+                  <Terminal className="w-3.5 h-3.5 text-blue-700 dark:text-blue-400" aria-hidden="true" />
+                  <span>{transportTab === 'stdio' ? 'Host-Managed STDIO Configuration' : 'Remote Streamable HTTP Configuration'}</span>
+                </span>
+                <button
+                  type="button"
+                  onClick={() => handleCopy('cfg', configText)}
+                  className="inline-flex items-center gap-1.5 px-2.5 py-1 text-xs font-medium rounded-md border border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800"
+                >
+                  {copiedKey === 'cfg' ? <Check className="w-3.5 h-3.5 text-emerald-600" /> : <Copy className="w-3.5 h-3.5" />}
+                  <span>{copiedKey === 'cfg' ? 'Copied' : 'Copy'}</span>
+                </button>
+              </div>
+              <pre className="p-4 rounded-lg bg-slate-950 text-slate-100 text-xs font-mono overflow-x-auto leading-relaxed">
+                <code>{configText}</code>
+              </pre>
+            </div>
+
+            <div className="text-xs text-slate-500 dark:text-slate-400 flex flex-wrap items-center justify-between gap-2 pt-1 border-t border-slate-100 dark:border-slate-800">
+              <span>
+                Host instruction adapter: <code className="font-mono text-slate-700 dark:text-slate-300">{currentAdapter.instructionPath}</code>
+              </span>
+              <span className="font-mono text-[11px]">
+                CLI installer: verprax install --harness {currentAdapter.id} --dry-run
+              </span>
             </div>
           </div>
+        </section>
 
-          <div className="flex items-center gap-3 shrink-0">
-            {projects.length > 0 && (
-              <>
-                <label htmlFor="header-project-select" className="sr-only">
-                  Select active project
-                </label>
-                <select
-                  id="header-project-select"
-                  value={activeProject?.id ?? ''}
-                  onChange={(e) => handleSelectProject(e.target.value)}
-                  className="hidden sm:block px-3 py-1.5 text-xs font-medium rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 text-slate-800 dark:text-slate-200 max-w-[260px] truncate"
-                >
-                  {projects.map((p) => (
-                    <option key={p.id} value={p.id}>
-                      {p.name}
-                    </option>
-                  ))}
-                </select>
-              </>
-            )}
+        {/* Live MCP Conformance Probe & Autonomous Server Instructions */}
+        <section className="bg-white dark:bg-[#111827] border border-slate-200 dark:border-slate-800 rounded-xl overflow-hidden">
+          <div className="px-5 py-4 border-b border-slate-200 dark:border-slate-800 flex flex-wrap items-center justify-between gap-3">
+            <div className="flex items-center gap-2">
+              {allPassed ? (
+                <CheckCircle2 className="w-4 h-4 text-emerald-600 dark:text-emerald-400" aria-hidden="true" />
+              ) : (
+                <XCircle className="w-4 h-4 text-amber-600 dark:text-amber-400" aria-hidden="true" />
+              )}
+              <h3 className="text-sm font-semibold text-slate-900 dark:text-slate-100">
+                Live Headless MCP Protocol Conformance ({probeSteps.filter((s) => s.ok).length}/{probeSteps.length} passed)
+              </h3>
+            </div>
             <button
               type="button"
-              aria-label={darkMode ? 'Switch to light theme' : 'Switch to dark theme'}
-              onClick={() => setDarkMode((d) => !d)}
-              className="p-2 rounded-lg border border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800 transition-colors shrink-0"
+              onClick={() => setShowInstructions((v) => !v)}
+              className="text-xs font-medium text-blue-700 dark:text-blue-400 hover:underline"
             >
-              {darkMode ? (
-                <Sun className="w-4 h-4" aria-hidden="true" />
-              ) : (
-                <Moon className="w-4 h-4" aria-hidden="true" />
-              )}
+              {showInstructions ? 'Hide Server Instructions' : 'Inspect Server Instructions Sent on Initialize'}
             </button>
           </div>
-        </header>
 
-        <main className="flex-1 p-4 lg:p-8 max-w-[1320px] w-full mx-auto">
-          {activeSection === 'overview' && (
-            <OverviewView
-              project={activeProject}
-              environments={projectEnvs}
-              events={projectEvents}
-              workflows={projectWorkflows}
-              contracts={projectContracts}
-              scenarios={projectScenarios}
-              findings={regressionFindings}
-              runs={projectRuns}
-              onNavigate={setActiveSection}
-            />
+          {showInstructions && serverInstructions && (
+            <div className="p-5 border-b border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-900/40">
+              <pre className="text-xs font-mono text-slate-800 dark:text-slate-200 whitespace-pre-wrap leading-relaxed">
+                {serverInstructions}
+              </pre>
+            </div>
           )}
 
-          {activeSection === 'projects' && (
-            <ProjectsView
-              projects={projects}
-              environments={allEnvironments}
-              activeProjectId={activeProject?.id ?? null}
-              onSelectProject={handleSelectProject}
-              onCreateProject={handleCreateProject}
-              onUpdateAllowedHosts={handleUpdateAllowedHosts}
-              onAddEnvironment={handleAddEnvironment}
-              onDeleteProject={handleDeleteProject}
-              onExportProject={handleExportProject}
-            />
-          )}
+          <div className="overflow-x-auto">
+            <table className="w-full text-left text-xs">
+              <thead>
+                <tr className="border-b border-slate-200 dark:border-slate-800 text-[11px] uppercase tracking-wider text-slate-500 dark:text-slate-400">
+                  <th className="py-2.5 px-5 font-medium">Protocol Step</th>
+                  <th className="py-2.5 px-4 font-medium">HTTP</th>
+                  <th className="py-2.5 px-4 font-medium">Latency</th>
+                  <th className="py-2.5 px-5 font-medium">Live Verification</th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-slate-100 dark:divide-slate-800/80">
+                {probeSteps.map((s) => (
+                  <tr key={s.label}>
+                    <td className="py-2.5 px-5 font-mono text-[11px] font-medium text-slate-900 dark:text-slate-100 whitespace-nowrap">
+                      {s.label}
+                    </td>
+                    <td className="py-2.5 px-4 font-mono text-[11px] whitespace-nowrap">
+                      <span className={s.ok ? 'text-emerald-700 dark:text-emerald-400' : 'text-red-600 dark:text-red-400'}>
+                        {s.httpStatus || 'ERR'}
+                      </span>
+                    </td>
+                    <td className="py-2.5 px-4 font-mono text-[11px] text-slate-500 whitespace-nowrap">
+                      {s.latencyMs} ms
+                    </td>
+                    <td className="py-2.5 px-5 text-slate-600 dark:text-slate-300">
+                      {s.detail}
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        </section>
 
-          {activeSection === 'behaviour-map' &&
-            (activeProject ? (
-              <BehaviourMapView
-                graph={behaviourGraph}
-                onInspectTrace={(tid) => {
-                  setSelectedTraceId(tid);
-                  setActiveSection('runtime-explorer');
-                }}
-                onNavigateContracts={() => setActiveSection('contracts')}
-              />
-            ) : (
-              requireProjectPrompt
-            ))}
-
-          {activeSection === 'workflows' &&
-            (activeProject ? (
-              <WorkflowsView
-                workflows={projectWorkflows}
-                environments={projectEnvs}
-                onToggleConfirm={handleToggleConfirmWorkflow}
-                onProposeScenarios={handleProposeScenarios}
-                onInspectTrace={(tid) => {
-                  setSelectedTraceId(tid);
-                  setActiveSection('runtime-explorer');
-                }}
-              />
-            ) : (
-              requireProjectPrompt
-            ))}
-
-          {activeSection === 'runtime-explorer' &&
-            (activeProject ? (
-              <RuntimeExplorerView
-                project={activeProject}
-                events={projectEvents}
-                environments={projectEnvs}
-                selectedTraceId={selectedTraceId}
-                onSelectTrace={setSelectedTraceId}
-                onSubmitOtlpPayload={handleSubmitOtlpPayload}
-                onSendToReplay={(tid) => {
-                  setReplayTraceId(tid);
-                  setActiveSection('reality-replay');
-                }}
-                lastIngestionNotice={lastIngestionNotice}
-              />
-            ) : (
-              requireProjectPrompt
-            ))}
-
-          {activeSection === 'scenarios' &&
-            (activeProject ? (
-              <ScenariosView
-                project={activeProject}
-                scenarios={projectScenarios}
-                environments={projectEnvs}
-                onApproveScenario={handleApproveScenario}
-                onRunScenario={handleRunScenario}
-                onCreateScenario={handleCreateScenario}
-              />
-            ) : (
-              requireProjectPrompt
-            ))}
-
-          {activeSection === 'reality-replay' &&
-            (activeProject ? (
-              <RealityReplayView
-                project={activeProject}
-                events={projectEvents}
-                environments={projectEnvs}
-                initialTraceId={replayTraceId}
-                onExecuteReplay={handleExecuteReplay}
-              />
-            ) : (
-              requireProjectPrompt
-            ))}
-
-          {activeSection === 'contracts' &&
-            (activeProject ? (
-              <BehaviourContractsView
-                contracts={projectContracts}
-                onSaveContractYaml={handleSaveContractYaml}
-              />
-            ) : (
-              requireProjectPrompt
-            ))}
-
-          {activeSection === 'comparisons' &&
-            (activeProject ? (
-              <ComparisonsView
-                projectId={activeProject.id}
-                events={projectEvents}
-                environments={projectEnvs}
-                contracts={projectContracts}
-                onInspectTrace={(tid) => {
-                  setSelectedTraceId(tid);
-                  setActiveSection('runtime-explorer');
-                }}
-              />
-            ) : (
-              requireProjectPrompt
-            ))}
-
-          {activeSection === 'regressions' &&
-            (activeProject ? (
-              <RegressionsView
-                findings={regressionFindings}
-                onInspectTrace={(tid) => {
-                  setSelectedTraceId(tid);
-                  setActiveSection('runtime-explorer');
-                }}
-              />
-            ) : (
-              requireProjectPrompt
-            ))}
-
-          {activeSection === 'integrations' && (
-            <IntegrationsView
-              activeProject={activeProject}
-              tokens={tokens}
-              onCreateToken={handleCreateToken}
-              onRevokeToken={handleRevokeToken}
-              redactionPolicy={redactionPolicy}
-              onUpdateRedactionPolicy={handleUpdateRedactionPolicy}
-            />
-          )}
-
-          {activeSection === 'agent-connections' &&
-            (activeProject ? (
-              <AgentConnectionsView
-                project={activeProject}
-                environments={projectEnvs}
-                onInvokeMcpRpc={handleInvokeMcpRpc}
-              />
-            ) : (
-              requireProjectPrompt
-            ))}
-
-          {activeSection === 'execution-history' && (
-            <ExecutionHistoryView runs={projectRuns} auditLogs={auditLogs} />
-          )}
-
-          {activeSection === 'settings' && (
-            <SettingsView
-              actor={authActor}
-              darkMode={darkMode}
-              onToggleTheme={() => setDarkMode((d) => !d)}
-              onSignOut={handleSignOut}
-            />
-          )}
-        </main>
-      </div>
+        {/* Compact Autonomous Tool Surface Reference */}
+        {liveTools.length > 0 && (
+          <section className="bg-white dark:bg-[#111827] border border-slate-200 dark:border-slate-800 rounded-xl overflow-hidden">
+            <div className="px-5 py-4 border-b border-slate-200 dark:border-slate-800">
+              <h3 className="text-sm font-semibold text-slate-900 dark:text-slate-100">
+                Autonomous MCP Tool Surface ({liveTools.length} tools)
+              </h3>
+              <p className="text-xs text-slate-500 dark:text-slate-400">
+                Operated directly by connected AI coding harnesses with automatic workspace resolution and strict JSON Schemas.
+              </p>
+            </div>
+            <div className="overflow-x-auto max-h-[380px] overflow-y-auto">
+              <table className="w-full text-left text-xs">
+                <thead className="sticky top-0 bg-white dark:bg-[#111827] border-b border-slate-200 dark:border-slate-800 text-[11px] uppercase tracking-wider text-slate-500 dark:text-slate-400">
+                  <tr>
+                    <th className="py-2.5 px-5 font-medium">Tool</th>
+                    <th className="py-2.5 px-3 font-medium">Mode</th>
+                    <th className="py-2.5 px-5 font-medium">Autonomous Purpose</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-slate-100 dark:divide-slate-800/80">
+                  {liveTools.map((t) => {
+                    const ro = t.annotations?.readOnlyHint !== false;
+                    return (
+                      <tr key={t.name}>
+                        <td className="py-2 px-5 font-mono text-[11px] font-medium text-slate-900 dark:text-slate-100 whitespace-nowrap">
+                          {t.name}
+                        </td>
+                        <td className="py-2 px-3 font-mono text-[11px] whitespace-nowrap">
+                          <span className={ro ? 'text-slate-500 dark:text-slate-400' : 'text-amber-700 dark:text-amber-400'}>
+                            {ro ? 'readOnly' : 'guarded'}
+                          </span>
+                        </td>
+                        <td className="py-2 px-5 text-slate-600 dark:text-slate-300">
+                          {t.description}
+                        </td>
+                      </tr>
+                    );
+                  })}
+                </tbody>
+              </table>
+            </div>
+          </section>
+        )}
+      </main>
     </div>
   );
 }

@@ -1,122 +1,176 @@
-use sqlx::{postgres::PgPoolOptions, PgPool};
+use chrono::Utc;
+use sqlx::{
+    sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions},
+    SqlitePool,
+};
+use std::path::PathBuf;
+use std::str::FromStr;
 use std::time::Duration;
-use verprax_domain::{CanonicalEvent, Project, ProjectId};
+use uuid::Uuid;
 
 #[derive(Clone)]
-pub struct Database {
-    pool: PgPool,
+pub struct LocalDatabase {
+    pool: SqlitePool,
+    db_path: PathBuf,
 }
 
-impl Database {
-    pub async fn connect(database_url: &str) -> Result<Self, sqlx::Error> {
-        let pool = PgPoolOptions::new()
-            .max_connections(20)
-            .acquire_timeout(Duration::from_secs(5))
-            .connect(database_url)
-            .await?;
-        Ok(Self { pool })
+impl LocalDatabase {
+    /// Resolves the default OS-local SQLite path (~/.local/share/verprax/verprax.db or VERPRAX_DB_PATH).
+    pub fn default_db_path() -> PathBuf {
+        let env_key = verprax_brand::env_var("DB_PATH");
+        if let Ok(custom) = std::env::var(&env_key) {
+            if !custom.trim().is_empty() {
+                return PathBuf::from(custom.trim());
+            }
+        }
+        let base = dirs::data_local_dir().unwrap_or_else(|| PathBuf::from("."));
+        base.join(verprax_brand::current().brand.slug.as_str())
+            .join("verprax.db")
     }
 
-    pub fn pool(&self) -> &PgPool {
+    pub async fn open_local(path: Option<PathBuf>) -> Result<Self, sqlx::Error> {
+        let db_path = path.unwrap_or_else(Self::default_db_path);
+        if let Some(parent) = db_path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+
+        let opts = SqliteConnectOptions::from_str(&format!("sqlite://{}", db_path.display()))?
+            .create_if_missing(true)
+            .foreign_keys(true)
+            .journal_mode(SqliteJournalMode::Wal)
+            .busy_timeout(Duration::from_secs(5));
+
+        let pool = SqlitePoolOptions::new()
+            .max_connections(4)
+            .connect_with(opts)
+            .await?;
+
+        let instance = Self { pool, db_path };
+        instance.run_migrations().await?;
+        Ok(instance)
+    }
+
+    pub fn pool(&self) -> &SqlitePool {
         &self.pool
     }
 
-    pub async fn run_migrations(&self) -> Result<(), sqlx::migrate::MigrateError> {
-        sqlx::migrate!("../../migrations").run(&self.pool).await
+    pub fn path(&self) -> &PathBuf {
+        &self.db_path
     }
 
-    pub async fn insert_project(&self, project: &Project) -> Result<(), sqlx::Error> {
+    pub async fn run_migrations(&self) -> Result<(), sqlx::Error> {
+        let schema = include_str!("../../../migrations/0001_local_sqlite_schema.sql");
+        for statement in schema.split(';') {
+            let trimmed = statement.trim();
+            if !trimmed.is_empty() && !trimmed.starts_with("--") {
+                sqlx::query(trimmed).execute(&self.pool).await?;
+            }
+        }
+        Ok(())
+    }
+
+    pub async fn upsert_workspace(
+        &self,
+        slug: &str,
+        name: &str,
+        root_path: &str,
+        git_branch: Option<&str>,
+        languages: &[String],
+        frameworks: &[String],
+        test_commands: &[String],
+    ) -> Result<String, sqlx::Error> {
+        let now = Utc::now().to_rfc3339();
+        let existing: Option<(String,)> =
+            sqlx::query_as("SELECT id FROM workspaces WHERE root_path = ?1")
+                .bind(root_path)
+                .fetch_optional(&self.pool)
+                .await?;
+
+        if let Some((id,)) = existing {
+            sqlx::query(
+                "UPDATE workspaces SET git_branch = ?1, languages_json = ?2, frameworks_json = ?3, test_commands_json = ?4, last_indexed_at = ?5 WHERE id = ?6",
+            )
+            .bind(git_branch)
+            .bind(serde_json::to_string(languages).unwrap_or_else(|_| "[]".into()))
+            .bind(serde_json::to_string(frameworks).unwrap_or_else(|_| "[]".into()))
+            .bind(serde_json::to_string(test_commands).unwrap_or_else(|_| "[]".into()))
+            .bind(&now)
+            .bind(&id)
+            .execute(&self.pool)
+            .await?;
+            return Ok(id);
+        }
+
+        let id = format!("ws-{}", Uuid::new_v4().simple());
         sqlx::query(
             r#"
-            INSERT INTO projects (id, slug, name, repository_url, languages, retention_days, created_at)
-            VALUES ($1, $2, $3, $4, $5, $6, $7)
+            INSERT INTO workspaces (
+                id, slug, name, root_path, git_branch, languages_json,
+                frameworks_json, test_commands_json, last_indexed_at, created_at
+            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?9)
             "#,
         )
-        .bind(project.id.0)
-        .bind(&project.slug)
-        .bind(&project.name)
-        .bind(&project.repository_url)
-        .bind(&project.languages)
-        .bind(project.retention_days as i32)
-        .bind(project.created_at)
+        .bind(&id)
+        .bind(slug)
+        .bind(name)
+        .bind(root_path)
+        .bind(git_branch)
+        .bind(serde_json::to_string(languages).unwrap_or_else(|_| "[]".into()))
+        .bind(serde_json::to_string(frameworks).unwrap_or_else(|_| "[]".into()))
+        .bind(serde_json::to_string(test_commands).unwrap_or_else(|_| "[]".into()))
+        .bind(&now)
         .execute(&self.pool)
         .await?;
-        Ok(())
+
+        Ok(id)
     }
 
-    pub async fn insert_canonical_events(&self, events: &[CanonicalEvent]) -> Result<u64, sqlx::Error> {
-        let mut tx = self.pool.begin().await?;
-        let mut inserted = 0u64;
-        for ev in events {
-            let res = sqlx::query(
-                r#"
-                INSERT INTO telemetry_events (
-                    event_id, schema_version, project_id, environment_id,
-                    event_type, source, observed_at, trace_id, span_id,
-                    parent_span_id, service_name, operation_name, duration_ms,
-                    status, evidence_class, attributes
-                )
-                VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16)
-                ON CONFLICT (project_id, event_id) DO NOTHING
-                "#,
-            )
-            .bind(&ev.event_id)
-            .bind(&ev.schema_version)
-            .bind(ev.project_id.0)
-            .bind(ev.environment_id.0)
-            .bind(&ev.event_type)
-            .bind(&ev.source)
-            .bind(ev.timestamp)
-            .bind(&ev.trace_id)
-            .bind(&ev.span_id)
-            .bind(&ev.parent_span_id)
-            .bind(&ev.service_name)
-            .bind(&ev.operation_name)
-            .bind(ev.duration_ms as i64)
-            .bind(format!("{:?}", ev.status).to_lowercase())
-            .bind(format!("{:?}", ev.evidence_class).to_lowercase())
-            .bind(serde_json::to_value(&ev.attributes).unwrap_or_default())
-            .execute(&mut *tx)
-            .await?;
-            inserted += res.rows_affected();
-        }
-        tx.commit().await?;
-        Ok(inserted)
-    }
-
-    pub async fn claim_next_background_job(
+    pub async fn record_verification_result(
         &self,
-        worker_id: &str,
-    ) -> Result<Option<(uuid::Uuid, String, serde_json::Value)>, sqlx::Error> {
-        let row: Option<(uuid::Uuid, String, serde_json::Value)> = sqlx::query_as(
+        workspace_id: &str,
+        source: &str,
+        command_or_scenario: &str,
+        status: &str,
+        exit_code: Option<i32>,
+        duration_ms: i64,
+        git_branch: Option<&str>,
+        git_commit: Option<&str>,
+        summary: &str,
+        redacted_output: &str,
+    ) -> Result<String, sqlx::Error> {
+        let id = format!("ver-{}", &Uuid::new_v4().simple().to_string()[..10]);
+        let now = Utc::now().to_rfc3339();
+        sqlx::query(
             r#"
-            UPDATE background_jobs
-            SET status = 'running', claimed_by = $1, started_at = NOW(), attempts = attempts + 1
-            WHERE id = (
-                SELECT id FROM background_jobs
-                WHERE status = 'queued' AND run_after <= NOW()
-                ORDER BY priority DESC, created_at ASC
-                FOR UPDATE SKIP LOCKED
-                LIMIT 1
-            )
-            RETURNING id, job_type, payload
+            INSERT INTO verification_results (
+                id, workspace_id, source, command_or_scenario, status, exit_code,
+                duration_ms, git_branch, git_commit, summary, redacted_output,
+                evidence_class, recorded_at
+            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, 'observed', ?12)
             "#,
         )
-        .bind(worker_id)
-        .fetch_optional(&self.pool)
+        .bind(&id)
+        .bind(workspace_id)
+        .bind(source)
+        .bind(command_or_scenario)
+        .bind(status)
+        .bind(exit_code)
+        .bind(duration_ms)
+        .bind(git_branch)
+        .bind(git_commit)
+        .bind(summary)
+        .bind(redacted_output)
+        .bind(&now)
+        .execute(&self.pool)
         .await?;
-        Ok(row)
+
+        Ok(id)
     }
 
-    pub async fn health_check(&self) -> Result<(), sqlx::Error> {
-        sqlx::query("SELECT 1").execute(&self.pool).await?;
-        Ok(())
-    }
-
-    pub async fn count_project_events(&self, project_id: ProjectId) -> Result<i64, sqlx::Error> {
+    pub async fn count_workspace_events(&self, workspace_id: &str) -> Result<i64, sqlx::Error> {
         let (count,): (i64,) =
-            sqlx::query_as("SELECT COUNT(*) FROM telemetry_events WHERE project_id = $1")
-                .bind(project_id.0)
+            sqlx::query_as("SELECT COUNT(*) FROM telemetry_events WHERE workspace_id = ?1")
+                .bind(workspace_id)
                 .fetch_one(&self.pool)
                 .await?;
         Ok(count)

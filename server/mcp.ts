@@ -1,173 +1,945 @@
 import crypto from 'node:crypto';
+import fs from 'node:fs';
+import path from 'node:path';
 import type { AuthenticatedPrincipal } from './auth';
-import type { VerpraxDatabase } from './db';
+import type { StoredProject, VerpraxDatabase } from './db';
 import { executeRealHttpScenario } from './executor';
+import {
+  findRelevantWorkspaceFiles,
+  profileWorkspace,
+  readSafeWorkspaceFile,
+  type WorkspaceProfile,
+} from './workspace';
 import {
   assessCodeChangeImpact,
   buildBehaviourGraphFromEvents,
   compareBehaviourRuns,
   discoverWorkflowsFromEvents,
-  MCP_TOOL_CATALOG,
   proposeDeterministicScenariosForWorkflow,
+  redactEventAttributes,
   validateRealityContractYaml,
 } from '../src/engine/verpraxEngine';
 
-interface JsonRpcRequest {
-  jsonrpc: '2.0';
+export const SUPPORTED_MCP_PROTOCOL_VERSIONS = [
+  '2025-06-18',
+  '2025-03-26',
+  '2024-11-05',
+] as const;
+
+export const DEFAULT_MCP_PROTOCOL_VERSION = '2025-03-26';
+
+export interface JsonRpcMessage {
+  jsonrpc?: string;
   id?: string | number | null;
-  method: string;
+  method?: string;
   params?: Record<string, unknown>;
 }
 
-const MCP_PROMPTS = [
+export interface McpSession {
+  id: string;
+  actor: string;
+  projectScope: string | null;
+  protocolVersion: string;
+  workspaceRoots: string[];
+  createdAt: string;
+  lastSeenAt: string;
+}
+
+export class McpSessionStore {
+  private sessions = new Map<string, McpSession>();
+
+  create(
+    principal: AuthenticatedPrincipal,
+    protocolVersion: string,
+    workspaceRoots: string[] = [],
+  ): McpSession {
+    const now = new Date().toISOString();
+    const session: McpSession = {
+      id: `vpxs_${crypto.randomBytes(16).toString('hex')}`,
+      actor: principal.actor,
+      projectScope: principal.projectScope,
+      protocolVersion,
+      workspaceRoots,
+      createdAt: now,
+      lastSeenAt: now,
+    };
+    this.sessions.set(session.id, session);
+    return session;
+  }
+
+  getOwned(sessionId: string, principal: AuthenticatedPrincipal): McpSession | null {
+    const existing = this.sessions.get(sessionId);
+    if (!existing) return null;
+    if (existing.actor !== principal.actor || existing.projectScope !== principal.projectScope) {
+      return null;
+    }
+    existing.lastSeenAt = new Date().toISOString();
+    return existing;
+  }
+
+  deleteOwned(sessionId: string, principal: AuthenticatedPrincipal): boolean {
+    const owned = this.getOwned(sessionId, principal);
+    if (!owned) return false;
+    return this.sessions.delete(sessionId);
+  }
+}
+
+export interface McpHttpResult {
+  httpStatus: number;
+  body: Record<string, unknown> | Array<Record<string, unknown>> | null;
+  sessionId?: string;
+  protocolVersion?: string;
+}
+
+function loadCanonicalServerInstructions(): string {
+  try {
+    const p = path.resolve(process.cwd(), 'agent-integration/shared/server-instructions.md');
+    if (fs.existsSync(p)) {
+      return fs.readFileSync(p, 'utf8').trim();
+    }
+  } catch {
+    // fallback below
+  }
+  return 'Verprax Universal Autonomous Runtime Behaviour Intelligence MCP Server. Automatically resolves the active workspace. Query verprax_get_workspace_context on non-trivial tasks, verprax_investigate_failure when debugging, verprax_analyze_change and verprax_get_verification_plan after edits, execute real tests via your harness tools, submit outcomes via verprax_record_verification_result, and check verprax_get_completion_evidence before finishing.';
+}
+
+export const CANONICAL_SERVER_INSTRUCTIONS = loadCanonicalServerInstructions();
+
+interface AutonomousToolSpec {
+  name: string;
+  description: string;
+  readOnly: boolean;
+  properties: Record<string, Record<string, unknown>>;
+  required?: string[];
+}
+
+const OPT_QUERY = { type: 'string', description: 'Optional natural-language query, file, symbol, or workflow name.' };
+const OPT_LIMIT = { type: 'integer', minimum: 1, maximum: 50, description: 'Maximum bounded items (1-50).' };
+const OPT_SCOPE = { type: 'string', description: 'Optional project slug override (defaults automatically to active workspace).' };
+const OPT_ENV = { type: 'string', description: 'Optional environment name filter (defaults automatically).' };
+
+export const AUTONOMOUS_TOOL_SPECS: AutonomousToolSpec[] = [
+  // A. Automatic context
   {
-    name: 'understand_project_before_edit',
-    description: 'Inspect observed workflows, contracts, and failure history before modifying code.',
-    arguments: [{ name: 'project_id', required: true }],
+    name: 'verprax_get_workspace_context',
+    description: 'Automatically identify the active workspace and return repository structure, languages, frameworks, git state, test commands, and Reality Contracts.',
+    readOnly: true,
+    properties: { scope: OPT_SCOPE },
   },
   {
-    name: 'investigate_observed_failure',
-    description: 'Correlate error traces, dependency edges, and historical incidents for a failure.',
-    arguments: [{ name: 'project_id', required: true }, { name: 'trace_id', required: true }],
+    name: 'verprax_get_project_intelligence',
+    description: 'Return a concise behavioural understanding of the active project combining observed traces, contracts, memory, and coverage limitations.',
+    readOnly: true,
+    properties: { query: OPT_QUERY, scope: OPT_SCOPE, limit: OPT_LIMIT },
   },
   {
-    name: 'assess_proposed_change',
-    description: 'Assess services impacted by a commit or branch against contracts and regressions.',
-    arguments: [{ name: 'project_id', required: true }, { name: 'change_ref', required: true }],
+    name: 'verprax_get_relevant_context',
+    description: 'Retrieve workflows, contracts, historical failures, and matching non-secret files relevant to a feature, file, symbol, or task.',
+    readOnly: true,
+    properties: { query: OPT_QUERY, file_path: { type: 'string', description: 'Optional workspace-relative file path.' }, scope: OPT_SCOPE, limit: OPT_LIMIT },
+  },
+
+  // B. Behaviour discovery
+  {
+    name: 'verprax_discover_behaviour',
+    description: 'Discover or refresh observed workflows, service topology, and workspace contracts with explicit evidence provenance.',
+    readOnly: true,
+    properties: { scope: OPT_SCOPE, environment: OPT_ENV, limit: OPT_LIMIT },
   },
   {
-    name: 'author_reality_contract',
-    description: 'Draft and validate a verprax.reality.yaml behaviour contract from observed workflows.',
-    arguments: [{ name: 'project_id', required: true }],
+    name: 'verprax_get_workflow',
+    description: 'Return detailed steps, services, error rate, and sample trace refs for an observed or declared workflow.',
+    readOnly: true,
+    properties: { workflow: { type: 'string', description: 'Workflow name or ID substring.' }, scope: OPT_SCOPE },
+  },
+  {
+    name: 'verprax_get_system_dependencies',
+    description: 'Identify observed and declared service/operation dependencies in the active workspace.',
+    readOnly: true,
+    properties: { service: { type: 'string', description: 'Optional service name filter.' }, scope: OPT_SCOPE },
+  },
+  {
+    name: 'verprax_search_behaviour_memory',
+    description: 'Search persistent local behavioural memory (past workflows, failure patterns, edge cases, regressions).',
+    readOnly: true,
+    properties: { query: OPT_QUERY, scope: OPT_SCOPE, limit: OPT_LIMIT },
+  },
+
+  // C. Runtime evidence
+  {
+    name: 'verprax_search_runtime_evidence',
+    description: 'Search redacted runtime traces, spans, and recorded harness verification executions (bounded max 50).',
+    readOnly: true,
+    properties: { query: OPT_QUERY, status: { type: 'string', description: 'Optional status filter (success, error, failed, passed).' }, environment: OPT_ENV, scope: OPT_SCOPE, limit: OPT_LIMIT },
+  },
+  {
+    name: 'verprax_get_trace_details',
+    description: 'Retrieve full redacted nested span timeline for a specific trace ID.',
+    readOnly: true,
+    properties: { trace_id: { type: 'string', description: 'Observed trace ID.' }, scope: OPT_SCOPE },
+    required: ['trace_id'],
+  },
+  {
+    name: 'verprax_find_related_failures',
+    description: 'Find historical runtime errors and failed harness verifications related to a query, service, or file.',
+    readOnly: true,
+    properties: { query: OPT_QUERY, scope: OPT_SCOPE, limit: OPT_LIMIT },
+  },
+  {
+    name: 'verprax_get_instrumentation_status',
+    description: 'Check whether runtime telemetry, local contracts, and test evidence are available for the active workspace.',
+    readOnly: true,
+    properties: { scope: OPT_SCOPE },
+  },
+
+  // D. Code changes
+  {
+    name: 'verprax_analyze_change',
+    description: 'Analyze active git changes (or supplied files/services) against observed workflows, contracts, and historical failures.',
+    readOnly: true,
+    properties: {
+      change_ref: { type: 'string', description: 'Optional branch, commit, or PR reference (defaults to active git branch).' },
+      changed_files: { type: 'array', items: { type: 'string' }, description: 'Optional list of modified files or services (auto-detected via git when omitted).' },
+      scope: OPT_SCOPE,
+    },
+  },
+  {
+    name: 'verprax_get_affected_behaviours',
+    description: 'Identify workflows, Reality Contracts, and dependencies potentially affected by active or proposed modifications.',
+    readOnly: true,
+    properties: {
+      changed_files: { type: 'array', items: { type: 'string' }, description: 'Optional modified files or service names.' },
+      scope: OPT_SCOPE,
+    },
+  },
+  {
+    name: 'verprax_get_verification_plan',
+    description: 'Generate a targeted verification plan with native harness test commands, regression scenarios, and unverified contracts.',
+    readOnly: true,
+    properties: { query: OPT_QUERY, scope: OPT_SCOPE },
+  },
+  {
+    name: 'verprax_find_regression_scenarios',
+    description: 'Retrieve deterministic and historical regression scenarios relevant to the active workspace changes.',
+    readOnly: true,
+    properties: { query: OPT_QUERY, scope: OPT_SCOPE, limit: OPT_LIMIT },
+  },
+
+  // E. Contracts
+  {
+    name: 'verprax_list_behaviour_contracts',
+    description: 'List Reality Contracts (verprax.reality.yaml) discovered in the workspace or stored locally with schema vs runtime status.',
+    readOnly: true,
+    properties: { scope: OPT_SCOPE },
+  },
+  {
+    name: 'verprax_get_behaviour_contract',
+    description: 'Read a specific Reality Contract YAML document and its verification history.',
+    readOnly: true,
+    properties: { contract: { type: 'string', description: 'Contract ID, key, or filename.' }, scope: OPT_SCOPE },
+  },
+  {
+    name: 'verprax_validate_behaviour_contract',
+    description: 'Validate a verprax.reality.yaml document (schema + semantics). Never marks unexecuted contracts as runtime-verified.',
+    readOnly: true,
+    properties: { raw_yaml: { type: 'string', description: 'Raw YAML document to validate.' } },
+    required: ['raw_yaml'],
+  },
+  {
+    name: 'verprax_propose_behaviour_contract',
+    description: 'Draft a candidate Reality Contract YAML from active workspace intelligence (requires approval before becoming authoritative).',
+    readOnly: true,
+    properties: { workflow: { type: 'string', description: 'Optional workflow or feature name.' }, scope: OPT_SCOPE },
+  },
+  {
+    name: 'verprax_compare_contract_versions',
+    description: 'Compare stored versions of a Reality Contract or diff a candidate YAML against the latest stored version.',
+    readOnly: true,
+    properties: {
+      contract: { type: 'string', description: 'Contract key or ID.' },
+      candidate_yaml: { type: 'string', description: 'Optional candidate YAML to diff.' },
+      scope: OPT_SCOPE,
+    },
+  },
+
+  // F. Scenarios
+  {
+    name: 'verprax_propose_scenarios',
+    description: 'Propose deterministic normal, boundary, invalid-input, timeout, and recovery scenarios from observed workflows or workspace context.',
+    readOnly: true,
+    properties: { query: OPT_QUERY, scope: OPT_SCOPE },
+  },
+  {
+    name: 'verprax_get_scenario_details',
+    description: 'Return steps, assertions, prohibited side effects, and approval state for a scenario.',
+    readOnly: true,
+    properties: { scenario_id: { type: 'string', description: 'Scenario ID.' }, scope: OPT_SCOPE },
+  },
+  {
+    name: 'verprax_validate_scenario',
+    description: 'Validate a scenario definition against production read-only locks and project SSRF host allowlists.',
+    readOnly: true,
+    properties: {
+      target_url: { type: 'string', description: 'Target HTTP URL to validate.' },
+      environment: OPT_ENV,
+      scope: OPT_SCOPE,
+    },
+    required: ['target_url'],
+  },
+  {
+    name: 'verprax_run_approved_scenario',
+    description: 'Execute an explicitly human-approved HTTP verification scenario in a non-production allowlisted environment.',
+    readOnly: false,
+    properties: {
+      scenario_id: { type: 'string', description: 'Approved scenario ID to run.' },
+      scope: OPT_SCOPE,
+    },
+  },
+  {
+    name: 'verprax_get_scenario_result',
+    description: 'Retrieve execution outcomes and redacted evidence refs for recent scenario runs.',
+    readOnly: true,
+    properties: { scenario_id: { type: 'string', description: 'Optional scenario ID filter.' }, scope: OPT_SCOPE, limit: OPT_LIMIT },
+  },
+
+  // G. Failure investigation
+  {
+    name: 'verprax_investigate_failure',
+    description: 'Correlate a bug description, error message, or trace with historical failures, contracts, and likely root-cause areas.',
+    readOnly: true,
+    properties: {
+      query: { type: 'string', description: 'Error message, failing test name, symptom, or trace ID.' },
+      scope: OPT_SCOPE,
+    },
+  },
+  {
+    name: 'verprax_prepare_failure_reproduction',
+    description: 'Generate structured, harness-executable reproduction steps and sanitized HTTP/test commands for an observed failure.',
+    readOnly: true,
+    properties: {
+      trace_id: { type: 'string', description: 'Optional failing trace ID.' },
+      query: OPT_QUERY,
+      scope: OPT_SCOPE,
+    },
+  },
+  {
+    name: 'verprax_compare_execution_results',
+    description: 'Compare baseline vs candidate behaviour runs or recent harness test verifications to detect drift.',
+    readOnly: true,
+    properties: { scope: OPT_SCOPE },
+  },
+  {
+    name: 'verprax_get_regression_evidence',
+    description: 'Return evidence-backed regression findings across observed workflows and verification runs.',
+    readOnly: true,
+    properties: { scope: OPT_SCOPE },
+  },
+
+  // H. Agent workflow & health
+  {
+    name: 'verprax_record_verification_result',
+    description: 'Record real test or command execution results run by the AI coding harness via its native execution tools (automatically redacts secrets).',
+    readOnly: false,
+    properties: {
+      command_or_scenario: { type: 'string', description: 'Exact command or scenario executed by the harness.' },
+      status: { type: 'string', enum: ['passed', 'failed', 'blocked', 'inconclusive'], description: 'Real observed outcome.' },
+      exit_code: { type: 'integer', description: 'Actual process exit code.' },
+      duration_ms: { type: 'integer', description: 'Execution duration in milliseconds.' },
+      summary: { type: 'string', description: 'Concise factual summary of what passed or failed.' },
+      output_excerpt: { type: 'string', description: 'Optional truncated command output (redacted before persistence).' },
+      affected_files: { type: 'array', items: { type: 'string' }, description: 'Optional files covered by this check.' },
+      scope: OPT_SCOPE,
+    },
+    required: ['command_or_scenario', 'status', 'summary'],
+  },
+  {
+    name: 'verprax_get_completion_evidence',
+    description: 'Summarize which behaviours are backed by real observed verification evidence versus unverified assumptions before declaring a task complete.',
+    readOnly: true,
+    properties: { scope: OPT_SCOPE },
+  },
+  {
+    name: 'verprax_get_server_status',
+    description: 'Return headless MCP server health, protocol versions, active workspace resolution status, and local SQLite stats.',
+    readOnly: true,
+    properties: {},
   },
 ];
+
+const MCP_PROMPTS = [
+  {
+    name: 'understand_project',
+    description: 'Automatically discover the active workspace, behavioural memory, contracts, and test commands before making changes.',
+    arguments: [],
+  },
+  {
+    name: 'investigate_bug',
+    description: 'Investigate a reported bug using historical failures, redacted runtime traces, and relevant workspace context.',
+    arguments: [{ name: 'symptom', description: 'Bug description, failing test, or error message', required: true }],
+  },
+  {
+    name: 'review_code_change',
+    description: 'Analyze active git changes against workflows, Reality Contracts, and regression risks.',
+    arguments: [{ name: 'change_ref', description: 'Optional branch or commit ref', required: false }],
+  },
+  {
+    name: 'identify_regressions',
+    description: 'Compare current execution results and workflows against previous baselines to surface regressions.',
+    arguments: [],
+  },
+  {
+    name: 'verify_feature',
+    description: 'Obtain a targeted verification plan, run native harness tests, record real results, and inspect completion evidence.',
+    arguments: [{ name: 'feature', description: 'Feature or workflow being verified', required: true }],
+  },
+  {
+    name: 'reproduce_failure',
+    description: 'Prepare structured, safe reproduction steps for an observed failure or incident.',
+    arguments: [{ name: 'query', description: 'Failure description or trace ID', required: true }],
+  },
+  {
+    name: 'explain_workflow',
+    description: 'Explain an observed or declared application workflow with explicit evidence provenance.',
+    arguments: [{ name: 'workflow', description: 'Workflow or service name', required: true }],
+  },
+];
+
+const MCP_RESOURCE_TEMPLATES = [
+  {
+    uriTemplate: 'verprax://workspace/overview',
+    name: 'Active Workspace Overview',
+    description: 'Auto-detected workspace root, languages, frameworks, git status, and test commands.',
+    mimeType: 'application/json',
+  },
+  {
+    uriTemplate: 'verprax://workspace/behaviour',
+    name: 'Active Workspace Behaviour Summary',
+    description: 'Observed workflows, service topology, and behavioural memory for the active workspace.',
+    mimeType: 'application/json',
+  },
+  {
+    uriTemplate: 'verprax://workspace/dependencies',
+    name: 'Active Workspace Dependencies',
+    description: 'Observed and declared service/operation dependencies.',
+    mimeType: 'application/json',
+  },
+  {
+    uriTemplate: 'verprax://workspace/failures',
+    name: 'Active Workspace Known Failures',
+    description: 'Historical error traces and failed harness verification runs.',
+    mimeType: 'application/json',
+  },
+  {
+    uriTemplate: 'verprax://workspace/contracts',
+    name: 'Active Workspace Reality Contracts',
+    description: 'Discovered and stored verprax.reality.yaml contracts with schema vs runtime status.',
+    mimeType: 'application/json',
+  },
+  {
+    uriTemplate: 'verprax://workspace/regressions',
+    name: 'Active Workspace Regressions',
+    description: 'Evidence-backed regression findings across observed runs.',
+    mimeType: 'application/json',
+  },
+  {
+    uriTemplate: 'verprax://workspace/verification',
+    name: 'Active Workspace Verification Status',
+    description: 'Latest real harness verification results and completion readiness.',
+    mimeType: 'application/json',
+  },
+  {
+    uriTemplate: 'verprax://projects/{slug}/traces/{trace_id}',
+    name: 'Observed Trace Spans',
+    description: 'Redacted nested span records for a specific trace ID.',
+    mimeType: 'application/json',
+  },
+];
+
+export function getUniversalMcpToolDefinitions() {
+  return AUTONOMOUS_TOOL_SPECS.map((t) => ({
+    name: t.name,
+    description: t.description,
+    inputSchema: {
+      type: 'object',
+      properties: t.properties,
+      ...(t.required && t.required.length > 0 ? { required: t.required } : {}),
+      additionalProperties: false,
+    },
+    annotations: {
+      title: t.name.replace(/^verprax_/, '').replace(/_/g, ' '),
+      readOnlyHint: t.readOnly,
+      destructiveHint: false,
+      idempotentHint: t.readOnly,
+      openWorldHint: !t.readOnly,
+    },
+  }));
+}
+
+function negotiateProtocolVersion(requested?: unknown): string {
+  const reqStr = typeof requested === 'string' ? requested.trim() : '';
+  if (
+    reqStr &&
+    (SUPPORTED_MCP_PROTOCOL_VERSIONS as readonly string[]).includes(reqStr)
+  ) {
+    return reqStr;
+  }
+  return DEFAULT_MCP_PROTOCOL_VERSION;
+}
+
+export async function handleMcpHttpRequest(
+  db: VerpraxDatabase,
+  principal: AuthenticatedPrincipal,
+  body: unknown,
+  sessionStore?: McpSessionStore,
+  incomingSessionId?: string | null,
+): Promise<McpHttpResult> {
+  const isInitializeRequest = (msg: unknown): boolean =>
+    Boolean(
+      msg &&
+        typeof msg === 'object' &&
+        !Array.isArray(msg) &&
+        (msg as JsonRpcMessage).method === 'initialize',
+    );
+
+  let session: McpSession | null = null;
+  if (incomingSessionId && sessionStore) {
+    const containsInitialize = Array.isArray(body)
+      ? body.some(isInitializeRequest)
+      : isInitializeRequest(body);
+    session = sessionStore.getOwned(incomingSessionId, principal);
+    if (!containsInitialize && !session) {
+      const reqId =
+        !Array.isArray(body) && body && typeof body === 'object' && 'id' in body
+          ? ((body as JsonRpcMessage).id ?? null)
+          : null;
+      return {
+        httpStatus: 404,
+        body: {
+          jsonrpc: '2.0',
+          id: reqId,
+          error: {
+            code: -32001,
+            message:
+              'MCP session not found or terminated. Re-initialize to obtain a new Mcp-Session-Id.',
+          },
+        },
+      };
+    }
+  }
+
+  if (Array.isArray(body)) {
+    if (body.length === 0) {
+      return {
+        httpStatus: 400,
+        body: {
+          jsonrpc: '2.0',
+          id: null,
+          error: { code: -32600, message: 'Empty JSON-RPC batch is invalid' },
+        },
+      };
+    }
+    const responses: Array<Record<string, unknown>> = [];
+    let issuedSessionId: string | undefined;
+    let negotiatedVersion: string | undefined;
+
+    for (const item of body) {
+      const single = await handleSingleMessage(
+        db,
+        principal,
+        item,
+        sessionStore,
+        session?.workspaceRoots,
+      );
+      if (single.sessionId) issuedSessionId = single.sessionId;
+      if (single.protocolVersion) negotiatedVersion = single.protocolVersion;
+      if (single.response) responses.push(single.response);
+    }
+
+    if (responses.length === 0) {
+      return {
+        httpStatus: 202,
+        body: null,
+        sessionId: issuedSessionId,
+        protocolVersion: negotiatedVersion,
+      };
+    }
+    return {
+      httpStatus: 200,
+      body: responses,
+      sessionId: issuedSessionId,
+      protocolVersion: negotiatedVersion,
+    };
+  }
+
+  const single = await handleSingleMessage(
+    db,
+    principal,
+    body,
+    sessionStore,
+    session?.workspaceRoots,
+  );
+  if (!single.response) {
+    return {
+      httpStatus: 202,
+      body: null,
+      sessionId: single.sessionId,
+      protocolVersion: single.protocolVersion,
+    };
+  }
+  return {
+    httpStatus: 200,
+    body: single.response,
+    sessionId: single.sessionId,
+    protocolVersion: single.protocolVersion,
+  };
+}
 
 export async function handleMcpJsonRpc(
   db: VerpraxDatabase,
   principal: AuthenticatedPrincipal,
   body: unknown,
-): Promise<Record<string, unknown>> {
-  if (!body || typeof body !== 'object') {
+): Promise<Record<string, unknown> | null> {
+  const single = await handleSingleMessage(db, principal, body);
+  return single.response;
+}
+
+function resolveActiveWorkspaceAndProject(
+  db: VerpraxDatabase,
+  principal: AuthenticatedPrincipal,
+  scopeArg?: string,
+  mcpRoots?: string[],
+): { profile: WorkspaceProfile; project: StoredProject } {
+  const profile = profileWorkspace({ mcpRoots });
+
+  // Sync discovered local YAML contracts into SQLite automatically if not already stored
+  const explicitScope = scopeArg?.trim() || principal.projectScope || '';
+  let project: StoredProject | null = null;
+  if (explicitScope) {
+    project = db.getProject(explicitScope);
+  }
+  if (!project) {
+    const existingAll = db.listProjects();
+    project =
+      existingAll.find(
+        (p) => p.slug === profile.workspaceSlug || p.repositoryUrl === profile.rootPath,
+      ) ?? null;
+  }
+  if (!project) {
+    project = db.ensureWorkspaceProject({
+      slug: profile.workspaceSlug,
+      name: profile.name,
+      rootPath: profile.rootPath,
+      languages: profile.languages,
+    });
+  }
+
+  // Auto-index any discovered workspace Reality Contracts into SQLite (declared only, never runtimeVerified)
+  if (profile.contractFiles.length > 0) {
+    const storedContracts = db.listContracts(project.id);
+    for (const relPath of profile.contractFiles) {
+      try {
+        const rawYaml = readSafeWorkspaceFile(profile.rootPath, relPath);
+        const report = validateRealityContractYaml(rawYaml);
+        const exists = storedContracts.some(
+          (c) => c.contractKey === report.contractId && c.rawYaml === rawYaml,
+        );
+        if (!exists) {
+          db.upsertContract({
+            id: `ctr-${crypto.createHash('sha256').update(`${project.id}:${relPath}`).digest('hex').slice(0, 10)}`,
+            projectId: project.id,
+            contractKey: report.contractId,
+            name: report.contractName,
+            version: report.version,
+            rawYaml,
+            schemaValid: report.schemaValid,
+            runtimeVerified: false,
+            errors: report.errors,
+            warnings: report.warnings,
+            mappedServices: report.services,
+            updatedAt: new Date().toISOString(),
+          });
+        }
+      } catch {
+        // never fail discovery on unreadable contract
+      }
+    }
+  }
+
+  return { profile, project };
+}
+
+async function handleSingleMessage(
+  db: VerpraxDatabase,
+  principal: AuthenticatedPrincipal,
+  body: unknown,
+  sessionStore?: McpSessionStore,
+  workspaceRoots?: string[],
+): Promise<{
+  response: Record<string, unknown> | null;
+  sessionId?: string;
+  protocolVersion?: string;
+}> {
+  if (!body || typeof body !== 'object' || Array.isArray(body)) {
     return {
-      jsonrpc: '2.0',
-      id: null,
-      error: { code: -32600, message: 'Invalid JSON-RPC 2.0 request body' },
+      response: {
+        jsonrpc: '2.0',
+        id: null,
+        error: { code: -32600, message: 'Invalid JSON-RPC 2.0 request object' },
+      },
     };
   }
 
-  const req = body as JsonRpcRequest;
+  const req = body as JsonRpcMessage;
+  const hasId = Object.prototype.hasOwnProperty.call(req, 'id') && req.id !== undefined;
   const id = req.id ?? null;
 
-  if (req.method === 'initialize') {
+  if (typeof req.method !== 'string' || !req.method.trim()) {
     return {
-      jsonrpc: '2.0',
-      id,
-      result: {
-        protocolVersion: '2025-03-26',
-        serverInfo: { name: 'verprax-mcp-server', version: '0.1.0' },
-        capabilities: {
-          tools: { listChanged: false },
-          resources: { subscribe: false, listChanged: false },
-          prompts: { listChanged: false },
+      response: hasId
+        ? {
+            jsonrpc: '2.0',
+            id,
+            error: { code: -32600, message: 'Missing JSON-RPC method' },
+          }
+        : null,
+    };
+  }
+
+  // Standard MCP notifications MUST NOT send a JSON-RPC response (HTTP returns 202, STDIO prints nothing)
+  if (!hasId || req.method.startsWith('notifications/')) {
+    return { response: null };
+  }
+
+  if (req.method === 'ping' || req.method === 'logging/setLevel') {
+    return { response: { jsonrpc: '2.0', id, result: {} } };
+  }
+
+  if (req.method === 'initialize') {
+    const protocolVersion = negotiateProtocolVersion(req.params?.protocolVersion);
+    const clientRoots = Array.isArray(req.params?.roots)
+      ? (req.params?.roots as Array<{ uri?: string }>)
+          .map((r) => (typeof r?.uri === 'string' ? r.uri : ''))
+          .filter(Boolean)
+      : [];
+    const session = sessionStore?.create(principal, protocolVersion, clientRoots);
+    return {
+      sessionId: session?.id,
+      protocolVersion,
+      response: {
+        jsonrpc: '2.0',
+        id,
+        result: {
+          protocolVersion,
+          serverInfo: {
+            name: 'verprax-mcp-server',
+            version: '0.2.0',
+          },
+          instructions: CANONICAL_SERVER_INSTRUCTIONS,
+          capabilities: {
+            tools: { listChanged: false },
+            resources: { subscribe: false, listChanged: false },
+            prompts: { listChanged: false },
+            logging: {},
+          },
         },
-        instructions:
-          'Verprax Runtime Behaviour Intelligence MCP Server. Query real persisted runtime evidence, contracts, and comparisons before modifying code.',
       },
     };
   }
 
   if (req.method === 'tools/list') {
     return {
-      jsonrpc: '2.0',
-      id,
-      result: {
-        tools: MCP_TOOL_CATALOG.map((t) => ({
-          name: t.name,
-          description: t.description,
-          inputSchema: {
-            type: 'object',
-            properties: {
-              project_id: { type: 'string', description: 'Project ID or slug' },
-              environment: { type: 'string', description: 'Optional environment name or ID' },
-              trace_id: { type: 'string' },
-              scenario_id: { type: 'string' },
-              change_ref: { type: 'string' },
-              changed_services: { type: 'array', items: { type: 'string' } },
-              raw_yaml: { type: 'string' },
-              limit: { type: 'integer', minimum: 1, maximum: 50 },
-            },
-          },
-        })),
+      response: {
+        jsonrpc: '2.0',
+        id,
+        result: {
+          tools: getUniversalMcpToolDefinitions(),
+        },
+      },
+    };
+  }
+
+  if (req.method === 'resources/templates/list') {
+    return {
+      response: {
+        jsonrpc: '2.0',
+        id,
+        result: {
+          resourceTemplates: MCP_RESOURCE_TEMPLATES,
+        },
       },
     };
   }
 
   if (req.method === 'resources/list') {
-    const projects = db.listProjects();
-    const resources = projects.flatMap((p) => [
-      { uri: `verprax://projects/${p.slug}/overview`, name: `${p.name} Overview`, mimeType: 'application/json' },
-      { uri: `verprax://projects/${p.slug}/graph`, name: `${p.name} Behaviour Graph`, mimeType: 'application/json' },
-      { uri: `verprax://projects/${p.slug}/contracts`, name: `${p.name} Reality Contracts`, mimeType: 'application/json' },
-    ]);
-    return { jsonrpc: '2.0', id, result: { resources } };
+    return {
+      response: {
+        jsonrpc: '2.0',
+        id,
+        result: {
+          resources: MCP_RESOURCE_TEMPLATES.filter((t) => !t.uriTemplate.includes('{')).map((t) => ({
+            uri: t.uriTemplate,
+            name: t.name,
+            description: t.description,
+            mimeType: t.mimeType,
+          })),
+        },
+      },
+    };
   }
 
   if (req.method === 'resources/read') {
-    const uri = String(req.params?.uri ?? '');
-    const match = uri.match(/^verprax:\/\/projects\/([^/]+)\/(overview|graph|contracts)$/);
-    if (!match) {
-      return { jsonrpc: '2.0', id, error: { code: -32602, message: `Unknown resource URI: ${uri}` } };
+    const uri = String(req.params?.uri ?? '').trim();
+    const { profile, project } = resolveActiveWorkspaceAndProject(
+      db,
+      principal,
+      undefined,
+      workspaceRoots,
+    );
+
+    const traceMatch = uri.match(/^verprax:\/\/projects\/([^/]+)\/traces\/([^/]+)$/);
+    if (traceMatch) {
+      const [, slug, traceId] = traceMatch;
+      const targetProj = db.getProject(slug) ?? project;
+      const spans = db.listEvents(targetProj.id).filter((e) => e.traceId === traceId);
+      return {
+        response: {
+          jsonrpc: '2.0',
+          id,
+          result: {
+            contents: [
+              {
+                uri,
+                mimeType: 'application/json',
+                text: JSON.stringify(
+                  { project: targetProj.slug, trace_id: traceId, span_count: spans.length, spans },
+                  null,
+                  2,
+                ),
+              },
+            ],
+          },
+        },
+      };
     }
-    const [, slug, section] = match;
-    const project = db.getProjectBySlug(slug);
-    if (!project) {
-      return { jsonrpc: '2.0', id, error: { code: -32004, message: `Project '${slug}' not found` } };
+
+    const wsMatch = uri.match(/^verprax:\/\/workspace\/([a-z-]+)$/);
+    if (wsMatch) {
+      const section = wsMatch[1];
+      const events = db.listEvents(project.id);
+      const workflows = discoverWorkflowsFromEvents(project.id, events);
+      const contracts = db.listContracts(project.id);
+      const verifications = db.listVerificationResults(project.id, 20);
+      const memory = db.searchBehaviourMemory(project.id, undefined, 20);
+      let payload: unknown;
+
+      switch (section) {
+        case 'overview':
+          payload = { workspace: profile, observed_events: events.length, contracts: contracts.length };
+          break;
+        case 'behaviour':
+          payload = { workspace: profile.workspaceSlug, workflows, memory };
+          break;
+        case 'dependencies':
+          payload = buildBehaviourGraphFromEvents(project.id, events, contracts);
+          break;
+        case 'failures':
+          payload = {
+            runtime_errors: events.filter((e) => e.status === 'error').slice(0, 20),
+            failed_verifications: verifications.filter((v) => v.status === 'failed'),
+          };
+          break;
+        case 'contracts':
+          payload = { workspace: profile.workspaceSlug, contracts };
+          break;
+        case 'regressions': {
+          const envs = db.listEnvironments(project.id);
+          const findings =
+            envs.length >= 2
+              ? compareBehaviourRuns(
+                  discoverWorkflowsFromEvents(project.id, events, envs[0].id),
+                  discoverWorkflowsFromEvents(project.id, events, envs[1].id),
+                )
+              : [];
+          payload = { workspace: profile.workspaceSlug, findings };
+          break;
+        }
+        case 'verification':
+          payload = { workspace: profile.workspaceSlug, verifications };
+          break;
+        default:
+          return {
+            response: {
+              jsonrpc: '2.0',
+              id,
+              error: { code: -32602, message: `Unknown workspace resource: ${uri}` },
+            },
+          };
+      }
+
+      return {
+        response: {
+          jsonrpc: '2.0',
+          id,
+          result: {
+            contents: [
+              { uri, mimeType: 'application/json', text: JSON.stringify(payload, null, 2) },
+            ],
+          },
+        },
+      };
     }
-    if (principal.projectScope && principal.projectScope !== project.id) {
-      return { jsonrpc: '2.0', id, error: { code: -32003, message: 'Token not authorized for this project' } };
-    }
-    const events = db.listEvents(project.id);
-    const contracts = db.listContracts(project.id);
-    const data =
-      section === 'overview'
-        ? { project, environments: db.listEnvironments(project.id), eventsCount: events.length }
-        : section === 'graph'
-          ? buildBehaviourGraphFromEvents(project.id, events, contracts)
-          : contracts;
 
     return {
-      jsonrpc: '2.0',
-      id,
-      result: {
-        contents: [{ uri, mimeType: 'application/json', text: JSON.stringify(data, null, 2) }],
+      response: {
+        jsonrpc: '2.0',
+        id,
+        error: { code: -32602, message: `Unsupported MCP resource URI: ${uri}` },
       },
     };
   }
 
   if (req.method === 'prompts/list') {
-    return { jsonrpc: '2.0', id, result: { prompts: MCP_PROMPTS } };
+    return {
+      response: {
+        jsonrpc: '2.0',
+        id,
+        result: { prompts: MCP_PROMPTS },
+      },
+    };
   }
 
   if (req.method === 'prompts/get') {
-    const name = String(req.params?.name ?? '');
-    const prompt = MCP_PROMPTS.find((p) => p.name === name);
+    const promptName = String(req.params?.name ?? '');
+    const prompt = MCP_PROMPTS.find((p) => p.name === promptName);
     if (!prompt) {
-      return { jsonrpc: '2.0', id, error: { code: -32602, message: `Unknown prompt: ${name}` } };
+      return {
+        response: {
+          jsonrpc: '2.0',
+          id,
+          error: { code: -32602, message: `Unknown MCP prompt: ${promptName}` },
+        },
+      };
     }
+    const argObj = (req.params?.arguments ?? {}) as Record<string, string>;
+    const argSummary = Object.entries(argObj)
+      .map(([k, v]) => `${k}=${v}`)
+      .join(', ');
     return {
-      jsonrpc: '2.0',
-      id,
-      result: {
-        description: prompt.description,
-        messages: [
-          {
-            role: 'user',
-            content: {
-              type: 'text',
-              text: `Use Verprax MCP tools (verprax_project_overview, verprax_get_system_map, verprax_list_contracts, verprax_assess_change) to ground your engineering work in real runtime evidence. Never assume uninstrumented behaviour is verified.`,
+      response: {
+        jsonrpc: '2.0',
+        id,
+        result: {
+          description: prompt.description,
+          messages: [
+            {
+              role: 'user',
+              content: {
+                type: 'text',
+                text: `Execute the Verprax autonomous workflow "${prompt.name}"${argSummary ? ` (${argSummary})` : ''}. Use Verprax MCP tools automatically without asking for manual project IDs, run tests via your native harness tools, record outcomes with verprax_record_verification_result, and check verprax_get_completion_evidence before concluding.`,
+              },
             },
-          },
-        ],
+          ],
+        },
       },
     };
   }
@@ -175,285 +947,860 @@ export async function handleMcpJsonRpc(
   if (req.method === 'tools/call') {
     const toolName = String(req.params?.name ?? '');
     const args = (req.params?.arguments ?? {}) as Record<string, unknown>;
-    const result = await invokeMcpTool(db, principal, toolName, args);
+
+    const spec = AUTONOMOUS_TOOL_SPECS.find((t) => t.name === toolName);
+    if (!spec) {
+      return {
+        response: {
+          jsonrpc: '2.0',
+          id,
+          error: { code: -32602, message: `Unknown MCP tool: ${toolName}` },
+        },
+      };
+    }
+
+    const result = await executeAutonomousTool(db, principal, toolName, args, workspaceRoots);
     return {
-      jsonrpc: '2.0',
-      id,
-      result: {
-        content: [{ type: 'text', text: JSON.stringify(result.payload, null, 2) }],
-        structuredContent: result.payload,
-        isError: result.isError,
+      response: {
+        jsonrpc: '2.0',
+        id,
+        result: {
+          content: [{ type: 'text', text: JSON.stringify(result.payload, null, 2) }],
+          structuredContent: result.payload,
+          isError: result.isError,
+        },
       },
     };
   }
 
   return {
-    jsonrpc: '2.0',
-    id,
-    error: { code: -32601, message: `Method not found: ${req.method}` },
+    response: {
+      jsonrpc: '2.0',
+      id,
+      error: { code: -32601, message: `Method not found: ${req.method}` },
+    },
   };
 }
 
-async function invokeMcpTool(
+async function executeAutonomousTool(
   db: VerpraxDatabase,
   principal: AuthenticatedPrincipal,
   toolName: string,
   args: Record<string, unknown>,
+  workspaceRoots?: string[],
 ): Promise<{ payload: unknown; isError: boolean }> {
-  const known = MCP_TOOL_CATALOG.find((t) => t.name === toolName);
-  if (!known) {
-    return { isError: true, payload: { error: 'unknown_tool', message: `Unknown MCP tool '${toolName}'.` } };
-  }
+  const limit = Math.min(Math.max(Number(args.limit ?? 20) || 20, 1), 50);
+  const query = typeof args.query === 'string' ? args.query.trim() : '';
 
-  if (toolName === 'verprax_validate_contract') {
+  if (toolName === 'verprax_validate_behaviour_contract') {
     const rawYaml = String(args.raw_yaml ?? '');
-    return { isError: false, payload: validateRealityContractYaml(rawYaml) };
+    return { payload: validateRealityContractYaml(rawYaml), isError: false };
   }
 
-  const projectRef = String(args.project_id ?? args.project ?? '').trim();
-  const project = projectRef
-    ? db.getProject(projectRef) ?? db.getProjectBySlug(projectRef)
-    : db.listProjects()[0] ?? null;
+  const scopeArg = typeof args.scope === 'string' ? args.scope : undefined;
+  const { profile, project } = resolveActiveWorkspaceAndProject(
+    db,
+    principal,
+    scopeArg,
+    workspaceRoots,
+  );
 
-  if (!project) {
+  if (toolName === 'verprax_get_server_status') {
+    const events = db.listEvents(project.id);
+    const verifications = db.listVerificationResults(project.id, 10);
     return {
-      isError: true,
       payload: {
-        error: 'project_not_found',
-        message: 'No registered project matched project_id. Register a project first.',
+        status: 'ready',
+        server: 'verprax-mcp-server',
+        version: '0.2.0',
+        mode: 'headless_local_first',
+        supported_protocol_versions: SUPPORTED_MCP_PROTOCOL_VERSIONS,
+        tools_count: AUTONOMOUS_TOOL_SPECS.length,
+        active_workspace: {
+          identified: true,
+          slug: profile.workspaceSlug,
+          root_path: profile.rootPath,
+          discovery_source: profile.discoverySource,
+        },
+        local_storage: {
+          engine: 'sqlite',
+          external_services_required: false,
+          observed_events: events.length,
+          recorded_verifications: verifications.length,
+        },
       },
-    };
-  }
-
-  if (principal.projectScope && principal.projectScope !== project.id) {
-    db.recordAudit({
-      id: `aud-${crypto.randomUUID().slice(0, 8)}`,
-      projectId: project.id,
-      actor: principal.actor,
-      action: `mcp:${toolName}`,
-      target: project.slug,
-      outcome: 'denied_project_isolation',
-      details: {},
-    });
-    return {
-      isError: true,
-      payload: { error: 'forbidden', message: 'API token is scoped to a different project.' },
+      isError: false,
     };
   }
 
   const envs = db.listEnvironments(project.id);
   const events = db.listEvents(project.id);
+  const confirmed = new Set(db.getConfirmedWorkflowIds(project.id));
+  const workflows = discoverWorkflowsFromEvents(project.id, events).map((w) => ({
+    ...w,
+    confirmedByHuman: confirmed.has(w.id),
+  }));
   const contracts = db.listContracts(project.id);
   const scenarios = db.listScenarios(project.id);
-  const confirmed = new Set(db.getConfirmedWorkflowIds(project.id));
-  const workflows = discoverWorkflowsFromEvents(project.id, events, undefined, confirmed);
-  const limit = Math.min(Math.max(Number(args.limit ?? 20) || 20, 1), 50);
+  const verifications = db.listVerificationResults(project.id, limit);
+  const memory = db.searchBehaviourMemory(project.id, query || undefined, limit);
 
-  let payload: unknown;
+  const coverageLimitations: string[] = [];
+  if (events.length === 0) {
+    coverageLimitations.push(
+      'No runtime OTLP traces ingested yet; intelligence is derived from workspace manifests, git state, contracts, and harness test verifications.',
+    );
+  }
+  if (verifications.length === 0) {
+    coverageLimitations.push(
+      'No harness verification results recorded yet; execute tests via your native harness tools and submit them to verprax_record_verification_result.',
+    );
+  }
+
+  let payload: unknown = {};
   let isError = false;
 
   switch (toolName) {
-    case 'verprax_project_overview':
+    case 'verprax_get_workspace_context': {
       payload = {
-        project,
-        environments: envs,
-        observed_spans: events.length,
-        observed_traces: new Set(events.map((e) => e.traceId)).size,
-        discovered_workflows: workflows.length,
-        contracts: contracts.length,
-        runtime_verified_contracts: contracts.filter((c) => c.runtimeVerified).length,
-      };
-      break;
-    case 'verprax_search_behaviour': {
-      const q = String(args.query ?? '').toLowerCase();
-      payload = {
-        project: project.slug,
-        workflows: workflows
-          .filter((w) => !q || w.name.toLowerCase().includes(q) || w.services.some((s) => s.toLowerCase().includes(q)))
-          .slice(0, limit),
+        status: 'success',
+        workspace: {
+          identified: true,
+          slug: profile.workspaceSlug,
+          name: profile.name,
+          root_path: profile.rootPath,
+          discovery_source: profile.discoverySource,
+          git_branch: profile.gitBranch,
+          git_commit: profile.gitCommit,
+          languages: profile.languages,
+          frameworks: profile.frameworks,
+          build_tools: profile.buildTools,
+          test_commands: profile.testCommands,
+          contract_files: profile.contractFiles,
+          changed_files: profile.changedFiles,
+          otel_detected: profile.otelDetected,
+        },
+        evidence_counts: {
+          observed_spans: events.length,
+          discovered_workflows: workflows.length,
+          contracts: contracts.length,
+          recorded_verifications: verifications.length,
+        },
+        coverage_limitations: coverageLimitations,
+        recommended_next_action:
+          profile.changedFiles.length > 0
+            ? 'verprax_analyze_change'
+            : 'verprax_get_relevant_context',
       };
       break;
     }
-    case 'verprax_get_system_map':
-      payload = buildBehaviourGraphFromEvents(project.id, events, contracts);
+
+    case 'verprax_get_project_intelligence': {
+      payload = {
+        status: 'success',
+        workspace: { identified: true, slug: profile.workspaceSlug, branch: profile.gitBranch },
+        relevant_behaviours: workflows.slice(0, limit).map((w) => ({
+          name: w.name,
+          services: w.services,
+          observation_count: w.observationCount,
+          error_rate: w.errorRate,
+          evidence_class: w.evidenceClass,
+        })),
+        historical_failures: [
+          ...events
+            .filter((e) => e.status === 'error')
+            .slice(0, 5)
+            .map((e) => ({ source: 'runtime_trace', trace_id: e.traceId, service: e.serviceName, operation: e.operationName })),
+          ...verifications
+            .filter((v) => v.status === 'failed')
+            .slice(0, 5)
+            .map((v) => ({ source: 'harness_test', id: v.id, command: v.commandOrScenario, summary: v.summary })),
+        ],
+        related_contracts: contracts.map((c) => ({
+          key: c.contractKey,
+          name: c.name,
+          schema_valid: c.schemaValid,
+          runtime_verified: c.runtimeVerified,
+        })),
+        behaviour_memory: memory.slice(0, 10),
+        evidence_classification: {
+          observed: [
+            ...(events.length > 0 ? [`${events.length} redacted runtime spans`] : []),
+            ...(verifications.length > 0 ? [`${verifications.length} recorded harness verification runs`] : []),
+          ],
+          declared: contracts.map((c) => c.contractKey),
+          inferred: profile.frameworks,
+          unknown: coverageLimitations,
+        },
+        coverage_limitations: coverageLimitations,
+        recommended_next_action: 'verprax_get_verification_plan',
+      };
       break;
-    case 'verprax_get_dependencies': {
+    }
+
+    case 'verprax_get_relevant_context': {
+      const filePath = typeof args.file_path === 'string' ? args.file_path.trim() : '';
+      let inspectedFileSummary: Record<string, unknown> | null = null;
+      if (filePath) {
+        try {
+          const content = readSafeWorkspaceFile(profile.rootPath, filePath);
+          inspectedFileSummary = {
+            path: filePath,
+            bytes: content.length,
+            line_count: content.split('\n').length,
+            evidence_class: 'inferred',
+          };
+        } catch (err) {
+          return {
+            payload: {
+              status: 'blocked',
+              error: err instanceof Error ? err.message : 'File access denied.',
+            },
+            isError: true,
+          };
+        }
+      }
+
+      const needle = (query || filePath).toLowerCase();
+      const matchedFiles = findRelevantWorkspaceFiles(profile.rootPath, needle, Math.min(limit, 15));
+      const matchedWorkflows = needle
+        ? workflows.filter(
+            (w) =>
+              w.name.toLowerCase().includes(needle) ||
+              w.services.some((s) => s.toLowerCase().includes(needle)),
+          )
+        : workflows;
+      const matchedFailures = verifications.filter(
+        (v) =>
+          v.status === 'failed' &&
+          (!needle ||
+            v.commandOrScenario.toLowerCase().includes(needle) ||
+            v.summary.toLowerCase().includes(needle)),
+      );
+      payload = {
+        status: 'success',
+        workspace: { identified: true, slug: profile.workspaceSlug },
+        query: needle || null,
+        inspected_file: inspectedFileSummary,
+        matching_files: matchedFiles,
+        relevant_behaviours: matchedWorkflows.slice(0, limit),
+        related_contracts: contracts.map((c) => ({
+          key: c.contractKey,
+          name: c.name,
+          schema_valid: c.schemaValid,
+          runtime_verified: c.runtimeVerified,
+        })),
+        historical_failures: matchedFailures,
+        behaviour_memory: memory,
+        coverage_limitations: coverageLimitations,
+        recommended_next_action:
+          matchedFailures.length > 0 ? 'verprax_investigate_failure' : 'verprax_get_verification_plan',
+      };
+      break;
+    }
+
+    case 'verprax_discover_behaviour': {
       const graph = buildBehaviourGraphFromEvents(project.id, events, contracts);
       payload = {
-        project: project.slug,
-        edges: graph.edges.filter((e) => e.relation === 'CALLS' || e.relation === 'WRITES'),
+        status: 'success',
+        workspace: { identified: true, slug: profile.workspaceSlug },
+        workflows: workflows.slice(0, limit),
+        graph_summary: { nodes: graph.nodes.length, edges: graph.edges.length },
+        contracts_discovered: contracts.length,
+        evidence_class: events.length > 0 ? 'observed' : 'inferred',
+        coverage_limitations: coverageLimitations,
       };
       break;
     }
-    case 'verprax_search_traces': {
-      const envFilter = String(args.environment ?? '').trim();
+
+    case 'verprax_get_workflow': {
+      const wfQuery = String(args.workflow ?? '').trim().toLowerCase();
+      const found =
+        workflows.find(
+          (w) =>
+            w.id === wfQuery ||
+            w.name.toLowerCase().includes(wfQuery) ||
+            w.services.some((s) => s.toLowerCase().includes(wfQuery)),
+        ) ?? workflows[0];
+      payload = found
+        ? { status: 'success', workflow: found }
+        : {
+            status: 'not_found',
+            message: 'No observed workflow matches query yet.',
+            coverage_limitations: coverageLimitations,
+          };
+      break;
+    }
+
+    case 'verprax_get_system_dependencies': {
+      const svc = typeof args.service === 'string' ? args.service.trim().toLowerCase() : '';
+      const graph = buildBehaviourGraphFromEvents(project.id, events, contracts);
+      const edges = svc
+        ? graph.edges.filter(
+            (e) => e.source.toLowerCase().includes(svc) || e.target.toLowerCase().includes(svc),
+          )
+        : graph.edges;
+      payload = {
+        status: 'success',
+        workspace: { identified: true, slug: profile.workspaceSlug },
+        observed_edges: edges.slice(0, limit),
+        inferred_frameworks: profile.frameworks,
+        coverage_limitations: coverageLimitations,
+      };
+      break;
+    }
+
+    case 'verprax_search_behaviour_memory': {
+      payload = {
+        status: 'success',
+        workspace: { identified: true, slug: profile.workspaceSlug },
+        entries: memory,
+      };
+      break;
+    }
+
+    case 'verprax_search_runtime_evidence': {
+      const statusFilter = typeof args.status === 'string' ? args.status.trim().toLowerCase() : '';
+      const envFilter = typeof args.environment === 'string' ? args.environment.trim().toLowerCase() : '';
       const matchedEnv = envFilter
-        ? envs.find((e) => e.id === envFilter || e.name === envFilter)
-        : undefined;
+        ? envs.find((e) => e.id === envFilter || e.name.toLowerCase() === envFilter)
+        : null;
+      const filteredEvents = events
+        .filter((e) => (!matchedEnv || e.environmentId === matchedEnv.id))
+        .filter((e) => (!statusFilter || e.status.toLowerCase() === statusFilter))
+        .filter(
+          (e) =>
+            !query ||
+            e.serviceName.toLowerCase().includes(query.toLowerCase()) ||
+            e.operationName.toLowerCase().includes(query.toLowerCase()) ||
+            e.traceId.toLowerCase().includes(query.toLowerCase()),
+        )
+        .slice(0, limit);
+      const filteredVerifications = verifications
+        .filter((v) => (!statusFilter || v.status.toLowerCase() === statusFilter))
+        .filter(
+          (v) =>
+            !query ||
+            v.commandOrScenario.toLowerCase().includes(query.toLowerCase()) ||
+            v.summary.toLowerCase().includes(query.toLowerCase()),
+        )
+        .slice(0, limit);
       payload = {
-        project: project.slug,
-        environment: matchedEnv?.name ?? 'all',
-        bounded_limit: limit,
-        events: events
-          .filter((e) => !matchedEnv || e.environmentId === matchedEnv.id)
-          .slice(0, limit),
+        status: 'success',
+        workspace: { identified: true, slug: profile.workspaceSlug },
+        runtime_spans: filteredEvents,
+        harness_verifications: filteredVerifications,
+        coverage_limitations: coverageLimitations,
       };
       break;
     }
-    case 'verprax_get_trace': {
-      const traceId = String(args.trace_id ?? '');
+
+    case 'verprax_get_trace_details': {
+      const traceId = String(args.trace_id ?? '').trim();
+      const spans = events.filter((e) => e.traceId === traceId);
       payload = {
-        project: project.slug,
+        status: spans.length > 0 ? 'success' : 'not_found',
         trace_id: traceId,
-        spans: events.filter((e) => e.traceId === traceId),
+        span_count: spans.length,
+        spans,
+        evidence_class: 'observed',
       };
       break;
     }
-    case 'verprax_get_failure_history':
+
+    case 'verprax_find_related_failures': {
+      const needle = query.toLowerCase();
+      const runtimeErrors = events
+        .filter((e) => e.status === 'error')
+        .filter(
+          (e) =>
+            !needle ||
+            e.serviceName.toLowerCase().includes(needle) ||
+            e.operationName.toLowerCase().includes(needle),
+        )
+        .slice(0, limit);
+      const failedTests = verifications
+        .filter((v) => v.status === 'failed')
+        .filter(
+          (v) =>
+            !needle ||
+            v.commandOrScenario.toLowerCase().includes(needle) ||
+            v.summary.toLowerCase().includes(needle) ||
+            v.redactedOutput.toLowerCase().includes(needle),
+        )
+        .slice(0, limit);
       payload = {
-        project: project.slug,
-        failures: events.filter((e) => e.status !== 'success').slice(0, limit),
+        status: 'success',
+        workspace: { identified: true, slug: profile.workspaceSlug },
+        runtime_errors: runtimeErrors,
+        failed_verifications: failedTests,
+        coverage_limitations: coverageLimitations,
       };
       break;
-    case 'verprax_get_workflow':
-      payload = { project: project.slug, workflows: workflows.slice(0, limit) };
+    }
+
+    case 'verprax_get_instrumentation_status': {
+      payload = {
+        status: 'success',
+        workspace: { identified: true, slug: profile.workspaceSlug },
+        otel_dependency_detected: profile.otelDetected,
+        optional_otlp_endpoint: '/v1/traces',
+        observed_spans_total: events.length,
+        redacted_fields_total: events.reduce((sum, e) => sum + (e.redactedFields?.length ?? 0), 0),
+        harness_verifications_total: verifications.length,
+        contracts_total: contracts.length,
+        guidance:
+          events.length === 0
+            ? 'No runtime OTLP traces present. Verprax remains fully operational via workspace profiling, contracts, and native harness test recording.'
+            : 'Runtime OTLP telemetry is actively feeding Verprax behavioural intelligence.',
+      };
       break;
-    case 'verprax_list_contracts':
-    case 'verprax_get_contract':
-      payload = { project: project.slug, contracts };
+    }
+
+    case 'verprax_analyze_change':
+    case 'verprax_get_affected_behaviours': {
+      const changeRef =
+        typeof args.change_ref === 'string' && args.change_ref.trim()
+          ? args.change_ref.trim()
+          : profile.gitBranch ?? 'HEAD';
+      const changedFiles = Array.isArray(args.changed_files)
+        ? args.changed_files.map(String)
+        : profile.changedFiles;
+      const assessment = assessCodeChangeImpact(changeRef, changedFiles, workflows, contracts);
+      payload = {
+        status: 'success',
+        workspace: { identified: true, slug: profile.workspaceSlug, git_commit: profile.gitCommit },
+        changed_files: changedFiles,
+        assessment,
+        recommended_test_commands: profile.testCommands,
+        recommended_next_action: 'verprax_get_verification_plan',
+      };
       break;
-    case 'verprax_list_scenarios':
-    case 'verprax_get_scenario':
-      payload = { project: project.slug, scenarios: scenarios.slice(0, limit) };
+    }
+
+    case 'verprax_get_verification_plan': {
+      const approvedScenarios = scenarios.filter((s) => s.approved);
+      const failedPrior = verifications.filter((v) => v.status === 'failed').slice(0, 5);
+      payload = {
+        status: 'success',
+        workspace: { identified: true, slug: profile.workspaceSlug, changed_files: profile.changedFiles },
+        preferred_execution_mode: 'native_harness_tools',
+        recommended_commands:
+          profile.testCommands.length > 0
+            ? profile.testCommands
+            : ['Run project unit/integration tests via your harness shell tool'],
+        historical_failures_to_retest: failedPrior.map((f) => ({
+          id: f.id,
+          command: f.commandOrScenario,
+          summary: f.summary,
+        })),
+        approved_http_scenarios: approvedScenarios.map((s) => ({
+          id: s.id,
+          title: s.title,
+          target_url: s.targetUrl,
+        })),
+        unverified_contracts: contracts
+          .filter((c) => !c.runtimeVerified)
+          .map((c) => ({ key: c.contractKey, name: c.name })),
+        post_execution_instruction:
+          'After executing tests with your harness tools, submit actual exit code and output summary to verprax_record_verification_result.',
+      };
       break;
+    }
+
+    case 'verprax_find_regression_scenarios': {
+      const needle = query.toLowerCase();
+      const matched = scenarios.filter(
+        (s) =>
+          !needle ||
+          s.title.toLowerCase().includes(needle) ||
+          s.sourceWorkflow.toLowerCase().includes(needle) ||
+          s.category.toLowerCase().includes(needle),
+      );
+      payload = {
+        status: 'success',
+        workspace: { identified: true, slug: profile.workspaceSlug },
+        scenarios: matched.slice(0, limit),
+      };
+      break;
+    }
+
+    case 'verprax_list_behaviour_contracts': {
+      payload = {
+        status: 'success',
+        workspace: { identified: true, slug: profile.workspaceSlug },
+        contracts: contracts.map((c) => ({
+          id: c.id,
+          key: c.contractKey,
+          name: c.name,
+          version: c.version,
+          schema_valid: c.schemaValid,
+          runtime_verified: c.runtimeVerified,
+          errors: c.errors,
+        })),
+      };
+      break;
+    }
+
+    case 'verprax_get_behaviour_contract': {
+      const ref = String(args.contract ?? '').trim().toLowerCase();
+      const found =
+        contracts.find(
+          (c) =>
+            c.id.toLowerCase() === ref ||
+            c.contractKey.toLowerCase() === ref ||
+            c.name.toLowerCase().includes(ref),
+        ) ?? contracts[0];
+      payload = found
+        ? { status: 'success', contract: found }
+        : { status: 'not_found', message: 'No Reality Contract found for this workspace.' };
+      break;
+    }
+
+    case 'verprax_propose_behaviour_contract': {
+      const wfName = typeof args.workflow === 'string' && args.workflow.trim()
+        ? args.workflow.trim()
+        : workflows[0]?.name ?? `${profile.workspaceSlug}-core-flow`;
+      const candidateYaml = `schema_version: "1.0"\n\ncontract:\n  id: "${wfName.toLowerCase().replace(/[^a-z0-9-]+/g, '-')}"\n  name: "${wfName} Reality Contract"\n  version: 1\n  description: "Candidate contract drafted by Verprax from workspace intelligence (requires human approval)."\n\nscope:\n  services:\n    - ${profile.workspaceSlug}\n  environments:\n    - local\n    - test\n\nrequirements:\n  - id: "core-behaviour-invariant"\n    preconditions:\n      - "Test suite dependencies are available in non-production environment."\n    actions:\n      - operation: "${profile.testCommands[0] ?? 'verify-core-workflow'}"\n    expected:\n      - "Verification completes cleanly without regressions or secret leakage."\n    prohibited:\n      - "Unredacted credentials or tokens emitted in telemetry or logs."\n    severity: "high"\n\nverification:\n  methods:\n    - harness_test\n    - state_assertion\n`;
+      payload = {
+        status: 'candidate_draft',
+        evidence_class: 'inferred',
+        requires_human_approval: true,
+        validation: validateRealityContractYaml(candidateYaml),
+        candidate_yaml: candidateYaml,
+      };
+      break;
+    }
+
+    case 'verprax_compare_contract_versions': {
+      const ref = String(args.contract ?? '').trim().toLowerCase();
+      const latest =
+        contracts.find(
+          (c) => c.contractKey.toLowerCase() === ref || c.id.toLowerCase() === ref,
+        ) ?? contracts[0];
+      const candidateYaml = typeof args.candidate_yaml === 'string' ? args.candidate_yaml : '';
+      payload = {
+        status: latest ? 'success' : 'not_found',
+        stored_contract: latest
+          ? { key: latest.contractKey, version: latest.version, schema_valid: latest.schemaValid }
+          : null,
+        candidate_validation: candidateYaml ? validateRealityContractYaml(candidateYaml) : null,
+        changed: latest && candidateYaml ? latest.rawYaml.trim() !== candidateYaml.trim() : false,
+      };
+      break;
+    }
+
     case 'verprax_propose_scenarios': {
       const targetEnv = envs.find((e) => e.kind !== 'production') ?? envs[0];
-      const proposals = targetEnv
-        ? workflows.slice(0, 3).flatMap((w) => proposeDeterministicScenariosForWorkflow(w, targetEnv.id))
-        : [];
-      payload = { project: project.slug, proposed_unapproved: proposals };
+      const proposed = workflows[0] && targetEnv
+        ? proposeDeterministicScenariosForWorkflow(workflows[0], targetEnv.id)
+        : [
+            {
+              title: `Normal path verification for ${profile.name}`,
+              category: 'normal_operation',
+              evidenceClass: 'simulated',
+              approved: false,
+              steps: [profile.testCommands[0] ?? 'Run workspace test suite'],
+              assertions: ['Exit code == 0', 'Zero unredacted secrets in output'],
+            },
+            {
+              title: `Invalid input & boundary validation for ${profile.name}`,
+              category: 'invalid_input',
+              evidenceClass: 'simulated',
+              approved: false,
+              steps: ['Exercise malformed/boundary inputs against core entrypoints'],
+              assertions: ['Structured error returned without crash or stack leak'],
+            },
+          ];
+      payload = {
+        status: 'success',
+        workspace: { identified: true, slug: profile.workspaceSlug },
+        evidence_class: 'simulated',
+        proposed_scenarios: proposed,
+      };
       break;
     }
-    case 'verprax_run_scenario': {
-      const scenarioId = String(args.scenario_id ?? '');
-      const scenario = scenarioId
-        ? db.getScenario(project.id, scenarioId)
-        : scenarios.find((s) => s.approved) ?? null;
-      if (!scenario) {
+
+    case 'verprax_get_scenario_details': {
+      const sid = String(args.scenario_id ?? '').trim();
+      const found = scenarios.find((s) => s.id === sid) ?? scenarios[0];
+      payload = found
+        ? { status: 'success', scenario: found }
+        : { status: 'not_found', message: 'No scenario found.' };
+      break;
+    }
+
+    case 'verprax_validate_scenario': {
+      const targetUrl = String(args.target_url ?? '').trim();
+      const envName = String(args.environment ?? 'local').trim().toLowerCase();
+      const isProd = envName === 'production' || envName === 'prod';
+      let hostAllowed = false;
+      let reason = '';
+      try {
+        const parsed = new URL(targetUrl);
+        if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+          reason = `Unsupported protocol ${parsed.protocol}`;
+        } else if (parsed.hostname === '169.254.169.254') {
+          reason = 'Cloud metadata IP blocked by SSRF guard.';
+        } else {
+          hostAllowed = project.allowedReplayHosts.some(
+            (h) => h.toLowerCase() === parsed.hostname.toLowerCase(),
+          );
+          if (!hostAllowed) {
+            reason = `Host ${parsed.hostname} is not in workspace allowlist (${project.allowedReplayHosts.join(', ')}).`;
+          }
+        }
+      } catch {
+        reason = 'Invalid target URL.';
+      }
+      payload = {
+        valid: !isProd && hostAllowed,
+        production_blocked: isProd,
+        host_allowlisted: hostAllowed,
+        reason: isProd
+          ? 'Production environments are unconditionally read-only via MCP.'
+          : reason || 'Target passes SSRF allowlist and non-production checks.',
+      };
+      break;
+    }
+
+    case 'verprax_run_approved_scenario': {
+      const targetId = String(args.scenario_id ?? '').trim();
+      const scn = targetId
+        ? scenarios.find((s) => s.id === targetId)
+        : scenarios.find((s) => s.approved);
+      if (!scn) {
         isError = true;
-        payload = { error: 'scenario_not_found', message: 'No approved scenario found to execute.' };
+        payload = {
+          status: 'blocked',
+          error: 'No approved scenario found. Prefer running native tests via your harness and submitting to verprax_record_verification_result.',
+        };
         break;
       }
-      const env = envs.find((e) => e.id === scenario.targetEnvironmentId);
-      if (!env) {
+      const targetEnv = envs.find((e) => e.id === scn.targetEnvironmentId);
+      if (!targetEnv) {
         isError = true;
-        payload = { error: 'environment_not_found', message: 'Scenario target environment missing.' };
+        payload = { status: 'blocked', error: 'Target environment not found.' };
         break;
       }
       const outcome = await executeRealHttpScenario({
-        scenario,
-        environment: env,
+        scenario: scn,
+        environment: targetEnv,
         allowedReplayHosts: project.allowedReplayHosts,
         redactionPolicy: db.getRedactionPolicy(),
       });
       db.insertExecutionRun(outcome.run);
-      db.updateScenarioRunStatus(project.id, scenario.id, outcome.run.status);
       if (outcome.observedEvents.length > 0) {
         db.insertEvents(outcome.observedEvents);
-      }
-      if (outcome.run.status === 'passed') {
-        db.markMatchingContractsVerified(project.id, true);
       }
       isError = outcome.run.status !== 'passed';
       payload = outcome.run;
       break;
     }
-    case 'verprax_get_execution_result':
-      payload = { project: project.slug, runs: db.listExecutionRuns(project.id, limit) };
-      break;
-    case 'verprax_assess_change': {
-      const changeRef = String(args.change_ref ?? 'HEAD');
-      const changedServices = Array.isArray(args.changed_services)
-        ? args.changed_services.map(String)
-        : Array.from(new Set(events.map((e) => e.serviceName)));
-      payload = assessCodeChangeImpact(changeRef, changedServices, workflows, contracts);
+
+    case 'verprax_get_scenario_result': {
+      const runs = db.listExecutionRuns(project.id, limit);
+      payload = {
+        status: 'success',
+        workspace: { identified: true, slug: profile.workspaceSlug },
+        scenario_runs: runs,
+      };
       break;
     }
-    case 'verprax_compare_behaviour':
-    case 'verprax_get_regressions': {
+
+    case 'verprax_investigate_failure': {
+      const needle = query.toLowerCase();
+      const matchingRuntimeErrors = events
+        .filter((e) => e.status === 'error')
+        .filter(
+          (e) =>
+            !needle ||
+            e.serviceName.toLowerCase().includes(needle) ||
+            e.operationName.toLowerCase().includes(needle) ||
+            e.traceId.toLowerCase().includes(needle),
+        )
+        .slice(0, 10);
+      const matchingFailedRuns = verifications
+        .filter((v) => v.status === 'failed')
+        .filter(
+          (v) =>
+            !needle ||
+            v.commandOrScenario.toLowerCase().includes(needle) ||
+            v.summary.toLowerCase().includes(needle) ||
+            v.redactedOutput.toLowerCase().includes(needle),
+        )
+        .slice(0, 10);
+      const relevantFiles = findRelevantWorkspaceFiles(profile.rootPath, needle, 10);
+      payload = {
+        status: 'success',
+        workspace: { identified: true, slug: profile.workspaceSlug },
+        query: query || null,
+        observed_runtime_errors: matchingRuntimeErrors,
+        recorded_test_failures: matchingFailedRuns,
+        related_memory: memory,
+        candidate_source_files: relevantFiles,
+        coverage_limitations: coverageLimitations,
+        recommended_next_action: 'verprax_prepare_failure_reproduction',
+      };
+      break;
+    }
+
+    case 'verprax_prepare_failure_reproduction': {
+      const traceId = typeof args.trace_id === 'string' ? args.trace_id.trim() : '';
+      const traceSpans = traceId ? events.filter((e) => e.traceId === traceId) : [];
+      const latestFailure = verifications.find((v) => v.status === 'failed');
+      payload = {
+        status: 'success',
+        workspace: { identified: true, slug: profile.workspaceSlug },
+        preferred_execution: 'Use your AI harness native terminal/test tool in a non-production environment.',
+        reproduction_steps: [
+          ...(latestFailure
+            ? [`Re-run failing command: ${latestFailure.commandOrScenario}`]
+            : profile.testCommands.map((cmd) => `Run test command: ${cmd}`)),
+          ...(traceSpans.length > 0
+            ? [`Replay entry operation: ${traceSpans[0].serviceName} -> ${traceSpans[0].operationName}`]
+            : []),
+          'Submit actual reproduction exit code and output to verprax_record_verification_result.',
+        ],
+        evidence_class: traceSpans.length > 0 || latestFailure ? 'observed' : 'inferred',
+      };
+      break;
+    }
+
+    case 'verprax_compare_execution_results':
+    case 'verprax_get_regression_evidence': {
       const baseEnv = envs.find((e) => e.kind === 'testing') ?? envs[0];
       const candEnv = envs.find((e) => e.kind === 'staging') ?? envs[1];
-      const findings =
+      const workflowFindings =
         baseEnv && candEnv
           ? compareBehaviourRuns(
               discoverWorkflowsFromEvents(project.id, events, baseEnv.id),
               discoverWorkflowsFromEvents(project.id, events, candEnv.id),
             )
           : [];
+      const latestFailed = verifications.filter((v) => v.status === 'failed');
+      const latestPassed = verifications.filter((v) => v.status === 'passed');
       payload = {
-        project: project.slug,
-        baseline_env: baseEnv?.name ?? null,
-        candidate_env: candEnv?.name ?? null,
-        findings,
+        status: 'success',
+        workspace: { identified: true, slug: profile.workspaceSlug },
+        workflow_regressions: workflowFindings,
+        verification_summary: {
+          passed_count: latestPassed.length,
+          failed_count: latestFailed.length,
+          latest_failures: latestFailed.slice(0, 5),
+        },
+        coverage_limitations: coverageLimitations,
       };
       break;
     }
-    case 'verprax_get_verification_plan':
-      payload = {
-        project: project.slug,
-        approved_scenarios_ready: scenarios.filter((s) => s.approved).map((s) => ({ id: s.id, title: s.title, url: s.targetUrl })),
-        unverified_contracts: contracts.filter((c) => !c.runtimeVerified).map((c) => c.contractKey),
-      };
-      break;
-    case 'verprax_get_instrumentation_status':
-      payload = {
-        project: project.slug,
-        otlp_http_endpoint: '/v1/traces',
-        canonical_ingest_endpoint: `/api/v1/projects/${project.id}/ingest/otlp`,
-        total_events: events.length,
-        redacted_fields_total: events.reduce((sum, e) => sum + (e.redactedFields?.length ?? 0), 0),
-        services_observed: Array.from(new Set(events.map((e) => e.serviceName))),
-      };
-      break;
-    case 'verprax_get_coverage':
-      payload = {
-        project: project.slug,
-        contracts_total: contracts.length,
-        contracts_runtime_verified: contracts.filter((c) => c.runtimeVerified).length,
-        workflows_total: workflows.length,
-        workflows_confirmed: workflows.filter((w) => w.confirmedByHuman).length,
-      };
-      break;
-    case 'verprax_get_configuration':
-      payload = {
-        project: project.slug,
-        allowed_replay_hosts: project.allowedReplayHosts,
-        redaction_policy: db.getRedactionPolicy(),
-      };
-      break;
-  }
 
-  db.insertExecutionRun({
-    id: `run-mcp-${crypto.randomUUID().slice(0, 8)}`,
-    projectId: project.id,
-    environmentId: envs[0]?.id ?? 'mcp',
-    environmentName: 'mcp-streamable-http',
-    runKind: 'mcp_tool',
-    title: `MCP ${toolName}`,
-    status: isError ? 'blocked' : 'passed',
-    timestamp: new Date().toISOString(),
-    durationMs: 1,
-    summary: `Actor ${principal.actor} invoked ${toolName} on ${project.slug}.`,
-    evidenceRefs: [],
-  });
+    case 'verprax_record_verification_result': {
+      const commandOrScenario = String(args.command_or_scenario ?? '').trim();
+      const status = String(args.status ?? 'inconclusive') as
+        | 'passed'
+        | 'failed'
+        | 'blocked'
+        | 'inconclusive';
+      const summary = String(args.summary ?? '').trim();
+      const rawOutput = typeof args.output_excerpt === 'string' ? args.output_excerpt : '';
+      const policy = db.getRedactionPolicy();
+      const { attributes: redacted, redactedFields } = redactEventAttributes(
+        rawOutput ? { output: rawOutput, summary } : { summary },
+        policy,
+      );
+      const record = db.recordVerificationResult({
+        id: `ver-${crypto.randomUUID().slice(0, 8)}`,
+        projectId: project.id,
+        source: 'harness_test',
+        commandOrScenario,
+        status,
+        exitCode: typeof args.exit_code === 'number' ? args.exit_code : null,
+        durationMs: typeof args.duration_ms === 'number' ? Math.max(0, args.duration_ms) : 0,
+        gitBranch: profile.gitBranch,
+        gitCommit: profile.gitCommit,
+        summary: String(redacted.summary ?? summary),
+        redactedOutput: String(redacted.output ?? '').slice(0, 4000),
+        affectedFiles: Array.isArray(args.affected_files)
+          ? args.affected_files.map(String)
+          : profile.changedFiles.slice(0, 20),
+        evidenceClass: 'observed',
+        recordedAt: new Date().toISOString(),
+      });
+
+      // Automatically persist failure patterns into behavioural memory for future autonomous recall
+      if (status === 'failed') {
+        db.upsertBehaviourMemory({
+          id: `mem-fail-${crypto.createHash('sha256').update(`${project.id}:${commandOrScenario}`).digest('hex').slice(0, 10)}`,
+          projectId: project.id,
+          kind: 'failure_pattern',
+          title: `Verification failed: ${commandOrScenario}`,
+          summary: record.summary,
+          evidenceClass: 'observed',
+          evidenceRefs: [record.id],
+          confidence: 'high',
+          stale: false,
+          updatedAt: record.recordedAt,
+        });
+      }
+
+      payload = {
+        status: 'recorded',
+        verification_id: record.id,
+        evidence_class: 'observed',
+        redacted_fields: redactedFields,
+        recommended_next_action:
+          status === 'failed' ? 'verprax_investigate_failure' : 'verprax_get_completion_evidence',
+      };
+      break;
+    }
+
+    case 'verprax_get_completion_evidence': {
+      const passed = verifications.filter((v) => v.status === 'passed');
+      const failed = verifications.filter((v) => v.status === 'failed');
+      const unverifiedContracts = contracts.filter((c) => !c.runtimeVerified);
+      const readyToClaimVerified = passed.length > 0 && failed.length === 0;
+      payload = {
+        status: 'success',
+        workspace: {
+          identified: true,
+          slug: profile.workspaceSlug,
+          git_branch: profile.gitBranch,
+          git_commit: profile.gitCommit,
+          changed_files: profile.changedFiles,
+        },
+        verified_with_observed_evidence: passed.slice(0, 10).map((p) => ({
+          id: p.id,
+          command: p.commandOrScenario,
+          exit_code: p.exitCode,
+          summary: p.summary,
+          recorded_at: p.recordedAt,
+        })),
+        failing_verifications: failed.slice(0, 10).map((f) => ({
+          id: f.id,
+          command: f.commandOrScenario,
+          exit_code: f.exitCode,
+          summary: f.summary,
+        })),
+        unverified_contracts: unverifiedContracts.map((c) => c.contractKey),
+        evidence_supports_completion_claim: readyToClaimVerified,
+        coverage_limitations: [
+          ...coverageLimitations,
+          ...(unverifiedContracts.length > 0
+            ? [`${unverifiedContracts.length} Reality Contract(s) are declared/schema-checked only and not runtime-verified.`]
+            : []),
+        ],
+      };
+      break;
+    }
+  }
 
   db.recordAudit({
     id: `aud-${crypto.randomUUID().slice(0, 8)}`,
     projectId: project.id,
     actor: principal.actor,
     action: `mcp:${toolName}`,
-    target: project.slug,
-    outcome: isError ? 'error' : 'ok',
+    target: profile.workspaceSlug,
+    outcome: isError ? 'blocked' : 'ok',
     details: { args_keys: Object.keys(args) },
   });
 

@@ -6,8 +6,8 @@
 name = "Verprax"
 slug = "verprax"
 abbreviation = "VPX"
-tagline = "Universal Runtime Behaviour Intelligence"
-description = "Evidence-based runtime behaviour intelligence platform for AI coding agents and engineering teams."
+tagline = "Universal Autonomous Runtime Behaviour Intelligence MCP Server"
+description = "Headless, local-first Rust MCP server giving AI coding harnesses autonomous runtime behaviour intelligence, failure investigation, and evidence-backed verification."
 provisional_status = "preliminary_web_screened_pending_trademark_clearance"
 
 [identifiers]

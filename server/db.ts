@@ -50,6 +50,36 @@ export interface ApiTokenRecord {
   revokedAt: string | null;
 }
 
+export interface VerificationResultRecord {
+  id: string;
+  projectId: string;
+  source: 'harness_test' | 'scenario_adapter' | 'contract_check';
+  commandOrScenario: string;
+  status: 'passed' | 'failed' | 'blocked' | 'inconclusive';
+  exitCode: number | null;
+  durationMs: number;
+  gitBranch: string | null;
+  gitCommit: string | null;
+  summary: string;
+  redactedOutput: string;
+  affectedFiles: string[];
+  evidenceClass: 'observed';
+  recordedAt: string;
+}
+
+export interface BehaviourMemoryRecord {
+  id: string;
+  projectId: string;
+  kind: 'workflow' | 'failure_pattern' | 'edge_case' | 'regression' | 'dependency';
+  title: string;
+  summary: string;
+  evidenceClass: 'observed' | 'declared' | 'simulated' | 'inferred' | 'unknown';
+  evidenceRefs: string[];
+  confidence: 'high' | 'medium' | 'low';
+  stale: boolean;
+  updatedAt: string;
+}
+
 export class VerpraxDatabase {
   public readonly db: DatabaseSync;
 
@@ -215,6 +245,38 @@ export class VerpraxDatabase {
         details_json TEXT NOT NULL DEFAULT '{}',
         created_at TEXT NOT NULL
       );
+
+      CREATE TABLE IF NOT EXISTS verification_results (
+        id TEXT PRIMARY KEY,
+        project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+        source TEXT NOT NULL,
+        command_or_scenario TEXT NOT NULL,
+        status TEXT NOT NULL,
+        exit_code INTEGER,
+        duration_ms INTEGER NOT NULL DEFAULT 0,
+        git_branch TEXT,
+        git_commit TEXT,
+        summary TEXT NOT NULL,
+        redacted_output TEXT NOT NULL DEFAULT '',
+        affected_files_json TEXT NOT NULL DEFAULT '[]',
+        evidence_class TEXT NOT NULL DEFAULT 'observed',
+        recorded_at TEXT NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS idx_verifications_proj ON verification_results(project_id, recorded_at DESC);
+
+      CREATE TABLE IF NOT EXISTS behaviour_memory (
+        id TEXT PRIMARY KEY,
+        project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+        kind TEXT NOT NULL,
+        title TEXT NOT NULL,
+        summary TEXT NOT NULL,
+        evidence_class TEXT NOT NULL DEFAULT 'observed',
+        evidence_refs_json TEXT NOT NULL DEFAULT '[]',
+        confidence TEXT NOT NULL DEFAULT 'medium',
+        stale INTEGER NOT NULL DEFAULT 0,
+        updated_at TEXT NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS idx_memory_proj ON behaviour_memory(project_id, updated_at DESC);
     `);
 
     const existingPolicy = this.db
@@ -772,6 +834,143 @@ export class VerpraxDatabase {
       details: JSON.parse(String(r.details_json)) as Record<string, unknown>,
       createdAt: String(r.created_at),
     }));
+  }
+
+  public ensureWorkspaceProject(input: {
+    slug: string;
+    name: string;
+    rootPath: string;
+    languages: string[];
+  }): StoredProject {
+    const existing = this.getProject(input.slug);
+    if (existing) return existing;
+    const created = this.createProject({
+      id: `ws-${input.slug}`,
+      slug: input.slug,
+      name: input.name,
+      repositoryUrl: input.rootPath,
+      languages: input.languages.length > 0 ? input.languages : ['Unknown'],
+      retentionDays: 30,
+      allowedReplayHosts: ['localhost', '127.0.0.1'],
+    });
+    return created;
+  }
+
+  public recordVerificationResult(record: VerificationResultRecord): VerificationResultRecord {
+    this.db
+      .prepare(
+        `INSERT INTO verification_results (
+          id, project_id, source, command_or_scenario, status, exit_code,
+          duration_ms, git_branch, git_commit, summary, redacted_output,
+          affected_files_json, evidence_class, recorded_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      )
+      .run(
+        record.id,
+        record.projectId,
+        record.source,
+        record.commandOrScenario,
+        record.status,
+        record.exitCode,
+        record.durationMs,
+        record.gitBranch,
+        record.gitCommit,
+        record.summary,
+        record.redactedOutput,
+        JSON.stringify(record.affectedFiles),
+        record.evidenceClass,
+        record.recordedAt,
+      );
+    return record;
+  }
+
+  public listVerificationResults(projectId: string, limit = 30): VerificationResultRecord[] {
+    const rows = this.db
+      .prepare(
+        'SELECT * FROM verification_results WHERE project_id = ? ORDER BY recorded_at DESC LIMIT ?',
+      )
+      .all(projectId, limit) as Array<Record<string, unknown>>;
+    return rows.map((r) => ({
+      id: String(r.id),
+      projectId: String(r.project_id),
+      source: String(r.source) as VerificationResultRecord['source'],
+      commandOrScenario: String(r.command_or_scenario),
+      status: String(r.status) as VerificationResultRecord['status'],
+      exitCode: r.exit_code === null || r.exit_code === undefined ? null : Number(r.exit_code),
+      durationMs: Number(r.duration_ms),
+      gitBranch: r.git_branch ? String(r.git_branch) : null,
+      gitCommit: r.git_commit ? String(r.git_commit) : null,
+      summary: String(r.summary),
+      redactedOutput: String(r.redacted_output ?? ''),
+      affectedFiles: JSON.parse(String(r.affected_files_json ?? '[]')) as string[],
+      evidenceClass: 'observed',
+      recordedAt: String(r.recorded_at),
+    }));
+  }
+
+  public upsertBehaviourMemory(record: BehaviourMemoryRecord): BehaviourMemoryRecord {
+    this.db
+      .prepare(
+        `INSERT INTO behaviour_memory (
+          id, project_id, kind, title, summary, evidence_class,
+          evidence_refs_json, confidence, stale, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        ON CONFLICT(id) DO UPDATE SET
+          title = excluded.title,
+          summary = excluded.summary,
+          evidence_class = excluded.evidence_class,
+          evidence_refs_json = excluded.evidence_refs_json,
+          confidence = excluded.confidence,
+          stale = excluded.stale,
+          updated_at = excluded.updated_at`,
+      )
+      .run(
+        record.id,
+        record.projectId,
+        record.kind,
+        record.title,
+        record.summary,
+        record.evidenceClass,
+        JSON.stringify(record.evidenceRefs),
+        record.confidence,
+        record.stale ? 1 : 0,
+        record.updatedAt,
+      );
+    return record;
+  }
+
+  public searchBehaviourMemory(
+    projectId: string,
+    query?: string,
+    limit = 20,
+  ): BehaviourMemoryRecord[] {
+    const rows = this.db
+      .prepare(
+        'SELECT * FROM behaviour_memory WHERE project_id = ? ORDER BY updated_at DESC LIMIT ?',
+      )
+      .all(projectId, Math.max(limit * 2, 50)) as Array<Record<string, unknown>>;
+    const all = rows.map((r) => ({
+      id: String(r.id),
+      projectId: String(r.project_id),
+      kind: String(r.kind) as BehaviourMemoryRecord['kind'],
+      title: String(r.title),
+      summary: String(r.summary),
+      evidenceClass: String(r.evidence_class) as BehaviourMemoryRecord['evidenceClass'],
+      evidenceRefs: JSON.parse(String(r.evidence_refs_json ?? '[]')) as string[],
+      confidence: String(r.confidence) as BehaviourMemoryRecord['confidence'],
+      stale: Boolean(r.stale),
+      updatedAt: String(r.updated_at),
+    }));
+    if (!query || !query.trim()) return all.slice(0, limit);
+    const q = query.trim().toLowerCase();
+    return all
+      .filter(
+        (m) =>
+          m.title.toLowerCase().includes(q) ||
+          m.summary.toLowerCase().includes(q) ||
+          m.kind.toLowerCase().includes(q),
+      )
+      .slice(0, limit);
   }
 
   public close(): void {
