@@ -1,0 +1,31 @@
+# Centralized Brand Identity Configuration
+# Single source of truth for product naming, CLI, crates, MCP namespace, and config paths.
+# Changing this file allows controlled rebranding prior to public legal clearance.
+
+[brand]
+name = "Verprax"
+slug = "verprax"
+abbreviation = "VPX"
+tagline = "Universal Runtime Behaviour Intelligence"
+description = "Evidence-based runtime behaviour intelligence platform for AI coding agents and engineering teams."
+provisional_status = "preliminary_web_screened_pending_trademark_clearance"
+
+[identifiers]
+cli_command = "verprax"
+crate_prefix = "verprax"
+mcp_tool_prefix = "verprax_"
+env_prefix = "VERPRAX_"
+config_dir = ".verprax"
+default_contract_file = "verprax.reality.yaml"
+contracts_subdir = ".verprax/contracts"
+repository_slug = "verprax/verprax"
+
+[domains]
+primary_candidate = "verprax.dev"
+alternate_candidates = ["verprax.com", "verprax.io", "verprax.app"]
+
+[visual]
+primary_accent = "#1D4ED8"
+surface_dark = "#0B0F17"
+surface_light = "#F8FAFC"
+logo_mark = "brand/logo-assets/verprax-mark.svg"

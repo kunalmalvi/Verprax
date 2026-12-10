@@ -1,0 +1,6 @@
+{
+  "name": "Verprax",
+  "description": "Universal runtime behaviour intelligence platform in Rust that connects execution evidence, reality contracts, replay, and MCP tooling for AI coding agents.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

@@ -1,0 +1,61 @@
+services:
+  postgres:
+    image: postgres:17-alpine
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-verprax}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-change_me_local_only}
+      POSTGRES_DB: ${POSTGRES_DB:-verprax}
+    ports:
+      - "5432:5432"
+    volumes:
+      - verprax_pgdata:/var/lib/postgresql/data
+      - ./migrations:/docker-entrypoint-initdb.d:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-verprax}"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+  otel-collector:
+    image: otel/opentelemetry-collector-contrib:0.120.0
+    ports:
+      - "4317:4317"
+      - "4318:4318"
+
+  minio:
+    image: minio/minio:latest
+    command: server /data --console-address ":9001"
+    environment:
+      MINIO_ROOT_USER: ${MINIO_ROOT_USER:-verprax_minio}
+      MINIO_ROOT_PASSWORD: ${MINIO_ROOT_PASSWORD:-change_me_local_only}
+    ports:
+      - "9000:9000"
+      - "9001:9001"
+    volumes:
+      - verprax_artifacts:/data
+
+  verprax-api:
+    build:
+      context: .
+      dockerfile: infrastructure/docker/Dockerfile.api
+    environment:
+      VERPRAX_API_ADDR: "0.0.0.0:8080"
+      DATABASE_URL: "postgres://${POSTGRES_USER:-verprax}:${POSTGRES_PASSWORD:-change_me_local_only}@postgres:5432/${POSTGRES_DB:-verprax}"
+    depends_on:
+      postgres:
+        condition: service_healthy
+    ports:
+      - "8080:8080"
+
+  verprax-mcp:
+    build:
+      context: .
+      dockerfile: infrastructure/docker/Dockerfile.mcp
+    environment:
+      VERPRAX_MCP_ADDR: "0.0.0.0:8090"
+    ports:
+      - "8090:8090"
+
+volumes:
+  verprax_pgdata:
+  verprax_artifacts:

@@ -1,0 +1,46 @@
+schema_version: "1.0"
+
+contract:
+  id: "session-lifecycle"
+  name: "Authentication session lifecycle"
+  version: 1
+  description: "Verifies session issuance, expiry enforcement, and revocation guarantees."
+
+scope:
+  services:
+    - auth-service
+    - checkout-service
+  environments:
+    - test
+    - staging
+
+requirements:
+  - id: "valid-login-expiry"
+    preconditions:
+      - "Synthetic test account exists in isolated test database."
+    actions:
+      - operation: "POST /auth/login"
+    expected:
+      - "An authenticated session identifier is returned."
+      - "Session expiry timestamp (expires_at) is explicitly defined."
+    prohibited:
+      - "Unauthenticated access is granted."
+      - "Credentials or Authorization headers appear unredacted in telemetry."
+    severity: "critical"
+
+  - id: "idempotent-checkout"
+    preconditions:
+      - "Valid synthetic session token is active."
+    actions:
+      - operation: "POST /orders/checkout"
+    expected:
+      - "Order transitions cleanly from pending to confirmed."
+      - "Duplicate idempotency key does not double-charge."
+    prohibited:
+      - "Duplicate order rows created for identical idempotency key."
+    severity: "high"
+
+verification:
+  methods:
+    - api
+    - state_assertion

@@ -1,0 +1,15 @@
+[package]
+name = "verprax-web"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+leptos = { workspace = true }
+leptos_router = { workspace = true }
+serde = { workspace = true }
+verprax-brand = { workspace = true }
+verprax-domain = { workspace = true }
