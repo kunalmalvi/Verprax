@@ -9,7 +9,7 @@
 ## Operations Requiring Explicit Human / Host Approval
 - Modifying source code or host configuration files (`CLAUDE.md`, `AGENTS.md`, `.cursor/mcp.json`, etc.).
 - Promoting a candidate Reality Contract into an authoritative workspace contract.
-- Running active HTTP scenarios (`verprax_run_approved_scenario` requires `approved: true`, non-production environment, and allowlisted host).
+- Executing prepared verification scenarios via the coding harness (`verprax_prepare_scenario_execution` prepares non-production steps and preconditions only; Verprax never trusts AI-supplied approval booleans or executes mutating commands autonomously).
 
 ## Unconditionally Blocked Operations
 - Executing active scenarios or replays against production environments.

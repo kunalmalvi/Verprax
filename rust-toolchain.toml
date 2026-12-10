@@ -1,6 +1,4 @@
 [toolchain]
 channel = "stable"
-# Documented target stable release: Rust 1.100.1 (Edition 2024)
 components = ["rustfmt", "clippy"]
-targets = ["wasm32-unknown-unknown"]
 profile = "default"

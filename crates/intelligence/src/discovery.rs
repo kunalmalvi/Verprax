@@ -5,7 +5,7 @@ use verprax_domain::{
     WorkflowId,
 };
 
-/// Groups correlated spans by trace_id into repeatable, observed execution workflows.
+/// Groups correlated spans by trace_id into repeatable, runtime-observed execution workflows.
 /// Never claims inferred steps as directly observed.
 pub fn discover_workflows(
     project_id: ProjectId,
@@ -69,7 +69,7 @@ pub fn discover_workflows(
                 name,
                 steps,
                 services: services.into_iter().collect(),
-                evidence_class: EvidenceClass::Observed,
+                evidence_class: EvidenceClass::RuntimeObserved,
                 confirmed_by_human: false,
                 observation_count: count,
                 error_rate: if count > 0 { error_count / count as f64 } else { 0.0 },
@@ -137,7 +137,7 @@ pub fn build_behaviour_graph(project_id: ProjectId, events: &[CanonicalEvent]) -
                         source: src.clone(),
                         target: dst.clone(),
                         relation: RelationshipKind::Calls,
-                        evidence_class: EvidenceClass::Observed,
+                        evidence_class: EvidenceClass::RuntimeObserved,
                         observation_count: 0,
                         trace_refs: vec![],
                     });

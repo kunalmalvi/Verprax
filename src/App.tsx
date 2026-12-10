@@ -351,7 +351,7 @@ export default function App() {
       };
     });
 
-    // 3. tools/list -> 32 autonomous tools
+    // 3. tools/list -> 31 autonomous tools
     await measure('tools/list (strict schemas)', async () => {
       const res = await fetch('/mcp', {
         method: 'POST',
@@ -367,7 +367,7 @@ export default function App() {
       setLiveTools(tools);
       const strict = tools.filter((t) => t.inputSchema?.additionalProperties === false).length;
       return {
-        ok: res.ok && tools.length === 32 && strict === 32,
+        ok: res.ok && tools.length === 31 && strict === 31,
         httpStatus: res.status,
         detail: `${tools.length} autonomous tools (${strict}/${tools.length} strict JSON Schemas)`,
       };
@@ -489,7 +489,7 @@ export default function App() {
                 {BRAND_METADATA.name} — Headless Autonomous MCP Server
               </h1>
               <p className="text-xs text-slate-500 dark:text-slate-400 truncate">
-                One MCP. Any AI coding harness. Zero standalone dashboard or manual operation.
+                {BRAND_METADATA.tagline} — Zero standalone dashboard or manual operation.
               </p>
             </div>
           </div>

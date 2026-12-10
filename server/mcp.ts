@@ -2,8 +2,7 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import type { AuthenticatedPrincipal } from './auth';
-import type { StoredProject, VerpraxDatabase } from './db';
-import { executeRealHttpScenario } from './executor';
+import type { EvidenceClassName, StoredProject, VerpraxDatabase } from './db';
 import {
   findRelevantWorkspaceFiles,
   profileWorkspace,
@@ -251,16 +250,6 @@ export const AUTONOMOUS_TOOL_SPECS: AutonomousToolSpec[] = [
     readOnly: true,
     properties: { workflow: { type: 'string', description: 'Optional workflow or feature name.' }, scope: OPT_SCOPE },
   },
-  {
-    name: 'verprax_compare_contract_versions',
-    description: 'Compare stored versions of a Reality Contract or diff a candidate YAML against the latest stored version.',
-    readOnly: true,
-    properties: {
-      contract: { type: 'string', description: 'Contract key or ID.' },
-      candidate_yaml: { type: 'string', description: 'Optional candidate YAML to diff.' },
-      scope: OPT_SCOPE,
-    },
-  },
 
   // F. Scenarios
   {
@@ -287,11 +276,12 @@ export const AUTONOMOUS_TOOL_SPECS: AutonomousToolSpec[] = [
     required: ['target_url'],
   },
   {
-    name: 'verprax_run_approved_scenario',
-    description: 'Execute an explicitly human-approved HTTP verification scenario in a non-production allowlisted environment.',
-    readOnly: false,
+    name: 'verprax_prepare_scenario_execution',
+    description: 'Prepare structured, harness-executable verification steps, preconditions, and safety restrictions for a non-production scenario without executing mutating requests or trusting AI approval flags.',
+    readOnly: true,
     properties: {
-      scenario_id: { type: 'string', description: 'Approved scenario ID to run.' },
+      scenario_id: { type: 'string', description: 'Scenario ID to prepare (optional; selects first stored scenario or synthesizes local verification steps).' },
+      environment: OPT_ENV,
       scope: OPT_SCOPE,
     },
   },
@@ -338,7 +328,7 @@ export const AUTONOMOUS_TOOL_SPECS: AutonomousToolSpec[] = [
   // H. Agent workflow & health
   {
     name: 'verprax_record_verification_result',
-    description: 'Record real test or command execution results run by the AI coding harness via its native execution tools (automatically redacts secrets).',
+    description: 'Record test or command execution outcomes reported by the AI coding harness (redacts secrets; classifies as harness_reported or artifact_correlated when artifact_refs and artifact_sha256 are supplied).',
     readOnly: false,
     properties: {
       command_or_scenario: { type: 'string', description: 'Exact command or scenario executed by the harness.' },
@@ -348,6 +338,8 @@ export const AUTONOMOUS_TOOL_SPECS: AutonomousToolSpec[] = [
       summary: { type: 'string', description: 'Concise factual summary of what passed or failed.' },
       output_excerpt: { type: 'string', description: 'Optional truncated command output (redacted before persistence).' },
       affected_files: { type: 'array', items: { type: 'string' }, description: 'Optional files covered by this check.' },
+      artifact_refs: { type: 'array', items: { type: 'string' }, description: 'Optional workspace-relative test report or trace artifact paths.' },
+      artifact_sha256: { type: 'string', description: 'Optional SHA-256 digest of the correlated verification artifact.' },
       scope: OPT_SCOPE,
     },
     required: ['command_or_scenario', 'status', 'summary'],
@@ -1472,24 +1464,6 @@ async function executeAutonomousTool(
       break;
     }
 
-    case 'verprax_compare_contract_versions': {
-      const ref = String(args.contract ?? '').trim().toLowerCase();
-      const latest =
-        contracts.find(
-          (c) => c.contractKey.toLowerCase() === ref || c.id.toLowerCase() === ref,
-        ) ?? contracts[0];
-      const candidateYaml = typeof args.candidate_yaml === 'string' ? args.candidate_yaml : '';
-      payload = {
-        status: latest ? 'success' : 'not_found',
-        stored_contract: latest
-          ? { key: latest.contractKey, version: latest.version, schema_valid: latest.schemaValid }
-          : null,
-        candidate_validation: candidateYaml ? validateRealityContractYaml(candidateYaml) : null,
-        changed: latest && candidateYaml ? latest.rawYaml.trim() !== candidateYaml.trim() : false,
-      };
-      break;
-    }
-
     case 'verprax_propose_scenarios': {
       const targetEnv = envs.find((e) => e.kind !== 'production') ?? envs[0];
       const proposed = workflows[0] && targetEnv
@@ -1564,37 +1538,66 @@ async function executeAutonomousTool(
       break;
     }
 
-    case 'verprax_run_approved_scenario': {
-      const targetId = String(args.scenario_id ?? '').trim();
-      const scn = targetId
-        ? scenarios.find((s) => s.id === targetId)
-        : scenarios.find((s) => s.approved);
-      if (!scn) {
+    case 'verprax_prepare_scenario_execution': {
+      const envName = String(args.environment ?? 'local').trim().toLowerCase();
+      if (envName === 'production' || envName === 'prod' || envName.includes('prod')) {
         isError = true;
         payload = {
           status: 'blocked',
-          error: 'No approved scenario found. Prefer running native tests via your harness and submitting to verprax_record_verification_result.',
+          safety_classification: 'blocked_production',
+          error: 'Production environments are unconditionally read-only. Active scenario execution cannot be prepared or run against production.',
         };
         break;
       }
-      const targetEnv = envs.find((e) => e.id === scn.targetEnvironmentId);
-      if (!targetEnv) {
+      const targetId = String(args.scenario_id ?? '').trim();
+      const scn = targetId
+        ? scenarios.find((s) => s.id === targetId)
+        : scenarios[0];
+      const targetEnv = scn ? envs.find((e) => e.id === scn.targetEnvironmentId) : null;
+      if (targetEnv && targetEnv.kind === 'production') {
         isError = true;
-        payload = { status: 'blocked', error: 'Target environment not found.' };
+        payload = {
+          status: 'blocked',
+          safety_classification: 'blocked_production',
+          error: 'Target scenario points to a production environment and is unconditionally blocked.',
+        };
         break;
       }
-      const outcome = await executeRealHttpScenario({
-        scenario: scn,
-        environment: targetEnv,
-        allowedReplayHosts: project.allowedReplayHosts,
-        redactionPolicy: db.getRedactionPolicy(),
-      });
-      db.insertExecutionRun(outcome.run);
-      if (outcome.observedEvents.length > 0) {
-        db.insertEvents(outcome.observedEvents);
-      }
-      isError = outcome.run.status !== 'passed';
-      payload = outcome.run;
+      payload = {
+        status: 'prepared_for_harness_execution',
+        executed_by_verprax: false,
+        evidence_class: scn ? 'declared' : 'inferred',
+        environment: envName,
+        safety_classification: 'non_production_harness_gated',
+        scenario: scn
+          ? {
+              id: scn.id,
+              title: scn.title,
+              category: scn.category,
+              steps: scn.steps,
+              assertions: scn.assertions,
+              prohibited_side_effects: scn.prohibitedSideEffects,
+              target_url: scn.targetUrl || null,
+            }
+          : {
+              id: 'local-verification-plan',
+              title: `Local verification for ${profile.name}`,
+              category: 'normal_operation',
+              steps:
+                profile.testCommands.length > 0
+                  ? profile.testCommands
+                  : ['Run the workspace native test suite via the coding harness'],
+              assertions: ['Exit code == 0', 'Zero unredacted secrets in logs or telemetry'],
+              prohibited_side_effects: ['No requests to production endpoints or unapproved external hosts'],
+              target_url: null,
+            },
+        preconditions: [
+          'Verify target environment is non-production (local, test, or staging).',
+          'Obtain explicit host/user confirmation before running state-mutating commands.',
+        ],
+        harness_instructions:
+          'Execute the prepared verification steps using the coding harness native execution tools, then record actual exit code, duration, and any artifact hash via verprax_record_verification_result.',
+      };
       break;
     }
 
@@ -1703,6 +1706,15 @@ async function executeAutonomousTool(
         | 'inconclusive';
       const summary = String(args.summary ?? '').trim();
       const rawOutput = typeof args.output_excerpt === 'string' ? args.output_excerpt : '';
+      const artifactRefs = Array.isArray(args.artifact_refs)
+        ? args.artifact_refs.map(String).filter((s) => s.trim().length > 0).slice(0, 20)
+        : [];
+      const artifactSha256 =
+        typeof args.artifact_sha256 === 'string' && args.artifact_sha256.trim().length > 0
+          ? args.artifact_sha256.trim()
+          : null;
+      const evidenceClass: EvidenceClassName =
+        artifactRefs.length > 0 && artifactSha256 ? 'artifact_correlated' : 'harness_reported';
       const policy = db.getRedactionPolicy();
       const { attributes: redacted, redactedFields } = redactEventAttributes(
         rawOutput ? { output: rawOutput, summary } : { summary },
@@ -1723,7 +1735,9 @@ async function executeAutonomousTool(
         affectedFiles: Array.isArray(args.affected_files)
           ? args.affected_files.map(String)
           : profile.changedFiles.slice(0, 20),
-        evidenceClass: 'observed',
+        artifactRefs,
+        artifactSha256,
+        evidenceClass,
         recordedAt: new Date().toISOString(),
       });
 
@@ -1735,9 +1749,9 @@ async function executeAutonomousTool(
           kind: 'failure_pattern',
           title: `Verification failed: ${commandOrScenario}`,
           summary: record.summary,
-          evidenceClass: 'observed',
+          evidenceClass,
           evidenceRefs: [record.id],
-          confidence: 'high',
+          confidence: evidenceClass === 'artifact_correlated' ? 'high' : 'medium',
           stale: false,
           updatedAt: record.recordedAt,
         });
@@ -1746,7 +1760,8 @@ async function executeAutonomousTool(
       payload = {
         status: 'recorded',
         verification_id: record.id,
-        evidence_class: 'observed',
+        evidence_class: evidenceClass,
+        artifact_correlated: evidenceClass === 'artifact_correlated',
         redacted_fields: redactedFields,
         recommended_next_action:
           status === 'failed' ? 'verprax_investigate_failure' : 'verprax_get_completion_evidence',
@@ -1757,6 +1772,12 @@ async function executeAutonomousTool(
     case 'verprax_get_completion_evidence': {
       const passed = verifications.filter((v) => v.status === 'passed');
       const failed = verifications.filter((v) => v.status === 'failed');
+      const artifactCorrelatedCount = passed.filter(
+        (v) => v.evidenceClass === 'artifact_correlated',
+      ).length;
+      const harnessReportedCount = passed.filter(
+        (v) => v.evidenceClass === 'harness_reported',
+      ).length;
       const unverifiedContracts = contracts.filter((c) => !c.runtimeVerified);
       const readyToClaimVerified = passed.length > 0 && failed.length === 0;
       payload = {
@@ -1768,10 +1789,17 @@ async function executeAutonomousTool(
           git_commit: profile.gitCommit,
           changed_files: profile.changedFiles,
         },
+        provenance_breakdown: {
+          runtime_observed_events: events.length,
+          artifact_correlated_verifications: artifactCorrelatedCount,
+          harness_reported_verifications: harnessReportedCount,
+        },
         verified_with_observed_evidence: passed.slice(0, 10).map((p) => ({
           id: p.id,
           command: p.commandOrScenario,
           exit_code: p.exitCode,
+          evidence_class: p.evidenceClass,
+          artifact_refs: p.artifactRefs ?? [],
           summary: p.summary,
           recorded_at: p.recordedAt,
         })),
@@ -1779,12 +1807,16 @@ async function executeAutonomousTool(
           id: f.id,
           command: f.commandOrScenario,
           exit_code: f.exitCode,
+          evidence_class: f.evidenceClass,
           summary: f.summary,
         })),
         unverified_contracts: unverifiedContracts.map((c) => c.contractKey),
         evidence_supports_completion_claim: readyToClaimVerified,
         coverage_limitations: [
           ...coverageLimitations,
+          ...(harnessReportedCount > 0 && artifactCorrelatedCount === 0
+            ? ['Recorded verifications are harness_reported (self-reported by the coding harness without attached artifact SHA-256 hashes).']
+            : []),
           ...(unverifiedContracts.length > 0
             ? [`${unverifiedContracts.length} Reality Contract(s) are declared/schema-checked only and not runtime-verified.`]
             : []),

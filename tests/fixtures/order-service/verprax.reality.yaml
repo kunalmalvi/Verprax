@@ -1,0 +1,31 @@
+schema_version: "1.0"
+contract:
+  id: "order-idempotency"
+  name: "Order Creation Idempotency"
+  version: 1
+  description: "Repeated POST /orders submissions sharing an idempotency key must never create duplicate records."
+scope:
+  services:
+    - "order-service"
+    - "inventory-service"
+    - "order-db"
+  environments:
+    - "local"
+    - "testing"
+requirements:
+  - id: "req-no-duplicate-orders"
+    preconditions:
+      - "Inventory stock is available for the requested SKU"
+    actions:
+      - operation: "POST /orders"
+    expected:
+      - "Repeated submission with identical idempotency key returns the original order_id"
+      - "Exactly one order row exists in order-db"
+    prohibited:
+      - "Duplicate order rows for the same idempotency key"
+      - "Unredacted authorization headers in trace attributes"
+    severity: "critical"
+verification:
+  methods:
+    - "api"
+    - "state_assertion"

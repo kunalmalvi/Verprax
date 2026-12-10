@@ -26,7 +26,7 @@ async function startEphemeralServer() {
   };
 }
 
-test('zero-touch local-first autonomous MCP server: instructions, 32 tools, workspace auto-discovery, verification memory, resources, prompts, and security boundaries', async () => {
+test('zero-touch local-first autonomous MCP server: instructions, 31 tools, workspace auto-discovery, verification provenance, scenario preparation, resources, prompts, and security boundaries', async () => {
   const srv = await startEphemeralServer();
   try {
     // 1. Discovery manifest advertises headless local-first STDIO + Streamable HTTP
@@ -91,7 +91,7 @@ test('zero-touch local-first autonomous MCP server: instructions, 32 tools, work
       'MCP-Protocol-Version': '2025-06-18',
     };
 
-    // 3. tools/list returns all 32 autonomous tools with strict additionalProperties: false and annotations
+    // 3. tools/list returns all 31 autonomous tools with strict additionalProperties: false and annotations
     const toolsRes = (await (
       await fetch(`${srv.baseUrl}/mcp`, {
         method: 'POST',
@@ -107,7 +107,7 @@ test('zero-touch local-first autonomous MCP server: instructions, 32 tools, work
         }>;
       };
     };
-    assert.equal(toolsRes.result.tools.length, 32);
+    assert.equal(toolsRes.result.tools.length, 31);
     assert.ok(
       toolsRes.result.tools.every(
         (t) =>
@@ -211,13 +211,91 @@ test('zero-touch local-first autonomous MCP server: instructions, 32 tools, work
         structuredContent: {
           status: string;
           verification_id: string;
+          evidence_class: string;
           redacted_fields: string[];
         };
       };
     };
     assert.equal(recRes.result.isError, false);
     assert.equal(recRes.result.structuredContent.status, 'recorded');
+    assert.equal(recRes.result.structuredContent.evidence_class, 'harness_reported');
     assert.ok(recRes.result.structuredContent.redacted_fields.length >= 2);
+
+    // 6b. Verification with artifact_refs + artifact_sha256 upgrades provenance to artifact_correlated
+    const artifactRecRes = (await (
+      await fetch(`${srv.baseUrl}/mcp`, {
+        method: 'POST',
+        headers: mcpHeaders,
+        body: JSON.stringify({
+          jsonrpc: '2.0',
+          id: 61,
+          method: 'tools/call',
+          params: {
+            name: 'verprax_record_verification_result',
+            arguments: {
+              command_or_scenario: 'cargo test --workspace',
+              status: 'passed',
+              exit_code: 0,
+              duration_ms: 810,
+              summary: 'Workspace tests passed with junit artifact',
+              artifact_refs: ['target/junit.xml'],
+              artifact_sha256: 'e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855',
+            },
+          },
+        }),
+      })
+    ).json()) as {
+      result: {
+        isError: boolean;
+        structuredContent: { evidence_class: string; artifact_correlated: boolean };
+      };
+    };
+    assert.equal(artifactRecRes.result.isError, false);
+    assert.equal(artifactRecRes.result.structuredContent.evidence_class, 'artifact_correlated');
+    assert.equal(artifactRecRes.result.structuredContent.artifact_correlated, true);
+
+    // 6c. verprax_prepare_scenario_execution unconditionally blocks production and safely prepares local
+    const prodPrepare = (await (
+      await fetch(`${srv.baseUrl}/mcp`, {
+        method: 'POST',
+        headers: mcpHeaders,
+        body: JSON.stringify({
+          jsonrpc: '2.0',
+          id: 62,
+          method: 'tools/call',
+          params: {
+            name: 'verprax_prepare_scenario_execution',
+            arguments: { environment: 'production' },
+          },
+        }),
+      })
+    ).json()) as { result: { isError: boolean; structuredContent: { status: string } } };
+    assert.equal(prodPrepare.result.isError, true);
+    assert.equal(prodPrepare.result.structuredContent.status, 'blocked');
+
+    const localPrepare = (await (
+      await fetch(`${srv.baseUrl}/mcp`, {
+        method: 'POST',
+        headers: mcpHeaders,
+        body: JSON.stringify({
+          jsonrpc: '2.0',
+          id: 63,
+          method: 'tools/call',
+          params: {
+            name: 'verprax_prepare_scenario_execution',
+            arguments: { environment: 'local' },
+          },
+        }),
+      })
+    ).json()) as {
+      result: {
+        isError: boolean;
+        structuredContent: { status: string; executed_by_verprax: boolean };
+      };
+    };
+    assert.equal(localPrepare.result.isError, false);
+    assert.equal(localPrepare.result.structuredContent.status, 'prepared_for_harness_execution');
+    assert.equal(localPrepare.result.structuredContent.executed_by_verprax, false);
 
     const evidenceRes = (await (
       await fetch(`${srv.baseUrl}/mcp`, {
@@ -235,16 +313,25 @@ test('zero-touch local-first autonomous MCP server: instructions, 32 tools, work
         isError: boolean;
         structuredContent: {
           evidence_supports_completion_claim: boolean;
-          verified_with_observed_evidence: Array<{ id: string; summary: string }>;
+          provenance_breakdown: {
+            artifact_correlated_verifications: number;
+            harness_reported_verifications: number;
+          };
+          verified_with_observed_evidence: Array<{ id: string; summary: string; evidence_class: string }>;
         };
       };
     };
     assert.equal(evidenceRes.result.isError, false);
     assert.equal(evidenceRes.result.structuredContent.evidence_supports_completion_claim, true);
-    assert.ok(evidenceRes.result.structuredContent.verified_with_observed_evidence.length >= 1);
-    const storedSummary = evidenceRes.result.structuredContent.verified_with_observed_evidence[0].summary;
-    assert.doesNotMatch(storedSummary, /secret-token-12345/);
-    assert.doesNotMatch(storedSummary, /alice@example\.com/);
+    assert.equal(evidenceRes.result.structuredContent.provenance_breakdown.artifact_correlated_verifications, 1);
+    assert.equal(evidenceRes.result.structuredContent.provenance_breakdown.harness_reported_verifications, 1);
+    assert.ok(evidenceRes.result.structuredContent.verified_with_observed_evidence.length >= 2);
+    const harnessEntry = evidenceRes.result.structuredContent.verified_with_observed_evidence.find(
+      (e) => e.evidence_class === 'harness_reported',
+    )!;
+    assert.ok(harnessEntry);
+    assert.doesNotMatch(harnessEntry.summary, /secret-token-12345/);
+    assert.doesNotMatch(harnessEntry.summary, /alice@example\.com/);
 
     const invRes = (await (
       await fetch(`${srv.baseUrl}/mcp`, {
@@ -679,7 +766,7 @@ test('claimed-auth security & full OTLP / scenario / replay / MCP Streamable HTT
   }
 });
 
-test('STDIO MCP transport works with zero login and delivers server instructions + 32 autonomous tools', async () => {
+test('STDIO MCP transport works with zero login and delivers server instructions + 31 autonomous tools', async () => {
   const { VerpraxDatabase } = await import('./db');
   const { processStdioLine } = await import('./mcp-stdio');
 
@@ -731,7 +818,7 @@ test('STDIO MCP transport works with zero login and delivers server instructions
       JSON.stringify({ jsonrpc: '2.0', id: 3, method: 'tools/list' }),
     );
     assert.ok(toolsOut);
-    assert.equal(JSON.parse(toolsOut).result.tools.length, 32);
+    assert.equal(JSON.parse(toolsOut).result.tools.length, 31);
 
     const wsOut = await processStdioLine(
       db,

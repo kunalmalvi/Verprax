@@ -1,0 +1,6 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 180 36" width="180" height="36" role="img" aria-label="Verprax">
+  <rect x="2" y="2" width="32" height="32" rx="7" fill="#0B0F17"/>
+  <path d="M10 10 L18 26 L26 10" fill="none" stroke="#1D4ED8" stroke-width="3.2" stroke-linecap="round" stroke-linejoin="round"/>
+  <circle cx="18" cy="26" r="2.2" fill="#0D9488"/>
+  <text x="44" y="24" fill="#0F172A" font-family="Plus Jakarta Sans, Inter, system-ui, -apple-system, sans-serif" font-size="18" font-weight="700" letter-spacing="0.06em">VERPRAX</text>
+</svg>

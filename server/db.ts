@@ -50,6 +50,15 @@ export interface ApiTokenRecord {
   revokedAt: string | null;
 }
 
+export type EvidenceClassName =
+  | 'runtime_observed'
+  | 'artifact_correlated'
+  | 'harness_reported'
+  | 'declared'
+  | 'simulated'
+  | 'inferred'
+  | 'unknown';
+
 export interface VerificationResultRecord {
   id: string;
   projectId: string;
@@ -63,7 +72,9 @@ export interface VerificationResultRecord {
   summary: string;
   redactedOutput: string;
   affectedFiles: string[];
-  evidenceClass: 'observed';
+  artifactRefs?: string[];
+  artifactSha256?: string | null;
+  evidenceClass: EvidenceClassName;
   recordedAt: string;
 }
 
@@ -73,7 +84,7 @@ export interface BehaviourMemoryRecord {
   kind: 'workflow' | 'failure_pattern' | 'edge_case' | 'regression' | 'dependency';
   title: string;
   summary: string;
-  evidenceClass: 'observed' | 'declared' | 'simulated' | 'inferred' | 'unknown';
+  evidenceClass: EvidenceClassName;
   evidenceRefs: string[];
   confidence: 'high' | 'medium' | 'low';
   stale: boolean;
@@ -259,7 +270,9 @@ export class VerpraxDatabase {
         summary TEXT NOT NULL,
         redacted_output TEXT NOT NULL DEFAULT '',
         affected_files_json TEXT NOT NULL DEFAULT '[]',
-        evidence_class TEXT NOT NULL DEFAULT 'observed',
+        artifact_refs_json TEXT NOT NULL DEFAULT '[]',
+        artifact_sha256 TEXT,
+        evidence_class TEXT NOT NULL DEFAULT 'harness_reported',
         recorded_at TEXT NOT NULL
       );
       CREATE INDEX IF NOT EXISTS idx_verifications_proj ON verification_results(project_id, recorded_at DESC);
@@ -270,7 +283,7 @@ export class VerpraxDatabase {
         kind TEXT NOT NULL,
         title TEXT NOT NULL,
         summary TEXT NOT NULL,
-        evidence_class TEXT NOT NULL DEFAULT 'observed',
+        evidence_class TEXT NOT NULL DEFAULT 'harness_reported',
         evidence_refs_json TEXT NOT NULL DEFAULT '[]',
         confidence TEXT NOT NULL DEFAULT 'medium',
         stale INTEGER NOT NULL DEFAULT 0,
@@ -278,6 +291,17 @@ export class VerpraxDatabase {
       );
       CREATE INDEX IF NOT EXISTS idx_memory_proj ON behaviour_memory(project_id, updated_at DESC);
     `);
+
+    for (const stmt of [
+      "ALTER TABLE verification_results ADD COLUMN artifact_refs_json TEXT NOT NULL DEFAULT '[]'",
+      'ALTER TABLE verification_results ADD COLUMN artifact_sha256 TEXT',
+    ]) {
+      try {
+        this.db.exec(stmt);
+      } catch {
+        // column already exists
+      }
+    }
 
     const existingPolicy = this.db
       .prepare('SELECT policy_json FROM redaction_policy WHERE id = 1')
@@ -862,8 +886,8 @@ export class VerpraxDatabase {
         `INSERT INTO verification_results (
           id, project_id, source, command_or_scenario, status, exit_code,
           duration_ms, git_branch, git_commit, summary, redacted_output,
-          affected_files_json, evidence_class, recorded_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+          affected_files_json, artifact_refs_json, artifact_sha256, evidence_class, recorded_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       )
       .run(
         record.id,
@@ -878,6 +902,8 @@ export class VerpraxDatabase {
         record.summary,
         record.redactedOutput,
         JSON.stringify(record.affectedFiles),
+        JSON.stringify(record.artifactRefs ?? []),
+        record.artifactSha256 ?? null,
         record.evidenceClass,
         record.recordedAt,
       );
@@ -903,7 +929,11 @@ export class VerpraxDatabase {
       summary: String(r.summary),
       redactedOutput: String(r.redacted_output ?? ''),
       affectedFiles: JSON.parse(String(r.affected_files_json ?? '[]')) as string[],
-      evidenceClass: 'observed',
+      artifactRefs: JSON.parse(String(r.artifact_refs_json ?? '[]')) as string[],
+      artifactSha256: r.artifact_sha256 ? String(r.artifact_sha256) : null,
+      evidenceClass: (String(r.evidence_class || 'harness_reported') === 'observed'
+        ? 'harness_reported'
+        : String(r.evidence_class || 'harness_reported')) as VerificationResultRecord['evidenceClass'],
       recordedAt: String(r.recorded_at),
     }));
   }

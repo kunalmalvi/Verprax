@@ -1,24 +1,24 @@
--- Verprax Local-First Embedded SQLite Schema
--- Automatically initialized per user/machine with strict workspace isolation.
--- Zero external PostgreSQL, Redis, or MinIO services required.
-
-PRAGMA foreign_keys = ON;
-PRAGMA journal_mode = WAL;
+-- Verprax Local-First Embedded SQLite Schema (Migration 0001)
+-- Canonical workspace identity is anchored on `root_path` (UNIQUE); `slug` is a non-unique
+-- display/search identifier so separate directories sharing a folder name never collide.
 
 CREATE TABLE IF NOT EXISTS workspaces (
     id TEXT PRIMARY KEY,
-    slug TEXT NOT NULL UNIQUE,
+    slug TEXT NOT NULL,
     name TEXT NOT NULL,
     root_path TEXT NOT NULL UNIQUE,
+    git_root TEXT,
     git_branch TEXT,
     languages_json TEXT NOT NULL DEFAULT '[]',
     frameworks_json TEXT NOT NULL DEFAULT '[]',
+    monorepo_packages_json TEXT NOT NULL DEFAULT '[]',
     test_commands_json TEXT NOT NULL DEFAULT '[]',
     allowed_replay_hosts_json TEXT NOT NULL DEFAULT '["localhost","127.0.0.1"]',
     retention_days INTEGER NOT NULL DEFAULT 30,
     last_indexed_at TEXT NOT NULL,
     created_at TEXT NOT NULL
 );
+CREATE INDEX IF NOT EXISTS idx_workspaces_slug ON workspaces(slug);
 
 CREATE TABLE IF NOT EXISTS telemetry_events (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -36,7 +36,7 @@ CREATE TABLE IF NOT EXISTS telemetry_events (
     operation_name TEXT NOT NULL,
     duration_ms INTEGER NOT NULL DEFAULT 0,
     status TEXT NOT NULL,
-    evidence_class TEXT NOT NULL DEFAULT 'observed',
+    evidence_class TEXT NOT NULL DEFAULT 'runtime_observed',
     attributes_json TEXT NOT NULL DEFAULT '{}',
     redacted_fields_json TEXT NOT NULL DEFAULT '[]',
     fingerprint TEXT NOT NULL,
@@ -44,6 +44,7 @@ CREATE TABLE IF NOT EXISTS telemetry_events (
 );
 CREATE INDEX IF NOT EXISTS idx_events_workspace_trace ON telemetry_events(workspace_id, trace_id);
 CREATE INDEX IF NOT EXISTS idx_events_workspace_status ON telemetry_events(workspace_id, status, observed_at DESC);
+CREATE INDEX IF NOT EXISTS idx_events_workspace_service ON telemetry_events(workspace_id, service_name, operation_name);
 
 CREATE TABLE IF NOT EXISTS behaviour_memory (
     id TEXT PRIMARY KEY,
@@ -51,7 +52,7 @@ CREATE TABLE IF NOT EXISTS behaviour_memory (
     kind TEXT NOT NULL, -- workflow | failure_pattern | edge_case | regression | dependency
     title TEXT NOT NULL,
     summary TEXT NOT NULL,
-    evidence_class TEXT NOT NULL,
+    evidence_class TEXT NOT NULL DEFAULT 'inferred',
     evidence_refs_json TEXT NOT NULL DEFAULT '[]',
     confidence TEXT NOT NULL DEFAULT 'medium',
     stale INTEGER NOT NULL DEFAULT 0,
@@ -72,7 +73,8 @@ CREATE TABLE IF NOT EXISTS reality_contracts (
     errors_json TEXT NOT NULL DEFAULT '[]',
     warnings_json TEXT NOT NULL DEFAULT '[]',
     mapped_services_json TEXT NOT NULL DEFAULT '[]',
-    updated_at TEXT NOT NULL
+    updated_at TEXT NOT NULL,
+    UNIQUE(workspace_id, contract_key, version)
 );
 CREATE INDEX IF NOT EXISTS idx_contracts_workspace ON reality_contracts(workspace_id, contract_key);
 
@@ -84,7 +86,6 @@ CREATE TABLE IF NOT EXISTS scenarios (
     source_workflow TEXT NOT NULL,
     target_environment TEXT NOT NULL DEFAULT 'local',
     risk_level TEXT NOT NULL DEFAULT 'medium',
-    approved INTEGER NOT NULL DEFAULT 0,
     evidence_class TEXT NOT NULL DEFAULT 'declared',
     steps_json TEXT NOT NULL DEFAULT '[]',
     assertions_json TEXT NOT NULL DEFAULT '[]',
@@ -96,12 +97,15 @@ CREATE TABLE IF NOT EXISTS scenarios (
     last_run_status TEXT,
     created_at TEXT NOT NULL
 );
+CREATE INDEX IF NOT EXISTS idx_scenarios_workspace ON scenarios(workspace_id, category);
 
 CREATE TABLE IF NOT EXISTS verification_results (
     id TEXT PRIMARY KEY,
     workspace_id TEXT NOT NULL REFERENCES workspaces(id) ON DELETE CASCADE,
-    source TEXT NOT NULL, -- harness_test | scenario_adapter | contract_check
+    source TEXT NOT NULL, -- harness_test | artifact_corroborated | scenario_adapter | contract_check
     command_or_scenario TEXT NOT NULL,
+    working_directory TEXT,
+    test_framework TEXT,
     status TEXT NOT NULL, -- passed | failed | blocked | inconclusive
     exit_code INTEGER,
     duration_ms INTEGER NOT NULL DEFAULT 0,
@@ -110,7 +114,9 @@ CREATE TABLE IF NOT EXISTS verification_results (
     summary TEXT NOT NULL,
     redacted_output TEXT NOT NULL DEFAULT '',
     affected_files_json TEXT NOT NULL DEFAULT '[]',
-    evidence_class TEXT NOT NULL DEFAULT 'observed',
+    artifact_refs_json TEXT NOT NULL DEFAULT '[]',
+    artifact_sha256 TEXT,
+    evidence_class TEXT NOT NULL DEFAULT 'harness_reported',
     recorded_at TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_verifications_workspace ON verification_results(workspace_id, recorded_at DESC);

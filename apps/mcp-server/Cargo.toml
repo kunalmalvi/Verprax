@@ -3,6 +3,8 @@ name = "verprax-mcp-server"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+repository.workspace = true
+description = "Verprax — Headless Autonomous Runtime Intelligence MCP Server"
 
 [[bin]]
 name = "verprax"
@@ -11,17 +13,24 @@ path = "src/main.rs"
 [dependencies]
 anyhow = { workspace = true }
 axum = { workspace = true }
+chrono = { workspace = true }
 clap = { workspace = true }
 rmcp = { workspace = true }
 schemars = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
+sha2 = { workspace = true }
+hex = { workspace = true }
 tokio = { workspace = true }
+tower-http = { workspace = true }
 tracing = { workspace = true }
 tracing-subscriber = { workspace = true }
+uuid = { workspace = true }
 verprax-brand = { workspace = true }
 verprax-database = { workspace = true }
 verprax-domain = { workspace = true }
+verprax-installation = { workspace = true }
 verprax-intelligence = { workspace = true }
 verprax-security = { workspace = true }
+verprax-telemetry = { workspace = true }
 verprax-workspace = { workspace = true }
