@@ -4,7 +4,7 @@ import http from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { createApp } from '../server';
 import { isSecretFilePath } from './workspace';
-import { STARTER_CONTRACT_TEMPLATE } from '../src/engine/brandInfo';
+import { STARTER_CONTRACT_TEMPLATE } from '../src/engine/contractTemplate';
 
 async function startEphemeralServer() {
   const { app, db } = createApp(':memory:');
@@ -598,7 +598,7 @@ test('claimed-auth security & full OTLP / scenario / replay / MCP Streamable HTT
           targetUrl: `${srv.baseUrl}/api/v1/health`,
           expectedStatus: 200,
           maxLatencyMs: 2000,
-          expectedBodySubstring: '"brand":"Verprax"',
+          expectedBodySubstring: '"service":"Verprax"',
         }),
       })
     ).json()) as { scenario: { id: string; approved: boolean } };

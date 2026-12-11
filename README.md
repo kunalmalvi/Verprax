@@ -1,18 +1,12 @@
-<p align="center">
-  <img src="brand/visual-identity/logo-primary.svg" alt="Verprax" width="280" />
-</p>
+# Verprax
 
-<h3 align="center">Autonomous Runtime Intelligence for AI Coding Agents</h3>
-
-<p align="center">
-  <em>Understand software behaviour. Investigate with evidence. Verify with confidence.</em>
-</p>
+**Autonomous Runtime Intelligence for AI Coding Agents**
 
 ---
 
 ## What Verprax Does
 
-**Verprax** (`VER-praks`) is a headless, local-first **Rust Model Context Protocol (MCP) server** operated directly by AI coding harnesses. It gives coding agents evidence-backed intelligence about how software actually behaves: repository structure, discovered execution workflows, service dependencies, Reality Contracts, historical failures, change-impact analysis, verification plans, and provenance-tracked test outcomes.
+**Verprax** is a headless, local-first **Rust Model Context Protocol (MCP) server** operated directly by AI coding harnesses. It gives coding agents evidence-backed intelligence about how software actually behaves: repository structure, discovered execution workflows, service dependencies, Reality Contracts, historical failures, change-impact analysis, verification plans, and provenance-tracked test outcomes.
 
 Verprax is **not** a standalone observability dashboard, web admin portal, or hosted platform. There is no PostgreSQL, Redis, MinIO, Docker Compose stack, or cloud account required.
 
@@ -178,7 +172,6 @@ cargo build --workspace --release
 
 ## Compatibility Status & Current Limitations
 
-- **Provisional brand status:** `Verprax` passed preliminary web screening (`brand/brand-guidelines.md`) and awaits formal trademark clearance.
 - **Live harness testing:** Automated protocol, security, and fixture tests cover the MCP surface; live end-to-end validation inside each third-party desktop/CLI harness is tracked truthfully in [`agent-integration/compatibility-matrix.md`](agent-integration/compatibility-matrix.md).
 - **OTLP transport:** Currently supports OTLP/HTTP JSON (`POST /v1/traces`); OTLP/gRPC protobuf ingestion is on the roadmap.
 

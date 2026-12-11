@@ -882,5 +882,5 @@ export const MCP_TOOL_CATALOG = [
   { name: 'verprax_get_verification_plan', group: 'Change Intelligence', readOnly: true, description: 'Generate ordered verification checklist prior to merge.' },
   { name: 'verprax_get_instrumentation_status', group: 'Operations', readOnly: true, description: 'Inspect OTLP collector health, redaction stats, and active services.' },
   { name: 'verprax_get_coverage', group: 'Operations', readOnly: true, description: 'Compute contract & workflow verification coverage percentages.' },
-  { name: 'verprax_get_configuration', group: 'Operations', readOnly: true, description: 'Read centralized brand config and non-secret project policies.' },
+  { name: 'verprax_get_configuration', group: 'Operations', readOnly: true, description: 'Read non-secret workspace and server configuration policies.' },
 ] as const;

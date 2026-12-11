@@ -16,7 +16,7 @@ All notable changes to **Verprax** are documented in this file.
 - Replaced naive SQL `;` splitting with formal versioned `sqlx::migrate!` migrations (`0001` & `0002`), canonical `root_path` workspace uniqueness (supporting duplicate folder basenames), WAL-safe `VACUUM INTO` backups, and retention pruning.
 - Added optional loopback-only OTLP/HTTP JSON trace receiver (`POST 127.0.0.1:4318/v1/traces`) with 2 MiB body cap, redaction, and SHA-256 deduplication.
 
-### Installer, Brand, Fixtures & CI/CD
+### Installer, Fixtures & CI/CD
 - Added `crates/installation` with real host config merging, `--dry-run`, timestamped backups, post-write validation, manifest tracking, and safe `uninstall`.
-- Completed vector SVG brand identity suite under `brand/visual-identity/` and aligned all repository links to `https://github.com/kunalmalvi/Verprax`.
+- Aligned all repository links to `https://github.com/kunalmalvi/Verprax`.
 - Added controlled Rust validation fixture (`tests/fixtures/order-service`), security threat model, documentation suite, and GitHub Actions CI/Security/Release workflows.

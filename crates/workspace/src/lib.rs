@@ -5,7 +5,6 @@ use sha2::{Digest, Sha256};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use verprax_brand as brand;
 use verprax_domain::DomainError;
 use verprax_security::{confine_path, is_secret_file_path};
 
@@ -94,11 +93,11 @@ pub fn resolve_workspace_root(
         }
     }
 
-    let env_key = brand::env_var("WORKSPACE_ROOT");
-    if let Ok(env_root) = std::env::var(&env_key) {
+    const ENV_KEY: &str = "VERPRAX_WORKSPACE_ROOT";
+    if let Ok(env_root) = std::env::var(ENV_KEY) {
         let p = PathBuf::from(env_root.trim());
         if p.is_dir() {
-            return Ok((canonical_or_self(&p), format!("env:{env_key}")));
+            return Ok((canonical_or_self(&p), format!("env:{ENV_KEY}")));
         }
     }
 
@@ -234,9 +233,9 @@ pub fn profile_workspace(
     }
 
     // Discover Reality Contract files safely inside workspace root
-    let default_contract = &brand::current().identifiers.default_contract_file;
-    if canonical.join(default_contract).is_file() {
-        contract_files.push(default_contract.clone());
+    const DEFAULT_CONTRACT: &str = "verprax.reality.yaml";
+    if canonical.join(DEFAULT_CONTRACT).is_file() {
+        contract_files.push(DEFAULT_CONTRACT.to_string());
     }
     for dir in ["contracts", "contracts/examples", ".verprax/contracts"] {
         let sub = canonical.join(dir);

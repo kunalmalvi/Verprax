@@ -1,7 +1,6 @@
 [workspace]
 resolver = "3"
 members = [
-    "crates/brand",
     "crates/domain",
     "crates/security",
     "crates/workspace",
@@ -63,7 +62,6 @@ proptest = "1.6"
 tempfile = "3.19"
 
 # Internal Workspace Crates
-verprax-brand = { path = "crates/brand" }
 verprax-domain = { path = "crates/domain" }
 verprax-security = { path = "crates/security" }
 verprax-workspace = { path = "crates/workspace" }

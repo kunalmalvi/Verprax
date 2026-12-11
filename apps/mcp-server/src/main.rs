@@ -26,7 +26,6 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use tokio::sync::Mutex;
 use uuid::Uuid;
-use verprax_brand as brand;
 use verprax_database::{LocalDatabase, StoredContract, StoredScenario};
 use verprax_domain::{
     BehaviourMemoryEntry, EnvironmentId, EventStatus, EvidenceClass, ProjectId,
@@ -49,6 +48,8 @@ const SERVER_INSTRUCTIONS: &str =
     include_str!("../../../agent-integration/shared/server-instructions.md");
 
 const AUTHORITATIVE_TOOL_COUNT: usize = 31;
+const SERVER_NAME: &str = "verprax-mcp-server";
+const REPOSITORY_URL: &str = "https://github.com/kunalmalvi/Verprax";
 
 #[derive(Parser)]
 #[command(
@@ -126,7 +127,7 @@ enum Commands {
         #[arg(long)]
         workspace: Option<PathBuf>,
     },
-    /// Print Verprax binary version, brand metadata, and MCP capability summary
+    /// Print Verprax binary version and MCP capability summary
     Version,
 }
 
@@ -1298,14 +1299,13 @@ impl VerpraxMcpServer {
 
     #[tool(description = "Return headless Rust MCP server diagnostics, local SQLite integrity status, active workspace identity, and authoritative tool count.")]
     async fn verprax_get_server_status(&self) -> CallToolResult {
-        let cfg = brand::current();
         let diag = self.db.diagnostics().await.ok();
         let ws = self.resolve_active_profile().await.ok();
         json_ok(serde_json::json!({
             "status": "ready",
-            "brand": cfg.brand.name,
+            "server": SERVER_NAME,
             "version": env!("CARGO_PKG_VERSION"),
-            "repository": cfg.identifiers.repository_url,
+            "repository": REPOSITORY_URL,
             "runtime": "rust_native",
             "tools_registered": AUTHORITATIVE_TOOL_COUNT,
             "database": diag,
@@ -1322,7 +1322,6 @@ impl VerpraxMcpServer {
 #[tool_handler]
 impl ServerHandler for VerpraxMcpServer {
     fn get_info(&self) -> ServerInfo {
-        let cfg = brand::current();
         ServerInfo {
             instructions: Some(SERVER_INSTRUCTIONS.to_string()),
             capabilities: ServerCapabilities::builder()
@@ -1331,7 +1330,7 @@ impl ServerHandler for VerpraxMcpServer {
                 .enable_prompts()
                 .build(),
             server_info: Implementation {
-                name: format!("{}-mcp-server", cfg.brand.slug),
+                name: SERVER_NAME.to_string(),
                 version: env!("CARGO_PKG_VERSION").to_string(),
                 ..Default::default()
             },
@@ -1506,7 +1505,6 @@ impl ServerHandler for VerpraxMcpServer {
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
     let cli = Cli::parse();
-    let cfg = brand::current();
 
     match cli.command.unwrap_or(Commands::Serve {
         transport: "stdio".into(),
@@ -1572,7 +1570,7 @@ async fn main() -> anyhow::Result<()> {
 
             if transport.eq_ignore_ascii_case("stdio") {
                 tracing::info!(
-                    brand = %cfg.brand.name,
+                    server = SERVER_NAME,
                     version = env!("CARGO_PKG_VERSION"),
                     tools = AUTHORITATIVE_TOOL_COUNT,
                     "Starting headless MCP server (STDIO)"
@@ -1600,7 +1598,7 @@ async fn main() -> anyhow::Result<()> {
                     .layer(DefaultBodyLimit::max(4 * 1024 * 1024));
                 let listener = tokio::net::TcpListener::bind(http_addr).await?;
                 tracing::info!(
-                    brand = %cfg.brand.name,
+                    server = SERVER_NAME,
                     "Headless stateless MCP Streamable HTTP server listening on http://{http_addr}/mcp"
                 );
                 axum::serve(listener, app).await?;
@@ -1633,9 +1631,9 @@ async fn main() -> anyhow::Result<()> {
             let diag = db.diagnostics().await?;
             let ws_check = resolve_workspace_root(workspace.as_deref(), None, &[]).ok();
             let report = serde_json::json!({
-                "brand": cfg.brand.name,
+                "server": SERVER_NAME,
                 "version": env!("CARGO_PKG_VERSION"),
-                "repository": cfg.identifiers.repository_url,
+                "repository": REPOSITORY_URL,
                 "runtime": "rust_native",
                 "mode": "headless_local_mcp",
                 "primary_transport": "stdio",
@@ -1686,11 +1684,10 @@ async fn main() -> anyhow::Result<()> {
         }
         Commands::Version => {
             println!(
-                "{} {} (Rust headless MCP, {} tools, {})",
-                cfg.brand.name,
+                "verprax {} (Rust headless MCP, {} tools, {})",
                 env!("CARGO_PKG_VERSION"),
                 AUTHORITATIVE_TOOL_COUNT,
-                cfg.identifiers.repository_url
+                REPOSITORY_URL
             );
         }
     }

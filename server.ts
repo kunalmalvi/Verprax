@@ -40,7 +40,7 @@ export function createApp(dbPath?: string) {
   // Public health endpoint (also usable as a real allowlisted target for self-verification tests)
   app.get('/api/v1/health', (_req, res) => {
     res.json({
-      brand: 'Verprax',
+      service: 'Verprax',
       status: 'ok',
       storage: 'sqlite',
       otlp_endpoint: '/v1/traces',

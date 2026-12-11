@@ -4,7 +4,6 @@
 
 Verprax has been refactored from a standalone web-platform architecture into a **Universal Autonomous Headless MCP Intelligence Server** (`verprax-mcp-server` v0.2.0) operated directly by connected AI coding harnesses (Claude Code, OpenAI Codex, Cursor, Windsurf, Gemini CLI, VS Code / GitHub Copilot, Claude Desktop, and generic MCP clients).
 
-- **Brand preserved:** `Verprax` (`brand/brand.toml`), consistent across Rust crates, binary name (`verprax`), MCP tool namespace (`verprax_*`), resources (`verprax://workspace/*`), and agent integrations.
 - **No standalone platform overhead:** Removed the standalone Leptos web dashboard, standalone API/worker binaries, standalone React workspace dashboard tabs & mandatory login gate, sample demo apps, Docker Compose stack, and external PostgreSQL/Redis/MinIO requirements.
 - **Local-first headless runtime:** Embedded SQLite storage, automatic 5-level workspace discovery, host-managed STDIO as primary transport, optional Streamable HTTP (`/mcp`), server-wide instructions delivered on `initialize`, **32 autonomous minimal-input tools**, **8 resource templates** (7 active workspace resources + trace URI), and **7 workflow prompts**.
 
@@ -60,4 +59,4 @@ Verprax has been refactored from a standalone web-platform architecture into a *
 3. **TypeScript & Frontend Build:** `tsc --noEmit` (`npm run lint`) and `npm run build` both passed with zero errors.
 
 ### Not Executed in This Container (Environment Limitation)
-- **Rust compilation (`cargo check` / `cargo test`):** `rustc` and `cargo` are not installed in this container image. All Rust crates (`Cargo.toml`, `crates/brand`, `crates/domain`, `crates/security`, `crates/workspace`, `crates/telemetry`, `crates/intelligence`, `crates/database`, `apps/mcp-server`) were refactored cleanly to match the SQLite-backed headless `rmcp` architecture, and should be compiled and tested with `cargo test --workspace` on a host with a Rust toolchain installed.
+- **Rust compilation (`cargo check` / `cargo test`):** `rustc` and `cargo` are not installed in this container image. All Rust crates (`Cargo.toml`, `crates/domain`, `crates/security`, `crates/workspace`, `crates/telemetry`, `crates/intelligence`, `crates/database`, `crates/installation`, `apps/mcp-server`) were refactored cleanly to match the SQLite-backed headless `rmcp` architecture, and should be compiled and tested with `cargo test --workspace` on a host with a Rust toolchain installed.

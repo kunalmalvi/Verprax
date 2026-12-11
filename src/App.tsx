@@ -1,6 +1,5 @@
 import React, { useEffect, useState } from 'react';
 import { Check, CheckCircle2, Copy, Moon, Play, Sun, Terminal, XCircle } from 'lucide-react';
-import { BRAND_METADATA } from './engine/brandInfo';
 
 type HarnessId =
   | 'claude-code'
@@ -466,30 +465,15 @@ export default function App() {
       <header className="border-b border-slate-200 dark:border-slate-800 bg-white dark:bg-[#111827]">
         <div className="max-w-5xl mx-auto px-4 sm:px-6 h-16 flex items-center justify-between gap-4">
           <div className="flex items-center gap-3 min-w-0">
-            <svg viewBox="0 0 64 64" className="w-7 h-7 shrink-0" fill="none" aria-hidden="true">
-              <rect width="64" height="64" rx="14" fill="#0F172A" />
-              <path
-                d="M16 18L30.5 47H33.5L48 18"
-                stroke="#E2E8F0"
-                strokeWidth="4.5"
-                strokeLinecap="round"
-                strokeLinejoin="round"
-              />
-              <path
-                d="M25 18L32 32.5L39 18"
-                stroke="#3B82F6"
-                strokeWidth="4.5"
-                strokeLinecap="round"
-                strokeLinejoin="round"
-              />
-              <circle cx="32" cy="48" r="3.5" fill="#16A34A" />
-            </svg>
+            <div className="w-7 h-7 rounded-lg bg-slate-900 dark:bg-slate-800 text-slate-100 flex items-center justify-center shrink-0">
+              <Terminal className="w-4 h-4" aria-hidden="true" />
+            </div>
             <div className="min-w-0">
               <h1 className="text-sm font-bold tracking-tight text-slate-900 dark:text-slate-50 truncate">
-                {BRAND_METADATA.name} — Headless Autonomous MCP Server
+                Verprax — Headless Autonomous MCP Server
               </h1>
               <p className="text-xs text-slate-500 dark:text-slate-400 truncate">
-                {BRAND_METADATA.tagline} — Zero standalone dashboard or manual operation.
+                Autonomous Runtime Intelligence for AI Coding Agents — Zero standalone dashboard or manual operation.
               </p>
             </div>
           </div>

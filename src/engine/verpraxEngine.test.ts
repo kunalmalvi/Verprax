@@ -10,7 +10,7 @@ import {
   redactEventAttributes,
   validateRealityContractYaml,
 } from './verpraxEngine';
-import { STARTER_CONTRACT_TEMPLATE } from './brandInfo';
+import { STARTER_CONTRACT_TEMPLATE } from './contractTemplate';
 import type { CanonicalEvent, EnvironmentRecord } from './types';
 
 const TEST_ENVS: EnvironmentRecord[] = [

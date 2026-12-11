@@ -23,7 +23,7 @@ Verprax Headless MCP Server (`verprax serve`)
   ├── MCP Protocol Layer (2025-06-18 / 2025-03-26 / 2024-11-05)
   ├── Server-Wide Autonomous Instructions (delivered during `initialize`)
   ├── Workspace Auto-Discovery (MCP roots → CWD → env → git/manifest → cache)
-  ├── 32 Autonomous Intelligence Tools (minimal input, bounded output)
+  ├── 31 Autonomous Intelligence Tools (minimal input, bounded output)
   ├── Active Workspace Resources (`verprax://workspace/*`)
   ├── 7 Investigation Prompts
   ├── Local SQLite Behavioural Memory (auto-initialized, workspace-isolated)
@@ -83,7 +83,7 @@ Local state is stored automatically in a single embedded SQLite database (WAL mo
 
 ---
 
-## 6. Autonomous MCP Tool Surface (32 Tools)
+## 6. Autonomous MCP Tool Surface (31 Tools)
 
 All tools accept minimal optional parameters and automatically resolve the active workspace:
 
@@ -91,8 +91,8 @@ All tools accept minimal optional parameters and automatically resolve the activ
 - **Behaviour Discovery (4):** `verprax_discover_behaviour`, `verprax_get_workflow`, `verprax_get_system_dependencies`, `verprax_search_behaviour_memory`
 - **Runtime Evidence (4):** `verprax_search_runtime_evidence`, `verprax_get_trace_details`, `verprax_find_related_failures`, `verprax_get_instrumentation_status`
 - **Code Changes (4):** `verprax_analyze_change`, `verprax_get_affected_behaviours`, `verprax_get_verification_plan`, `verprax_find_regression_scenarios`
-- **Reality Contracts (5):** `verprax_list_behaviour_contracts`, `verprax_get_behaviour_contract`, `verprax_validate_behaviour_contract`, `verprax_propose_behaviour_contract`, `verprax_compare_contract_versions`
-- **Scenarios (5):** `verprax_propose_scenarios`, `verprax_get_scenario_details`, `verprax_validate_scenario`, `verprax_run_approved_scenario`, `verprax_get_scenario_result`
+- **Reality Contracts (4):** `verprax_list_behaviour_contracts`, `verprax_get_behaviour_contract`, `verprax_validate_behaviour_contract`, `verprax_propose_behaviour_contract`
+- **Scenarios (5):** `verprax_propose_scenarios`, `verprax_get_scenario_details`, `verprax_validate_scenario`, `verprax_prepare_scenario_execution`, `verprax_get_scenario_result`
 - **Failure Investigation (4):** `verprax_investigate_failure`, `verprax_prepare_failure_reproduction`, `verprax_compare_execution_results`, `verprax_get_regression_evidence`
 - **Agent Workflow & Health (3):** `verprax_record_verification_result`, `verprax_get_completion_evidence`, `verprax_get_server_status`
 
@@ -100,7 +100,7 @@ All tools accept minimal optional parameters and automatically resolve the activ
 
 ## 7. Security & Privacy Invariants
 
-1. **Read-Only Default:** 27 of 32 tools are annotated `readOnlyHint: true` and mutate zero project source files.
+1. **Read-Only Default:** 30 of 31 tools are annotated `readOnlyHint: true` and mutate zero project source files.
 2. **No Silent Code/Config Mutation:** Installer commands (`verprax install`) back up existing host configs and preserve unrelated user content in `CLAUDE.md`, `AGENTS.md`, `GEMINI.md`, and `.cursor/rules/`.
 3. **Production Lock & SSRF Guard:** Active scenario execution is unconditionally blocked on production environments and restricted to explicitly allowlisted hosts.
 4. **Local-First Privacy:** Zero outbound cloud telemetry or source-code uploads by default; sensitive headers, JWTs, API keys, and emails are scrubbed before storage.

@@ -7,15 +7,11 @@
 
 ## Execution Order & Acceptance Criteria
 
-### Phase 1 — Rust Foundation, Dependencies & Brand Identity
+### Phase 1 — Rust Foundation & Dependencies
 - **Actions:**
   - Upgrade `rmcp` to `3.12`, fix `repository = "https://github.com/kunalmalvi/Verprax"`, clean `rust-toolchain.toml` (remove unused `wasm32-unknown-unknown` target), add `crates/installation` workspace member.
-  - Update `brand/brand.toml` with canonical repository URL, updated positioning (`Autonomous Runtime Intelligence for AI Coding Agents`), complete visual identity paths, and strict startup validation in `crates/brand`.
-  - Generate full geometric SVG identity system under `brand/visual-identity/` plus `brand/brand-guidelines.md` and `brand/brand-research.md`.
 - **Acceptance Criteria:**
-  - `brand/brand.toml` validates cleanly via `verprax_brand::validate()`.
-  - Zero occurrences of `github.com/verprax/verprax` remain in code or manifests.
-  - All 7 required SVG brand files exist as pure vector artwork.
+  - Zero occurrences of outdated repository URLs remain in code or manifests.
 
 ### Phase 2 — Domain Provenance, Security Hardening & Workspace Discovery
 - **Actions:**
@@ -65,7 +61,7 @@
 ### Phase 7 — Controlled Validation Fixture, Documentation, OSS Governance & CI/CD
 - **Actions:**
   - Add controlled Rust test fixture under `tests/fixtures/order-service/` with an intentional duplicate-record bug and OpenTelemetry spans + Rust integration/security tests under `tests/`.
-  - Rewrite `README.md`, add `LICENSE`, `SECURITY.md`, `CONTRIBUTING.md`, `CODE_OF_CONDUCT.md`, `CHANGELOG.md`, `docs/architecture/*`, `docs/integrations/*`, `docs/security/*`, `docs/development/*`, `docs/brand/brand-guidelines.md`.
+  - Rewrite `README.md`, add `LICENSE`, `SECURITY.md`, `CONTRIBUTING.md`, `CODE_OF_CONDUCT.md`, `CHANGELOG.md`, `docs/architecture/*`, `docs/integrations/*`, `docs/security/*`, `docs/development/*`.
   - Add `.github/workflows/ci.yml`, `security.yml`, `release.yml`, `dependabot.yml`, and issue/PR templates.
   - Sync the local Node.js container compatibility test harness with all upgraded semantics (31 tools, `verprax_prepare_scenario_execution`, 7-level provenance, canonical workspace identity, prompt-injection tagging) and execute all runnable tests cleanly.
 - **Acceptance Criteria:**

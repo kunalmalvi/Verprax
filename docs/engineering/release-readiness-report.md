@@ -8,20 +8,19 @@
 
 ## 1. Executive Summary
 
-All 16 audited discrepancies documented in [`docs/engineering/repository-audit.md`](repository-audit.md) (Issues A–P) have been systematically remediated across the Rust workspace, embedded SQLite migrations, telemetry receiver, intelligence engine, safe harness installer, SVG brand system, documentation, open-source governance, controlled Rust test fixture, CI/CD pipelines, and the container compatibility/protocol-verification mirror.
+All audited discrepancies documented in [`docs/engineering/repository-audit.md`](repository-audit.md) have been systematically remediated across the Rust workspace, embedded SQLite migrations, telemetry receiver, intelligence engine, safe harness installer, documentation, open-source governance, controlled Rust test fixture, CI/CD pipelines, and the container compatibility/protocol-verification mirror.
 
 ## 2. Completed Architecture & Engineering Deliverables
 
 | Area | Key Deliverables |
 | --- | --- |
-| **Brand & Identity** | Fixed `crates/brand/src/lib.rs` `include_str!("../../../brand/brand.toml")` compile bug, canonicalized `https://github.com/kunalmalvi/Verprax`, added startup validation, and created full SVG vector suite under `brand/visual-identity/` (`logo-primary.svg`, `logo-compact.svg`, `symbol.svg`, `symbol-monochrome.svg`, `icon-16.svg`, `icon-32.svg`, `favicon.svg`) + `brand/brand-guidelines.md`. |
 | **Rust MCP Server (`apps/mcp-server`)** | Upgraded `rmcp` to `3.12`, registered all **31 authoritative, real-backed `verprax_*` tools**, **7 active workspace resources** (`verprax://workspace/*`), **7 workflow prompts**, stateless Streamable HTTP (`stateful_mode: false`, loopback default, 4 MiB body cap), optional loopback OTLP receiver (`--otlp-bind`), and full CLI (`serve`, `install`, `uninstall`, `doctor`, `backup`, `prune`, `version`). |
 | **Evidence & Security Model** | Implemented 7-level `EvidenceClass` (`runtime_observed`, `artifact_correlated`, `harness_reported`, `declared`, `simulated`, `inferred`, `unknown`), `UntrustedEvidenceEnvelope<T>` prompt-injection isolation, replaced AI-boolean `verprax_run_approved_scenario` with read-only `verprax_prepare_scenario_execution` + unconditional production read-only lock, default-deny secret redaction, secret-file exclusion, and canonical path confinement. |
 | **Workspace & Local SQLite** | Replaced colliding `slug UNIQUE` with canonical `root_path TEXT NOT NULL UNIQUE` and SHA-256 `WorkspaceId`; upgraded `crates/database` to formal `sqlx::migrate!("../../migrations")` (`0001` + `0002`), retention pruning, `PRAGMA integrity_check`, and WAL-safe `VACUUM INTO` backups. |
 | **Telemetry & Intelligence** | Added loopback-only OTLP/HTTP JSON receiver (`POST /v1/traces`, 2 MiB body cap, 500-span cap, redaction + SHA-256 dedup) in `crates/telemetry`; implemented real token-ranked retrieval, hydrated change impact analysis, and failure correlation in `crates/intelligence`. |
 | **Safe Host Installer (`crates/installation`)** | Built non-destructive installer/uninstaller for Claude Code, Codex, Cursor, Windsurf, Gemini CLI, VS Code, and Generic MCP with `--dry-run`, timestamped backups, marked Markdown blocks (`<!-- VERPRAX:BEGIN/END -->`), post-write validation with rollback, and `.verprax/install-manifest.json`. |
 | **Fixture, Governance & CI/CD** | Created controlled Rust test fixture (`tests/fixtures/order-service`), rewrote `README.md`, added `LICENSE`, `SECURITY.md`, `CONTRIBUTING.md`, `CODE_OF_CONDUCT.md`, `CHANGELOG.md`, threat model, privacy & architecture docs, and GitHub Actions workflows (`ci.yml`, `security.yml`, `release.yml`, `dependabot.yml`). |
-| **Container Protocol Verification Mirror** | Synchronized `server/mcp.ts`, `server/db.ts`, `server/server.test.ts`, `src/engine/brandInfo.ts`, and `src/App.tsx` to exact **31-tool parity**, `verprax_prepare_scenario_execution`, and `harness_reported` vs `artifact_correlated` provenance. |
+| **Container Protocol Verification Mirror** | Synchronized `server/mcp.ts`, `server/db.ts`, `server/server.test.ts`, `src/engine/contractTemplate.ts`, and `src/App.tsx` to exact **31-tool parity**, `verprax_prepare_scenario_execution`, and `harness_reported` vs `artifact_correlated` provenance. |
 
 ## 3. Verification Status & Honest Container Toolchain Disclosure
 

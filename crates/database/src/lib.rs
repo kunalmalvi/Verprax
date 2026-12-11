@@ -73,15 +73,13 @@ pub struct LocalDatabase {
 impl LocalDatabase {
     /// Resolves the default OS-local SQLite path (`~/.local/share/verprax/verprax.db` or `VERPRAX_DB_PATH`).
     pub fn default_db_path() -> PathBuf {
-        let env_key = verprax_brand::env_var("DB_PATH");
-        if let Ok(custom) = std::env::var(&env_key) {
+        if let Ok(custom) = std::env::var("VERPRAX_DB_PATH") {
             if !custom.trim().is_empty() {
                 return PathBuf::from(custom.trim());
             }
         }
         let base = dirs::data_local_dir().unwrap_or_else(|| PathBuf::from("."));
-        base.join(verprax_brand::current().brand.slug.as_str())
-            .join("verprax.db")
+        base.join("verprax").join("verprax.db")
     }
 
     pub async fn open_local(path: Option<PathBuf>) -> Result<Self, sqlx::Error> {

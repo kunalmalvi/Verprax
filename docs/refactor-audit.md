@@ -5,7 +5,6 @@
 This audit inspects the existing **Verprax** repository prior to converting it from a standalone developer platform into a **headless, local-first, autonomous MCP intelligence server** operated directly by connected AI coding harnesses (Claude Code, OpenAI Codex, Cursor, Windsurf, Gemini CLI, VS Code / GitHub Copilot, and generic MCP clients).
 
 ### Toolchain Environment Observation
-- **Preserved Brand Identity:** `Verprax` (`brand/brand.toml`), preliminary web/registry screened with zero exact conflicts. Retained consistently across all Rust crates, binaries, MCP server identity, tool prefixes (`verprax_`), and agent integrations.
 - **Container Runtime Check:** The active container provides Node.js + npm (`node:sqlite`, `tsx`) and does not include `rustc`/`cargo`. Therefore:
   - The complete **first-party Rust Edition 2024 Cargo workspace** is refactored cleanly to match the headless single-binary SQLite + `rmcp` architecture (removing all standalone web/API/worker/Postgres components).
   - The live runtime execution harness (`server/mcp.ts`, `server/mcp-stdio.ts`, `server/workspace.ts`, `server/db.ts`) mirrors the exact same headless autonomous MCP protocol, workspace discovery, SQLite storage, and 32-tool intelligence surface so end-to-end MCP conformance, STDIO, Streamable HTTP, and security tests execute live in this environment.
@@ -16,7 +15,6 @@ This audit inspects the existing **Verprax** repository prior to converting it f
 
 | Component / Path | Current Role | Classification | Action & Rationale |
 |---|---|---|---|
-| `brand/brand.toml` & `crates/brand` | Centralized brand metadata (`Verprax`, `verprax_`, `VERPRAX_`, `verprax.reality.yaml`) | **REFINE** | Retain brand name and identifiers; update description from "platform" to "Universal Autonomous Runtime Behaviour Intelligence MCP Server". |
 | `crates/domain` | Framework-independent domain types (`CanonicalEvent`, `EvidenceClass`, `BehaviourGraph`, `DiscoveredWorkflow`, `BehaviourFinding`, `ChangeAssessment`) | **KEEP** | Clean core domain model; extend with `WorkspaceProfile`, `VerificationRecord`, and `BehaviourMemoryEntry`. |
 | `crates/security` | Default-deny redaction, production read-only lock, SSRF host guard, workspace path confinement | **KEEP / REFINE** | Retain all guards; add explicit secret-file deny list (`.env`, private keys, credential stores) for autonomous workspace inspection. |
 | `crates/telemetry` | OTLP span normalization, SHA-256 deduplication, trace correlation | **KEEP** | Retain as internal library for optional loopback-only OTLP ingestion and trace parsing. |

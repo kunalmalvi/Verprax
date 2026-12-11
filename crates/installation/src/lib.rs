@@ -3,8 +3,9 @@ use chrono::Utc;
 use serde::{Deserialize, Serialize};
 use std::fs;
 use std::path::{Path, PathBuf};
-use verprax_brand as brand;
 
+const SERVER_SLUG: &str = "verprax";
+const CONFIG_DIR: &str = ".verprax";
 const BEGIN_MARKER: &str = "<!-- VERPRAX:BEGIN -->";
 const END_MARKER: &str = "<!-- VERPRAX:END -->";
 
@@ -97,7 +98,7 @@ pub struct FileAction {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct InstallReport {
-    pub brand: String,
+    pub server: String,
     pub harness: String,
     pub workspace_root: String,
     pub dry_run: bool,
@@ -107,7 +108,7 @@ pub struct InstallReport {
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct InstallManifest {
-    pub brand: String,
+    pub server: String,
     pub updated_at: String,
     pub owned_entries: Vec<OwnedEntry>,
 }
@@ -132,12 +133,11 @@ pub fn install_harness(
     binary_command: Option<&str>,
     dry_run: bool,
 ) -> Result<InstallReport> {
-    let cfg = brand::current();
-    let cmd = binary_command.unwrap_or(&cfg.identifiers.cli_command);
+    let cmd = binary_command.unwrap_or(SERVER_SLUG);
     let config_path = workspace_root.join(harness.config_relative_path());
     let instr_path = workspace_root.join(harness.instruction_relative_path());
     let manifest_path = workspace_root
-        .join(&cfg.identifiers.config_dir)
+        .join(CONFIG_DIR)
         .join("install-manifest.json");
 
     let mut actions = Vec::new();
@@ -150,7 +150,7 @@ pub fn install_harness(
         merge_mcp_json(
             existing_config.as_deref(),
             harness.json_root_key(),
-            &cfg.brand.slug,
+            SERVER_SLUG,
             cmd,
             matches!(harness, HarnessTarget::Vscode),
         )?
@@ -218,7 +218,7 @@ pub fn install_harness(
             .ok()
             .and_then(|s| serde_json::from_str(&s).ok())
             .unwrap_or_else(|| InstallManifest {
-                brand: cfg.brand.name.clone(),
+                server: SERVER_SLUG.to_string(),
                 updated_at: Utc::now().to_rfc3339(),
                 owned_entries: vec![],
             });
@@ -239,7 +239,7 @@ pub fn install_harness(
     }
 
     Ok(InstallReport {
-        brand: cfg.brand.name.clone(),
+        server: SERVER_SLUG.to_string(),
         harness: harness.slug().into(),
         workspace_root: workspace_root.to_string_lossy().to_string(),
         dry_run,
@@ -254,11 +254,10 @@ pub fn uninstall_harness(
     harness: HarnessTarget,
     dry_run: bool,
 ) -> Result<InstallReport> {
-    let cfg = brand::current();
     let config_path = workspace_root.join(harness.config_relative_path());
     let instr_path = workspace_root.join(harness.instruction_relative_path());
     let manifest_path = workspace_root
-        .join(&cfg.identifiers.config_dir)
+        .join(CONFIG_DIR)
         .join("install-manifest.json");
     let mut actions = Vec::new();
 
@@ -269,7 +268,7 @@ pub fn uninstall_harness(
                     .get_mut(harness.json_root_key())
                     .and_then(|v| v.as_object_mut())
                 {
-                    if obj.remove(&cfg.brand.slug).is_some() {
+                    if obj.remove(SERVER_SLUG).is_some() {
                         let next = serde_json::to_string_pretty(&doc)?;
                         let bk = if !dry_run {
                             write_with_backup_and_validate(&config_path, &next, false)?
@@ -348,7 +347,7 @@ pub fn uninstall_harness(
     }
 
     Ok(InstallReport {
-        brand: cfg.brand.name.clone(),
+        server: SERVER_SLUG.to_string(),
         harness: harness.slug().into(),
         workspace_root: workspace_root.to_string_lossy().to_string(),
         dry_run,
