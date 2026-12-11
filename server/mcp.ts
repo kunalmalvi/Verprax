@@ -10,6 +10,21 @@ import {
   type WorkspaceProfile,
 } from './workspace';
 import {
+  computeChangeRisk,
+  evaluateCompletionCoverage,
+  findReverseImporters,
+  inferTargetedTestCommands,
+  rankRootCauseHypotheses,
+  scoreTokenMatch,
+  searchWorkspaceSymbolsAndContent,
+  smartTokenize,
+  summarizeToolPayload,
+  validateToolArguments,
+  verifyWorkspaceArtifacts,
+  wrapUntrustedEvidence,
+  type ToolSchemaProperty,
+} from './intelligence';
+import {
   assessCodeChangeImpact,
   buildBehaviourGraphFromEvents,
   compareBehaviourRuns,
@@ -938,7 +953,7 @@ async function handleSingleMessage(
 
   if (req.method === 'tools/call') {
     const toolName = String(req.params?.name ?? '');
-    const args = (req.params?.arguments ?? {}) as Record<string, unknown>;
+    const rawArgs = req.params?.arguments;
 
     const spec = AUTONOMOUS_TOOL_SPECS.find((t) => t.name === toolName);
     if (!spec) {
@@ -951,13 +966,45 @@ async function handleSingleMessage(
       };
     }
 
+    const validation = validateToolArguments(
+      {
+        name: spec.name,
+        properties: spec.properties as Record<string, ToolSchemaProperty>,
+        required: spec.required,
+      },
+      rawArgs,
+    );
+    if (!validation.valid) {
+      const errorPayload = {
+        status: 'invalid_arguments',
+        tool: spec.name,
+        validation_errors: validation.errors,
+        allowed_properties: Object.keys(spec.properties),
+        required_properties: spec.required ?? [],
+      };
+      return {
+        response: {
+          jsonrpc: '2.0',
+          id,
+          result: {
+            content: [{ type: 'text', text: summarizeToolPayload(toolName, errorPayload, true) }],
+            structuredContent: errorPayload,
+            isError: true,
+          },
+        },
+      };
+    }
+
+    const args = (rawArgs ?? {}) as Record<string, unknown>;
     const result = await executeAutonomousTool(db, principal, toolName, args, workspaceRoots);
     return {
       response: {
         jsonrpc: '2.0',
         id,
         result: {
-          content: [{ type: 'text', text: JSON.stringify(result.payload, null, 2) }],
+          content: [
+            { type: 'text', text: summarizeToolPayload(toolName, result.payload, result.isError) },
+          ],
           structuredContent: result.payload,
           isError: result.isError,
         },
@@ -1088,33 +1135,64 @@ async function executeAutonomousTool(
     }
 
     case 'verprax_get_project_intelligence': {
-      payload = {
-        status: 'success',
-        workspace: { identified: true, slug: profile.workspaceSlug, branch: profile.gitBranch },
-        relevant_behaviours: workflows.slice(0, limit).map((w) => ({
+      const tokens = smartTokenize(query);
+      const rankedWorkflows = workflows
+        .map((w) => ({
+          w,
+          score: scoreTokenMatch(tokens, `${w.name} ${w.services.join(' ')} ${w.steps.join(' ')}`),
+        }))
+        .filter((x) => x.score > 0)
+        .sort((a, b) => b.score - a.score)
+        .slice(0, limit)
+        .map(({ w }) => ({
           name: w.name,
           services: w.services,
           observation_count: w.observationCount,
           error_rate: w.errorRate,
           evidence_class: w.evidenceClass,
-        })),
-        historical_failures: [
-          ...events
-            .filter((e) => e.status === 'error')
-            .slice(0, 5)
-            .map((e) => ({ source: 'runtime_trace', trace_id: e.traceId, service: e.serviceName, operation: e.operationName })),
-          ...verifications
-            .filter((v) => v.status === 'failed')
-            .slice(0, 5)
-            .map((v) => ({ source: 'harness_test', id: v.id, command: v.commandOrScenario, summary: v.summary })),
-        ],
-        related_contracts: contracts.map((c) => ({
+        }));
+      const matchedFiles = query
+        ? findRelevantWorkspaceFiles(profile.rootPath, query, Math.min(limit, 12))
+        : [];
+      const codeHits = query
+        ? searchWorkspaceSymbolsAndContent(profile.rootPath, query, Math.min(limit, 8))
+        : [];
+      const rankedContracts = contracts
+        .map((c) => ({
+          c,
+          score: scoreTokenMatch(tokens, `${c.contractKey} ${c.name} ${c.mappedServices.join(' ')}`),
+        }))
+        .filter((x) => x.score > 0)
+        .sort((a, b) => b.score - a.score)
+        .map(({ c }) => ({
           key: c.contractKey,
           name: c.name,
           schema_valid: c.schemaValid,
           runtime_verified: c.runtimeVerified,
-        })),
-        behaviour_memory: memory.slice(0, 10),
+        }));
+
+      payload = {
+        status: 'success',
+        workspace: { identified: true, slug: profile.workspaceSlug, branch: profile.gitBranch },
+        query: query || null,
+        query_tokens: tokens,
+        relevant_behaviours: rankedWorkflows,
+        matching_files: wrapUntrustedEvidence('inferred', matchedFiles),
+        code_hits: wrapUntrustedEvidence('inferred', codeHits),
+        historical_failures: [
+          ...events
+            .filter((e) => e.status === 'error')
+            .filter((e) => scoreTokenMatch(tokens, `${e.serviceName} ${e.operationName} ${e.traceId}`) > 0)
+            .slice(0, 5)
+            .map((e) => ({ source: 'runtime_trace', trace_id: e.traceId, service: e.serviceName, operation: e.operationName })),
+          ...verifications
+            .filter((v) => v.status === 'failed')
+            .filter((v) => scoreTokenMatch(tokens, `${v.commandOrScenario} ${v.summary} ${v.affectedFiles.join(' ')}`) > 0)
+            .slice(0, 5)
+            .map((v) => ({ source: 'harness_test', id: v.id, command: v.commandOrScenario, summary: v.summary })),
+        ],
+        related_contracts: rankedContracts,
+        behaviour_memory: wrapUntrustedEvidence('inferred', memory.slice(0, 10)),
         evidence_classification: {
           observed: [
             ...(events.length > 0 ? [`${events.length} redacted runtime spans`] : []),
@@ -1153,28 +1231,25 @@ async function executeAutonomousTool(
         }
       }
 
-      const needle = (query || filePath).toLowerCase();
-      const matchedFiles = findRelevantWorkspaceFiles(profile.rootPath, needle, Math.min(limit, 15));
-      const matchedWorkflows = needle
-        ? workflows.filter(
-            (w) =>
-              w.name.toLowerCase().includes(needle) ||
-              w.services.some((s) => s.toLowerCase().includes(needle)),
-          )
-        : workflows;
+      const focus = query || filePath;
+      const tokens = smartTokenize(focus);
+      const matchedFiles = findRelevantWorkspaceFiles(profile.rootPath, focus, Math.min(limit, 15));
+      const codeHits = searchWorkspaceSymbolsAndContent(profile.rootPath, focus, Math.min(limit, 12));
+      const matchedWorkflows = workflows.filter(
+        (w) => scoreTokenMatch(tokens, `${w.name} ${w.services.join(' ')} ${w.steps.join(' ')}`) > 0,
+      );
       const matchedFailures = verifications.filter(
         (v) =>
           v.status === 'failed' &&
-          (!needle ||
-            v.commandOrScenario.toLowerCase().includes(needle) ||
-            v.summary.toLowerCase().includes(needle)),
+          scoreTokenMatch(tokens, `${v.commandOrScenario} ${v.summary} ${v.affectedFiles.join(' ')}`) > 0,
       );
       payload = {
         status: 'success',
         workspace: { identified: true, slug: profile.workspaceSlug },
-        query: needle || null,
+        query: focus || null,
         inspected_file: inspectedFileSummary,
         matching_files: matchedFiles,
+        code_hits: wrapUntrustedEvidence('inferred', codeHits),
         relevant_behaviours: matchedWorkflows.slice(0, limit),
         related_contracts: contracts.map((c) => ({
           key: c.contractKey,
@@ -1183,7 +1258,7 @@ async function executeAutonomousTool(
           runtime_verified: c.runtimeVerified,
         })),
         historical_failures: matchedFailures,
-        behaviour_memory: memory,
+        behaviour_memory: wrapUntrustedEvidence('inferred', memory),
         coverage_limitations: coverageLimitations,
         recommended_next_action:
           matchedFailures.length > 0 ? 'verprax_investigate_failure' : 'verprax_get_verification_plan',
@@ -1301,31 +1376,32 @@ async function executeAutonomousTool(
     }
 
     case 'verprax_find_related_failures': {
-      const needle = query.toLowerCase();
+      const tokens = smartTokenize(query);
       const runtimeErrors = events
         .filter((e) => e.status === 'error')
-        .filter(
-          (e) =>
-            !needle ||
-            e.serviceName.toLowerCase().includes(needle) ||
-            e.operationName.toLowerCase().includes(needle),
-        )
-        .slice(0, limit);
+        .map((e) => ({ e, score: scoreTokenMatch(tokens, `${e.serviceName} ${e.operationName} ${e.traceId}`) }))
+        .filter((x) => x.score > 0)
+        .sort((a, b) => b.score - a.score)
+        .slice(0, limit)
+        .map((x) => x.e);
       const failedTests = verifications
         .filter((v) => v.status === 'failed')
-        .filter(
-          (v) =>
-            !needle ||
-            v.commandOrScenario.toLowerCase().includes(needle) ||
-            v.summary.toLowerCase().includes(needle) ||
-            v.redactedOutput.toLowerCase().includes(needle),
-        )
-        .slice(0, limit);
+        .map((v) => ({
+          v,
+          score: scoreTokenMatch(
+            tokens,
+            `${v.commandOrScenario} ${v.summary} ${v.redactedOutput} ${v.affectedFiles.join(' ')}`,
+          ),
+        }))
+        .filter((x) => x.score > 0)
+        .sort((a, b) => b.score - a.score)
+        .slice(0, limit)
+        .map((x) => x.v);
       payload = {
         status: 'success',
         workspace: { identified: true, slug: profile.workspaceSlug },
-        runtime_errors: runtimeErrors,
-        failed_verifications: failedTests,
+        runtime_errors: wrapUntrustedEvidence('runtime_observed', runtimeErrors),
+        failed_verifications: wrapUntrustedEvidence('harness_reported', failedTests),
         coverage_limitations: coverageLimitations,
       };
       break;
@@ -1359,12 +1435,33 @@ async function executeAutonomousTool(
         ? args.changed_files.map(String)
         : profile.changedFiles;
       const assessment = assessCodeChangeImpact(changeRef, changedFiles, workflows, contracts);
+      const blastRadiusFiles = findReverseImporters(profile.rootPath, changedFiles, 20);
+      const targetedTestCommands = inferTargetedTestCommands(
+        profile.rootPath,
+        changedFiles,
+        profile.testCommands,
+      );
+      const unverifiedContractsCount = contracts.filter((c) => !c.runtimeVerified).length;
+      const failedOverlapCount = verifications.filter(
+        (v) =>
+          v.status === 'failed' &&
+          (v.affectedFiles.some((f) => changedFiles.includes(f)) || changedFiles.length === 0),
+      ).length;
+      const riskAssessment = computeChangeRisk({
+        changedFiles,
+        blastRadiusFiles,
+        affectedWorkflowsCount: assessment.affectedWorkflows.length,
+        historicalFailuresCount: failedOverlapCount + assessment.historicalFailures.length,
+        unverifiedContractsCount,
+      });
       payload = {
         status: 'success',
         workspace: { identified: true, slug: profile.workspaceSlug, git_commit: profile.gitCommit },
         changed_files: changedFiles,
+        blast_radius_files: blastRadiusFiles,
+        risk_assessment: riskAssessment,
         assessment,
-        recommended_test_commands: profile.testCommands,
+        recommended_test_commands: targetedTestCommands,
         recommended_next_action: 'verprax_get_verification_plan',
       };
       break;
@@ -1373,13 +1470,19 @@ async function executeAutonomousTool(
     case 'verprax_get_verification_plan': {
       const approvedScenarios = scenarios.filter((s) => s.approved);
       const failedPrior = verifications.filter((v) => v.status === 'failed').slice(0, 5);
+      const targetedCommands = inferTargetedTestCommands(
+        profile.rootPath,
+        profile.changedFiles,
+        profile.testCommands,
+      );
       payload = {
         status: 'success',
         workspace: { identified: true, slug: profile.workspaceSlug, changed_files: profile.changedFiles },
         preferred_execution_mode: 'native_harness_tools',
+        targeted_for_changed_files: profile.changedFiles.length > 0,
         recommended_commands:
-          profile.testCommands.length > 0
-            ? profile.testCommands
+          targetedCommands.length > 0
+            ? targetedCommands
             : ['Run project unit/integration tests via your harness shell tool'],
         historical_failures_to_retest: failedPrior.map((f) => ({
           id: f.id,
@@ -1395,7 +1498,7 @@ async function executeAutonomousTool(
           .filter((c) => !c.runtimeVerified)
           .map((c) => ({ key: c.contractKey, name: c.name })),
         post_execution_instruction:
-          'After executing tests with your harness tools, submit actual exit code and output summary to verprax_record_verification_result.',
+          'After executing tests with your harness tools, submit actual exit code, output summary, and any workspace artifact paths (or SHA-256) to verprax_record_verification_result.',
       };
       break;
     }
@@ -1612,35 +1715,46 @@ async function executeAutonomousTool(
     }
 
     case 'verprax_investigate_failure': {
-      const needle = query.toLowerCase();
+      const tokens = smartTokenize(query);
       const matchingRuntimeErrors = events
         .filter((e) => e.status === 'error')
-        .filter(
-          (e) =>
-            !needle ||
-            e.serviceName.toLowerCase().includes(needle) ||
-            e.operationName.toLowerCase().includes(needle) ||
-            e.traceId.toLowerCase().includes(needle),
-        )
-        .slice(0, 10);
+        .map((e) => ({
+          e,
+          score: scoreTokenMatch(tokens, `${e.serviceName} ${e.operationName} ${e.traceId}`),
+        }))
+        .filter((x) => x.score > 0)
+        .sort((a, b) => b.score - a.score)
+        .slice(0, 10)
+        .map((x) => x.e);
       const matchingFailedRuns = verifications
         .filter((v) => v.status === 'failed')
-        .filter(
-          (v) =>
-            !needle ||
-            v.commandOrScenario.toLowerCase().includes(needle) ||
-            v.summary.toLowerCase().includes(needle) ||
-            v.redactedOutput.toLowerCase().includes(needle),
-        )
-        .slice(0, 10);
-      const relevantFiles = findRelevantWorkspaceFiles(profile.rootPath, needle, 10);
+        .map((v) => ({
+          v,
+          score: scoreTokenMatch(
+            tokens,
+            `${v.commandOrScenario} ${v.summary} ${v.redactedOutput} ${v.affectedFiles.join(' ')}`,
+          ),
+        }))
+        .filter((x) => x.score > 0)
+        .sort((a, b) => b.score - a.score)
+        .slice(0, 10)
+        .map((x) => x.v);
+      const relevantFiles = findRelevantWorkspaceFiles(profile.rootPath, query, 10);
+      const codeHits = searchWorkspaceSymbolsAndContent(profile.rootPath, query, 12);
+      const rootCauseHypotheses = rankRootCauseHypotheses({
+        codeHits,
+        failedVerifications: matchingFailedRuns,
+        changedFiles: profile.changedFiles,
+      });
       payload = {
         status: 'success',
         workspace: { identified: true, slug: profile.workspaceSlug },
         query: query || null,
-        observed_runtime_errors: matchingRuntimeErrors,
-        recorded_test_failures: matchingFailedRuns,
-        related_memory: memory,
+        root_cause_hypotheses: wrapUntrustedEvidence('inferred', rootCauseHypotheses),
+        code_hits: wrapUntrustedEvidence('inferred', codeHits),
+        observed_runtime_errors: wrapUntrustedEvidence('runtime_observed', matchingRuntimeErrors),
+        recorded_test_failures: wrapUntrustedEvidence('harness_reported', matchingFailedRuns),
+        related_memory: wrapUntrustedEvidence('inferred', memory),
         candidate_source_files: relevantFiles,
         coverage_limitations: coverageLimitations,
         recommended_next_action: 'verprax_prepare_failure_reproduction',
@@ -1652,6 +1766,11 @@ async function executeAutonomousTool(
       const traceId = typeof args.trace_id === 'string' ? args.trace_id.trim() : '';
       const traceSpans = traceId ? events.filter((e) => e.traceId === traceId) : [];
       const latestFailure = verifications.find((v) => v.status === 'failed');
+      const targeted = inferTargetedTestCommands(
+        profile.rootPath,
+        profile.changedFiles,
+        profile.testCommands,
+      );
       payload = {
         status: 'success',
         workspace: { identified: true, slug: profile.workspaceSlug },
@@ -1659,7 +1778,7 @@ async function executeAutonomousTool(
         reproduction_steps: [
           ...(latestFailure
             ? [`Re-run failing command: ${latestFailure.commandOrScenario}`]
-            : profile.testCommands.map((cmd) => `Run test command: ${cmd}`)),
+            : targeted.map((cmd) => `Run test command: ${cmd}`)),
           ...(traceSpans.length > 0
             ? [`Replay entry operation: ${traceSpans[0].serviceName} -> ${traceSpans[0].operationName}`]
             : []),
@@ -1709,12 +1828,17 @@ async function executeAutonomousTool(
       const artifactRefs = Array.isArray(args.artifact_refs)
         ? args.artifact_refs.map(String).filter((s) => s.trim().length > 0).slice(0, 20)
         : [];
-      const artifactSha256 =
+      const claimedSha256 =
         typeof args.artifact_sha256 === 'string' && args.artifact_sha256.trim().length > 0
           ? args.artifact_sha256.trim()
           : null;
-      const evidenceClass: EvidenceClassName =
-        artifactRefs.length > 0 && artifactSha256 ? 'artifact_correlated' : 'harness_reported';
+
+      const artifactVerification = verifyWorkspaceArtifacts(
+        profile.rootPath,
+        artifactRefs,
+        claimedSha256,
+      );
+      const evidenceClass: EvidenceClassName = artifactVerification.evidenceClass;
       const policy = db.getRedactionPolicy();
       const { attributes: redacted, redactedFields } = redactEventAttributes(
         rawOutput ? { output: rawOutput, summary } : { summary },
@@ -1723,7 +1847,7 @@ async function executeAutonomousTool(
       const record = db.recordVerificationResult({
         id: `ver-${crypto.randomUUID().slice(0, 8)}`,
         projectId: project.id,
-        source: 'harness_test',
+        source: evidenceClass === 'artifact_correlated' ? 'artifact_corroborated' : 'harness_test',
         commandOrScenario,
         status,
         exitCode: typeof args.exit_code === 'number' ? args.exit_code : null,
@@ -1736,18 +1860,49 @@ async function executeAutonomousTool(
           ? args.affected_files.map(String)
           : profile.changedFiles.slice(0, 20),
         artifactRefs,
-        artifactSha256,
+        artifactSha256: artifactVerification.verifiedSha256,
         evidenceClass,
         recordedAt: new Date().toISOString(),
       });
 
-      // Automatically persist failure patterns into behavioural memory for future autonomous recall
+      const cmdHash = crypto
+        .createHash('sha256')
+        .update(`${project.id}:${commandOrScenario}`)
+        .digest('hex')
+        .slice(0, 10);
+
+      // Persist failure patterns into behavioural memory and auto-resolve them when commands pass later
       if (status === 'failed') {
         db.upsertBehaviourMemory({
-          id: `mem-fail-${crypto.createHash('sha256').update(`${project.id}:${commandOrScenario}`).digest('hex').slice(0, 10)}`,
+          id: `mem-fail-${cmdHash}`,
           projectId: project.id,
           kind: 'failure_pattern',
           title: `Verification failed: ${commandOrScenario}`,
+          summary: record.summary,
+          evidenceClass,
+          evidenceRefs: [record.id],
+          confidence: evidenceClass === 'artifact_correlated' ? 'high' : 'medium',
+          stale: false,
+          updatedAt: record.recordedAt,
+        });
+      } else if (status === 'passed') {
+        db.upsertBehaviourMemory({
+          id: `mem-fail-${cmdHash}`,
+          projectId: project.id,
+          kind: 'resolved_failure',
+          title: `Resolved failure: ${commandOrScenario}`,
+          summary: `Later verified passing in ${record.id}: ${record.summary}`,
+          evidenceClass,
+          evidenceRefs: [record.id],
+          confidence: 'medium',
+          stale: true,
+          updatedAt: record.recordedAt,
+        });
+        db.upsertBehaviourMemory({
+          id: `mem-fix-${cmdHash}`,
+          projectId: project.id,
+          kind: 'verified_fix',
+          title: `Verified passing: ${commandOrScenario}`,
           summary: record.summary,
           evidenceClass,
           evidenceRefs: [record.id],
@@ -1762,6 +1917,9 @@ async function executeAutonomousTool(
         verification_id: record.id,
         evidence_class: evidenceClass,
         artifact_correlated: evidenceClass === 'artifact_correlated',
+        artifact_verification_status: artifactVerification.verificationStatus,
+        verified_artifact_sha256: artifactVerification.verifiedSha256,
+        artifact_warnings: artifactVerification.warnings,
         redacted_fields: redactedFields,
         recommended_next_action:
           status === 'failed' ? 'verprax_investigate_failure' : 'verprax_get_completion_evidence',
@@ -1770,7 +1928,12 @@ async function executeAutonomousTool(
     }
 
     case 'verprax_get_completion_evidence': {
-      const passed = verifications.filter((v) => v.status === 'passed');
+      const coverage = evaluateCompletionCoverage({
+        verifications,
+        changedFiles: profile.changedFiles,
+        currentGitCommit: profile.gitCommit,
+      });
+      const passed = coverage.currentCommitPassed;
       const failed = verifications.filter((v) => v.status === 'failed');
       const artifactCorrelatedCount = passed.filter(
         (v) => v.evidenceClass === 'artifact_correlated',
@@ -1793,6 +1956,7 @@ async function executeAutonomousTool(
           runtime_observed_events: events.length,
           artifact_correlated_verifications: artifactCorrelatedCount,
           harness_reported_verifications: harnessReportedCount,
+          stale_commit_verifications: coverage.staleCommitVerifications.length,
         },
         verified_with_observed_evidence: passed.slice(0, 10).map((p) => ({
           id: p.id,
@@ -1803,6 +1967,12 @@ async function executeAutonomousTool(
           summary: p.summary,
           recorded_at: p.recordedAt,
         })),
+        stale_commit_verifications: coverage.staleCommitVerifications.slice(0, 10).map((s) => ({
+          id: s.id,
+          command: s.commandOrScenario,
+          recorded_commit: s.gitCommit,
+          current_commit: profile.gitCommit,
+        })),
         failing_verifications: failed.slice(0, 10).map((f) => ({
           id: f.id,
           command: f.commandOrScenario,
@@ -1810,12 +1980,21 @@ async function executeAutonomousTool(
           evidence_class: f.evidenceClass,
           summary: f.summary,
         })),
+        uncovered_changed_files: coverage.uncoveredChangedFiles,
         unverified_contracts: unverifiedContracts.map((c) => c.contractKey),
+        coverage_complete: coverage.coverageComplete,
         evidence_supports_completion_claim: readyToClaimVerified,
+        recommended_next_action: coverage.nextRecommendedAction,
         coverage_limitations: [
           ...coverageLimitations,
           ...(harnessReportedCount > 0 && artifactCorrelatedCount === 0
-            ? ['Recorded verifications are harness_reported (self-reported by the coding harness without attached artifact SHA-256 hashes).']
+            ? ['Recorded verifications are harness_reported (self-reported by the coding harness without attached workspace artifact verification).']
+            : []),
+          ...(coverage.staleCommitVerifications.length > 0
+            ? [`${coverage.staleCommitVerifications.length} passing verification(s) were recorded on older git commits and should be re-run on HEAD.`]
+            : []),
+          ...(coverage.uncoveredChangedFiles.length > 0
+            ? [`${coverage.uncoveredChangedFiles.length} active changed file(s) are not yet covered by a passing verification on current HEAD.`]
             : []),
           ...(unverifiedContracts.length > 0
             ? [`${unverifiedContracts.length} Reality Contract(s) are declared/schema-checked only and not runtime-verified.`]

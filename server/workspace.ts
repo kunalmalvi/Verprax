@@ -1,6 +1,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { execFileSync } from 'node:child_process';
+import { smartTokenize } from './intelligence';
 
 export interface WorkspaceProfile {
   workspaceSlug: string;
@@ -268,18 +269,20 @@ export function profileWorkspace(options?: {
 }
 
 /**
- * Bounded, secret-safe file search inside workspaceRoot for autonomous context retrieval.
+ * Bounded, secret-safe, symlink-safe multi-token file search inside workspaceRoot.
  */
 export function findRelevantWorkspaceFiles(
   workspaceRoot: string,
   query: string,
   limit = 15,
 ): string[] {
-  const needle = query.trim().toLowerCase();
-  const matches: string[] = [];
+  const tokens = smartTokenize(query);
+  const maxItems = Math.min(Math.max(limit, 1), 50);
+  const scored: Array<{ score: number; rel: string }> = [];
+  let visited = 0;
 
   const walk = (dir: string, depth: number) => {
-    if (depth > 4 || matches.length >= limit) return;
+    if (depth > 5 || visited > 800) return;
     let entries: fs.Dirent[];
     try {
       entries = fs.readdirSync(dir, { withFileTypes: true });
@@ -287,7 +290,9 @@ export function findRelevantWorkspaceFiles(
       return;
     }
     for (const ent of entries) {
-      if (matches.length >= limit) break;
+      visited += 1;
+      if (visited > 800) break;
+      if (ent.isSymbolicLink()) continue;
       if (IGNORED_DIRS.has(ent.name)) continue;
       const abs = path.join(dir, ent.name);
       const rel = path.relative(workspaceRoot, abs).replace(/\\/g, '/');
@@ -295,13 +300,23 @@ export function findRelevantWorkspaceFiles(
       if (ent.isDirectory()) {
         walk(abs, depth + 1);
       } else if (ent.isFile()) {
-        if (!needle || rel.toLowerCase().includes(needle)) {
-          matches.push(rel);
+        if (tokens.length === 0) {
+          scored.push({ score: 1, rel });
+        } else {
+          const lower = rel.toLowerCase();
+          let score = 0;
+          for (const t of tokens) {
+            if (lower.includes(t)) score += 1;
+          }
+          if (score > 0) {
+            scored.push({ score, rel });
+          }
         }
       }
     }
   };
 
   walk(workspaceRoot, 0);
-  return matches;
+  scored.sort((a, b) => b.score - a.score || a.rel.localeCompare(b.rel));
+  return scored.slice(0, maxItems).map((s) => s.rel);
 }

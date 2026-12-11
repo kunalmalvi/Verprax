@@ -33,15 +33,17 @@ use verprax_domain::{
 };
 use verprax_installation::{install_harness, uninstall_harness, HarnessTarget};
 use verprax_intelligence::{
-    assess_change_impact, build_behaviour_graph, compare_behaviour, correlate_failure_evidence,
-    discover_workflows, generate_deterministic_scenarios, parse_and_validate_contract,
-    prepare_scenario_for_harness, query_project_intelligence,
+    assess_change_impact, build_behaviour_graph, compare_behaviour, compute_change_risk,
+    correlate_failure_evidence, discover_workflows, generate_deterministic_scenarios,
+    parse_and_validate_contract, prepare_scenario_for_harness, query_project_intelligence,
+    rank_root_cause_hypotheses,
 };
 use verprax_security::{redact_attributes, validate_replay_target_url, RedactionPolicy};
 use verprax_telemetry::{ensure_loopback_bind, otlp_receiver_router, OtlpReceiverState};
 use verprax_workspace::{
-    find_relevant_workspace_files, git_diff_stat, profile_workspace, read_safe_workspace_file,
-    resolve_workspace_root, WorkspaceProfile,
+    find_relevant_workspace_files, find_reverse_importers, git_diff_stat, hash_workspace_artifact,
+    infer_targeted_test_commands, profile_workspace, read_safe_workspace_file,
+    resolve_workspace_root, search_workspace_symbols_and_content, WorkspaceProfile,
 };
 
 const SERVER_INSTRUCTIONS: &str =
@@ -477,6 +479,7 @@ impl VerpraxMcpServer {
 
                 let q = args.query.as_deref().or(args.file_path.as_deref()).unwrap_or("");
                 let files = find_relevant_workspace_files(root, q, limit);
+                let code_hits = search_workspace_symbols_and_content(root, q, limit.min(12));
                 let memory = self
                     .db
                     .search_behaviour_memory(&ws_id, Some(q), limit as i64)
@@ -489,6 +492,7 @@ impl VerpraxMcpServer {
                     "workspace": { "identified": true, "id": ws_id, "slug": profile.workspace_slug },
                     "inspected_file": inspected_file,
                     "matching_files": UntrustedEvidenceEnvelope::wrap(EvidenceClass::Inferred, files),
+                    "code_hits": UntrustedEvidenceEnvelope::wrap(EvidenceClass::Inferred, code_hits),
                     "behaviour_memory": UntrustedEvidenceEnvelope::wrap(EvidenceClass::Inferred, memory),
                     "contracts": contracts.iter().map(|c| serde_json::json!({
                         "key": c.contract_key, "name": c.name, "schema_valid": c.schema_valid, "runtime_verified": c.runtime_verified
@@ -724,15 +728,31 @@ impl VerpraxMcpServer {
                     .map(|c| (c.contract_key.clone(), c.mapped_services.clone()))
                     .collect();
                 let verifications = self.db.list_verification_results(&ws_id, 30).await.unwrap_or_default();
-                let diff_stat = git_diff_stat(Path::new(&profile.root_path));
+                let root = Path::new(&profile.root_path);
+                let diff_stat = git_diff_stat(root);
+                let blast_radius_files = find_reverse_importers(root, &changed, 20);
+                let targeted_test_commands =
+                    infer_targeted_test_commands(root, &changed, &profile.test_commands);
 
                 let assessment =
                     assess_change_impact(&change_ref, &changed, &workflows, &contract_pairs, &verifications);
+                let unverified_contracts_count = contracts.iter().filter(|c| !c.runtime_verified).count();
+                let risk_assessment = compute_change_risk(
+                    &changed,
+                    &blast_radius_files,
+                    assessment.affected_workflows.len(),
+                    assessment.historical_failures.len(),
+                    unverified_contracts_count,
+                );
                 json_ok(serde_json::json!({
                     "status": "success",
                     "workspace": { "identified": true, "id": ws_id, "slug": profile.workspace_slug },
                     "git_diff_stat": diff_stat,
-                    "assessment": assessment
+                    "blast_radius_files": blast_radius_files,
+                    "risk_assessment": risk_assessment,
+                    "targeted_test_commands": targeted_test_commands,
+                    "assessment": assessment,
+                    "next_recommended_action": "verprax_get_verification_plan"
                 }))
             }
             Err(err) => json_err(serde_json::json!({ "status": "error", "message": err })),
@@ -756,18 +776,25 @@ impl VerpraxMcpServer {
                     .filter(|c| !c.runtime_verified)
                     .map(|c| serde_json::json!({ "key": c.contract_key, "name": c.name }))
                     .collect();
+                let targeted_commands = infer_targeted_test_commands(
+                    Path::new(&profile.root_path),
+                    &profile.changed_files,
+                    &profile.test_commands,
+                );
+                let recommended_commands = if targeted_commands.is_empty() {
+                    vec!["Run relevant unit/integration tests via your native harness shell tool".to_string()]
+                } else {
+                    targeted_commands
+                };
                 json_ok(serde_json::json!({
                     "status": "success",
                     "workspace": { "identified": true, "id": ws_id, "changed_files": profile.changed_files },
                     "preferred_execution_mode": "native_harness_tools",
-                    "recommended_commands": if profile.test_commands.is_empty() {
-                        vec!["Run relevant unit/integration tests via your native harness shell tool".to_string()]
-                    } else {
-                        profile.test_commands
-                    },
+                    "targeted_for_changed_files": !profile.changed_files.is_empty(),
+                    "recommended_commands": recommended_commands,
                     "historical_failures_to_retest": failed,
                     "unverified_contracts": unverified_contracts,
-                    "post_execution_instruction": "After running tests via your harness tools, submit actual exit code, output summary, and any test artifact SHA-256 to verprax_record_verification_result."
+                    "post_execution_instruction": "After running tests via your harness tools, submit actual exit code, output summary, and any workspace artifact paths (or SHA-256) to verprax_record_verification_result."
                 }))
             }
             Err(err) => json_err(serde_json::json!({ "status": "error", "message": err })),
@@ -1035,15 +1062,28 @@ impl VerpraxMcpServer {
         match self.resolve_active_profile().await {
             Ok((ws_id, profile)) => {
                 let q = args.query.unwrap_or_default();
+                let root = Path::new(&profile.root_path);
                 let events = self.db.list_events(&ws_id, 500).await.unwrap_or_default();
                 let verifications = self.db.list_verification_results(&ws_id, 30).await.unwrap_or_default();
                 let (err_events, failed_ver) = correlate_failure_evidence(&q, &events, &verifications);
-                let matching_files = find_relevant_workspace_files(Path::new(&profile.root_path), &q, limit);
+                let matching_files = find_relevant_workspace_files(root, &q, limit);
+                let code_hits = search_workspace_symbols_and_content(root, &q, limit.min(12));
+                let hit_tuples: Vec<(String, usize, usize)> = code_hits
+                    .iter()
+                    .map(|h| (h.path.clone(), h.line, h.score))
+                    .collect();
+                let root_cause_hypotheses =
+                    rank_root_cause_hypotheses(&hit_tuples, &failed_ver, &profile.changed_files);
                 let memory = self.db.search_behaviour_memory(&ws_id, Some(&q), 10).await.unwrap_or_default();
 
                 json_ok(serde_json::json!({
                     "status": "success",
                     "query": q,
+                    "root_cause_hypotheses": UntrustedEvidenceEnvelope::wrap(
+                        EvidenceClass::Inferred,
+                        root_cause_hypotheses
+                    ),
+                    "code_hits": UntrustedEvidenceEnvelope::wrap(EvidenceClass::Inferred, code_hits),
                     "runtime_error_spans": UntrustedEvidenceEnvelope::wrap(
                         EvidenceClass::RuntimeObserved,
                         err_events.into_iter().take(limit).cloned().collect::<Vec<_>>()
@@ -1131,8 +1171,22 @@ impl VerpraxMcpServer {
 
     // ─── H. EVIDENCE & WORKFLOW (3 tools) ───────────────────────────────────
 
-    #[tool(description = "Record test/command verification outcomes run by the AI harness. Automatically redacts secrets and records truthful provenance (harness_reported by default; artifact_correlated when verified artifact SHA-256 is supplied).")]
+    #[tool(description = "Record test/command verification outcomes run by the AI harness. Automatically redacts secrets, verifies on-disk workspace artifact SHA-256 digests, resolves prior failure memory when commands pass, and records truthful provenance.")]
     async fn verprax_record_verification_result(&self, args: RecordVerificationArgs) -> CallToolResult {
+        let normalized_status = args.status.trim().to_ascii_lowercase();
+        if !matches!(
+            normalized_status.as_str(),
+            "passed" | "failed" | "blocked" | "inconclusive"
+        ) {
+            return json_err(serde_json::json!({
+                "status": "invalid_arguments",
+                "error": format!(
+                    "Invalid status '{}'; must be one of: passed, failed, blocked, inconclusive.",
+                    args.status
+                )
+            }));
+        }
+
         match self.resolve_active_profile().await {
             Ok((ws_id, profile)) => {
                 let mut raw_map = BTreeMap::new();
@@ -1156,10 +1210,70 @@ impl VerpraxMcpServer {
                     .collect();
 
                 let artifacts = args.artifact_refs.unwrap_or_default();
-                let evidence_class = if !artifacts.is_empty() && args.artifact_sha256.is_some() {
-                    EvidenceClass::ArtifactCorrelated
+                let claimed_sha = args
+                    .artifact_sha256
+                    .as_deref()
+                    .map(|s| s.trim().to_ascii_lowercase())
+                    .filter(|s| !s.is_empty());
+
+                let root = Path::new(&profile.root_path);
+                let mut disk_hashes: Vec<(String, String)> = Vec::new();
+                let mut artifact_warnings: Vec<String> = Vec::new();
+                let mut security_rejected = false;
+
+                for art in &artifacts {
+                    match hash_workspace_artifact(root, Path::new(art)) {
+                        Ok(digest) => disk_hashes.push((art.clone(), digest)),
+                        Err(verprax_domain::DomainError::Unauthorized(msg)) => {
+                            security_rejected = true;
+                            artifact_warnings.push(format!("Rejected artifact '{art}': {msg}"));
+                        }
+                        Err(_) => {}
+                    }
+                }
+
+                let (evidence_class, verified_sha256, artifact_verification_status) = if artifacts.is_empty() {
+                    (EvidenceClass::HarnessReported, None, "none")
+                } else if !disk_hashes.is_empty() {
+                    if let Some(ref claim) = claimed_sha {
+                        if disk_hashes.iter().any(|(_, d)| d == claim) {
+                            (EvidenceClass::ArtifactCorrelated, Some(claim.clone()), "verified_on_disk")
+                        } else {
+                            artifact_warnings.push(
+                                "Claimed artifact_sha256 did not match on-disk workspace artifact digest; downgraded to harness_reported.".into(),
+                            );
+                            (EvidenceClass::HarnessReported, None, "sha256_mismatch")
+                        }
+                    } else {
+                        (
+                            EvidenceClass::ArtifactCorrelated,
+                            Some(disk_hashes[0].1.clone()),
+                            "verified_on_disk",
+                        )
+                    }
+                } else if security_rejected {
+                    (
+                        EvidenceClass::HarnessReported,
+                        None,
+                        "rejected_secret_or_outside_workspace",
+                    )
+                } else if let Some(ref claim) = claimed_sha {
+                    if claim.len() == 64 && claim.chars().all(|c| c.is_ascii_hexdigit()) {
+                        artifact_warnings.push(
+                            "Artifact file not found on workspace disk; recorded caller-supplied 64-hex SHA-256 as unverified_external_ref.".into(),
+                        );
+                        (EvidenceClass::ArtifactCorrelated, Some(claim.clone()), "unverified_external_ref")
+                    } else {
+                        artifact_warnings.push(
+                            "Artifact not found on disk and artifact_sha256 is not a valid 64-hex SHA-256; recorded as harness_reported.".into(),
+                        );
+                        (EvidenceClass::HarnessReported, None, "unverified_external_ref")
+                    }
                 } else {
-                    EvidenceClass::HarnessReported
+                    artifact_warnings.push(
+                        "Artifact path not found on local disk and no SHA-256 provided; recorded as harness_reported.".into(),
+                    );
+                    (EvidenceClass::HarnessReported, None, "unverified_external_ref")
                 };
 
                 let record = VerificationRecord {
@@ -1173,7 +1287,7 @@ impl VerpraxMcpServer {
                     command_or_scenario: args.command_or_scenario.clone(),
                     working_directory: Some(profile.root_path.clone()),
                     test_framework: args.test_framework,
-                    status: args.status.clone(),
+                    status: normalized_status.clone(),
                     exit_code: args.exit_code,
                     duration_ms: args.duration_ms.unwrap_or(0).max(0),
                     git_branch: profile.git_branch.clone(),
@@ -1182,24 +1296,24 @@ impl VerpraxMcpServer {
                     redacted_output: clean_output,
                     affected_files: args.affected_files.unwrap_or_else(|| profile.changed_files.clone()),
                     artifact_refs: artifacts,
-                    artifact_sha256: args.artifact_sha256,
+                    artifact_sha256: verified_sha256.clone(),
                     evidence_class,
                     recorded_at: Utc::now(),
                 };
 
                 match self.db.record_verification_result(&record).await {
                     Ok(record_id) => {
-                        if args.status.eq_ignore_ascii_case("failed") {
-                            let mem_id = format!(
-                                "mem-fail-{}",
-                                &hex::encode(Sha256::digest(
-                                    format!("{ws_id}:{}", args.command_or_scenario).as_bytes()
-                                ))[..10]
-                            );
+                        let cmd_hash = hex::encode(Sha256::digest(
+                            format!("{ws_id}:{}", args.command_or_scenario).as_bytes(),
+                        ));
+                        let fail_mem_id = format!("mem-fail-{}", &cmd_hash[..10]);
+                        let fix_mem_id = format!("mem-fix-{}", &cmd_hash[..10]);
+
+                        if normalized_status == "failed" {
                             let _ = self
                                 .db
                                 .upsert_behaviour_memory(&BehaviourMemoryEntry {
-                                    id: mem_id,
+                                    id: fail_mem_id,
                                     workspace_id: ws_id.clone(),
                                     kind: "failure_pattern".into(),
                                     title: format!("Verification failed: {}", args.command_or_scenario),
@@ -1211,7 +1325,43 @@ impl VerpraxMcpServer {
                                     updated_at: Utc::now(),
                                 })
                                 .await;
+                        } else if normalized_status == "passed" {
+                            let _ = self
+                                .db
+                                .upsert_behaviour_memory(&BehaviourMemoryEntry {
+                                    id: fail_mem_id,
+                                    workspace_id: ws_id.clone(),
+                                    kind: "resolved_failure".into(),
+                                    title: format!("Resolved failure: {}", args.command_or_scenario),
+                                    summary: format!("Later verified passing in {record_id}: {clean_summary}"),
+                                    evidence_class,
+                                    evidence_refs: vec![record_id.clone()],
+                                    confidence: "medium".into(),
+                                    stale: true,
+                                    updated_at: Utc::now(),
+                                })
+                                .await;
+                            let _ = self
+                                .db
+                                .upsert_behaviour_memory(&BehaviourMemoryEntry {
+                                    id: fix_mem_id,
+                                    workspace_id: ws_id.clone(),
+                                    kind: "verified_fix".into(),
+                                    title: format!("Verified passing: {}", args.command_or_scenario),
+                                    summary: clean_summary,
+                                    evidence_class,
+                                    evidence_refs: vec![record_id.clone()],
+                                    confidence: if evidence_class.is_independently_verified() {
+                                        "high".into()
+                                    } else {
+                                        "medium".into()
+                                    },
+                                    stale: false,
+                                    updated_at: Utc::now(),
+                                })
+                                .await;
                         }
+
                         let _ = self
                             .db
                             .record_audit(
@@ -1219,9 +1369,10 @@ impl VerpraxMcpServer {
                                 "mcp-harness",
                                 "verification:record",
                                 &record_id,
-                                &args.status,
+                                &normalized_status,
                                 &serde_json::json!({
                                     "evidence_class": evidence_class.as_str(),
+                                    "artifact_verification_status": artifact_verification_status,
                                     "redacted_fields_count": redacted_fields.len()
                                 }),
                             )
@@ -1232,8 +1383,11 @@ impl VerpraxMcpServer {
                             "verification_id": record_id,
                             "evidence_class": evidence_class.as_str(),
                             "independently_verified": evidence_class.is_independently_verified(),
+                            "artifact_verification_status": artifact_verification_status,
+                            "verified_artifact_sha256": verified_sha256,
+                            "artifact_warnings": artifact_warnings,
                             "redacted_fields": redacted_fields,
-                            "next_recommended_action": if args.status == "failed" {
+                            "next_recommended_action": if normalized_status == "failed" {
                                 "verprax_investigate_failure"
                             } else {
                                 "verprax_get_completion_evidence"
@@ -1247,7 +1401,7 @@ impl VerpraxMcpServer {
         }
     }
 
-    #[tool(description = "Summarize completion evidence before finishing a task, separating independently corroborated evidence (runtime_observed/artifact_correlated) from harness_reported runs and unverified gaps.")]
+    #[tool(description = "Summarize completion evidence before finishing a task, separating independently corroborated evidence (runtime_observed/artifact_correlated) from harness_reported runs, stale commits, and uncovered changed files.")]
     async fn verprax_get_completion_evidence(&self) -> CallToolResult {
         match self.resolve_active_profile().await {
             Ok((ws_id, profile)) => {
@@ -1255,13 +1409,35 @@ impl VerpraxMcpServer {
                 let contracts = self.db.list_contracts(&ws_id).await.unwrap_or_default();
                 let events = self.db.count_workspace_events(&ws_id).await.unwrap_or(0);
 
-                let corroborated_passed: Vec<_> = verifications
+                let mut current_commit_passed: Vec<&VerificationRecord> = Vec::new();
+                let mut stale_commit_verifications: Vec<&VerificationRecord> = Vec::new();
+                for v in verifications.iter().filter(|v| v.status == "passed") {
+                    match (&profile.git_commit, &v.git_commit) {
+                        (Some(cur), Some(rec)) if cur != rec => stale_commit_verifications.push(v),
+                        _ => current_commit_passed.push(v),
+                    }
+                }
+
+                let covered_files: HashSet<String> = current_commit_passed
                     .iter()
-                    .filter(|v| v.status == "passed" && v.evidence_class.is_independently_verified())
+                    .flat_map(|v| v.affected_files.iter().map(|f| f.replace('\\', "/")))
                     .collect();
-                let harness_reported_passed: Vec<_> = verifications
+                let uncovered_changed_files: Vec<String> = profile
+                    .changed_files
                     .iter()
-                    .filter(|v| v.status == "passed" && v.evidence_class == EvidenceClass::HarnessReported)
+                    .filter(|f| !covered_files.contains(&f.replace('\\', "/")))
+                    .cloned()
+                    .collect();
+
+                let corroborated_passed: Vec<_> = current_commit_passed
+                    .iter()
+                    .copied()
+                    .filter(|v| v.evidence_class.is_independently_verified())
+                    .collect();
+                let harness_reported_passed: Vec<_> = current_commit_passed
+                    .iter()
+                    .copied()
+                    .filter(|v| v.evidence_class == EvidenceClass::HarnessReported)
                     .collect();
                 let failed: Vec<_> = verifications.iter().filter(|v| v.status == "failed").collect();
                 let unverified_contracts: Vec<_> = contracts
@@ -1270,6 +1446,34 @@ impl VerpraxMcpServer {
                     .map(|c| c.contract_key.clone())
                     .collect();
 
+                let coverage_complete = failed.is_empty()
+                    && !current_commit_passed.is_empty()
+                    && uncovered_changed_files.is_empty();
+                let next_action = if !failed.is_empty() {
+                    "verprax_investigate_failure"
+                } else if !coverage_complete {
+                    "verprax_get_verification_plan"
+                } else {
+                    "ready_to_report_evidence"
+                };
+
+                let mut limitations: Vec<String> = Vec::new();
+                if corroborated_passed.is_empty() && events == 0 {
+                    limitations.push("Passing checks are currently harness_reported only; attach workspace artifact files or runtime OTLP traces for independent corroboration.".into());
+                }
+                if !stale_commit_verifications.is_empty() {
+                    limitations.push(format!(
+                        "{} passing verification(s) belong to older git commits and should be re-run on current HEAD.",
+                        stale_commit_verifications.len()
+                    ));
+                }
+                if !uncovered_changed_files.is_empty() {
+                    limitations.push(format!(
+                        "{} active changed file(s) are not covered by any passing verification on the current commit.",
+                        uncovered_changed_files.len()
+                    ));
+                }
+
                 json_ok(serde_json::json!({
                     "status": "success",
                     "workspace": {
@@ -1277,20 +1481,23 @@ impl VerpraxMcpServer {
                         "id": ws_id,
                         "slug": profile.workspace_slug,
                         "git_branch": profile.git_branch,
-                        "git_commit": profile.git_commit
+                        "git_commit": profile.git_commit,
+                        "changed_files": profile.changed_files
                     },
                     "provenance": {
                         "runtime_observed_spans": events,
                         "artifact_correlated_passed": corroborated_passed,
                         "harness_reported_passed": harness_reported_passed,
+                        "stale_commit_verifications": stale_commit_verifications,
                         "failing_verifications": failed,
                         "unverified_declared_contracts": unverified_contracts
                     },
-                    "has_passing_verification": (!corroborated_passed.is_empty() || !harness_reported_passed.is_empty()) && failed.is_empty(),
+                    "uncovered_changed_files": uncovered_changed_files,
+                    "coverage_complete": coverage_complete,
+                    "has_passing_verification": !current_commit_passed.is_empty() && failed.is_empty(),
                     "independently_corroborated": (!corroborated_passed.is_empty() || events > 0) && failed.is_empty(),
-                    "limitations": if corroborated_passed.is_empty() && events == 0 {
-                        vec!["Passing checks are currently harness_reported only; attach artifact SHA-256 digests or runtime OTLP traces for independent corroboration."]
-                    } else { vec![] }
+                    "limitations": limitations,
+                    "next_recommended_action": next_action
                 }))
             }
             Err(err) => json_err(serde_json::json!({ "status": "error", "message": err })),

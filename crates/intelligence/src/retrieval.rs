@@ -1,8 +1,15 @@
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 use verprax_domain::{
     BehaviourMemoryEntry, CanonicalEvent, DiscoveredWorkflow, EvidenceClass, VerificationRecord,
 };
+
+const QUERY_STOP_WORDS: &[&str] = &[
+    "the", "and", "for", "with", "why", "how", "what", "when", "where", "this", "that", "from",
+    "into", "have", "does", "not", "are", "was", "were", "bug", "issue", "fix", "error", "fail",
+    "failed", "failing", "check", "test", "code", "file",
+];
 
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 pub struct RankedIntelligenceItem {
@@ -30,6 +37,53 @@ pub struct PreparedScenarioExecution {
     pub harness_instructions: String,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+pub struct ChangeRiskAssessment {
+    pub risk_level: String,
+    pub risk_score: u32,
+    pub risk_factors: Vec<String>,
+    pub blast_radius_files: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+pub struct RootCauseHypothesis {
+    pub candidate_file: String,
+    pub confidence: String,
+    pub score: usize,
+    pub evidence_class: EvidenceClass,
+    pub reasons: Vec<String>,
+    pub line_hints: Vec<usize>,
+}
+
+/// Splits natural-language queries and camelCase/snake_case identifiers into clean search tokens.
+pub fn tokenize_query(query: Option<&str>) -> Vec<String> {
+    let raw = query.unwrap_or("");
+    let mut expanded = String::with_capacity(raw.len() + 16);
+    let chars: Vec<char> = raw.chars().collect();
+    for (idx, &ch) in chars.iter().enumerate() {
+        if ch.is_ascii_uppercase() && idx > 0 && chars[idx - 1].is_ascii_lowercase() {
+            expanded.push(' ');
+        }
+        expanded.push(ch.to_ascii_lowercase());
+    }
+    let mut tokens: Vec<String> = expanded
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .filter(|t| t.len() >= 2 && !QUERY_STOP_WORDS.contains(t))
+        .map(String::from)
+        .collect();
+    tokens.sort();
+    tokens.dedup();
+    tokens
+}
+
+fn score_tokens(tokens: &[String], text: &str) -> usize {
+    if tokens.is_empty() {
+        return 1;
+    }
+    let lower = text.to_ascii_lowercase();
+    tokens.iter().filter(|t| lower.contains(t.as_str())).count()
+}
+
 /// Real token-relevance retrieval across workflows, behaviour memory, contracts, failures, and workspace files.
 /// Strictly honors `limit` and never fabricates matches.
 #[allow(clippy::too_many_arguments)]
@@ -38,32 +92,17 @@ pub fn query_project_intelligence(
     limit: usize,
     workflows: &[DiscoveredWorkflow],
     memory: &[BehaviourMemoryEntry],
-    contracts: &[(String, String, bool, bool)], // (key, name, schema_valid, runtime_verified)
+    contracts: &[(String, String, bool, bool)],
     verifications: &[VerificationRecord],
     matching_files: &[String],
 ) -> Vec<RankedIntelligenceItem> {
     let max_items = limit.clamp(1, 50);
-    let tokens: Vec<String> = query
-        .unwrap_or("")
-        .to_ascii_lowercase()
-        .split(|c: char| !c.is_ascii_alphanumeric() && c != '_' && c != '-')
-        .filter(|t| t.len() >= 2)
-        .map(String::from)
-        .collect();
-
-    let score_text = |text: &str| -> usize {
-        if tokens.is_empty() {
-            return 1;
-        }
-        let lower = text.to_ascii_lowercase();
-        tokens.iter().filter(|t| lower.contains(t.as_str())).count()
-    };
-
+    let tokens = tokenize_query(query);
     let mut ranked: Vec<RankedIntelligenceItem> = Vec::new();
 
     for wf in workflows {
         let haystack = format!("{} {} {}", wf.name, wf.services.join(" "), wf.steps.join(" "));
-        let score = score_text(&haystack);
+        let score = score_tokens(&tokens, &haystack);
         if score > 0 {
             ranked.push(RankedIntelligenceItem {
                 kind: "workflow".into(),
@@ -76,7 +115,7 @@ pub fn query_project_intelligence(
                     wf.p95_duration_ms,
                     wf.steps.join(" -> ")
                 ),
-                score: score + 3,
+                score: score * 2 + 3,
                 evidence_class: wf.evidence_class,
                 evidence_refs: wf.sample_trace_ids.clone(),
             });
@@ -85,14 +124,14 @@ pub fn query_project_intelligence(
 
     for mem in memory {
         let haystack = format!("{} {} {}", mem.kind, mem.title, mem.summary);
-        let score = score_text(&haystack);
+        let score = score_tokens(&tokens, &haystack);
         if score > 0 {
             ranked.push(RankedIntelligenceItem {
                 kind: format!("memory:{}", mem.kind),
                 id: mem.id.clone(),
                 title: mem.title.clone(),
                 summary: mem.summary.clone(),
-                score: score + if mem.stale { 0 } else { 2 },
+                score: score * 2 + if mem.stale { 0 } else { 2 },
                 evidence_class: mem.evidence_class,
                 evidence_refs: mem.evidence_refs.clone(),
             });
@@ -101,7 +140,7 @@ pub fn query_project_intelligence(
 
     for (key, name, schema_valid, runtime_verified) in contracts {
         let haystack = format!("{key} {name}");
-        let score = score_text(&haystack);
+        let score = score_tokens(&tokens, &haystack);
         if score > 0 {
             ranked.push(RankedIntelligenceItem {
                 kind: "reality_contract".into(),
@@ -110,7 +149,7 @@ pub fn query_project_intelligence(
                 summary: format!(
                     "schema_valid={schema_valid}, runtime_verified={runtime_verified}"
                 ),
-                score: score + 2,
+                score: score * 2 + 2,
                 evidence_class: if *runtime_verified {
                     EvidenceClass::RuntimeObserved
                 } else {
@@ -129,14 +168,14 @@ pub fn query_project_intelligence(
             ver.summary,
             ver.affected_files.join(" ")
         );
-        let score = score_text(&haystack);
+        let score = score_tokens(&tokens, &haystack);
         if score > 0 {
             ranked.push(RankedIntelligenceItem {
                 kind: "verification_result".into(),
                 id: ver.id.clone(),
                 title: format!("{} ({})", ver.command_or_scenario, ver.status),
                 summary: ver.summary.clone(),
-                score: score + if ver.status == "failed" { 3 } else { 1 },
+                score: score * 2 + if ver.status == "failed" { 3 } else { 1 },
                 evidence_class: ver.evidence_class,
                 evidence_refs: if ver.artifact_refs.is_empty() {
                     vec![ver.id.clone()]
@@ -148,7 +187,7 @@ pub fn query_project_intelligence(
     }
 
     for file in matching_files {
-        let score = score_text(file);
+        let score = score_tokens(&tokens, file);
         if score > 0 {
             ranked.push(RankedIntelligenceItem {
                 kind: "workspace_file".into(),
@@ -167,6 +206,145 @@ pub fn query_project_intelligence(
     ranked
 }
 
+/// Computes an evidence-backed risk classification for active or proposed code changes.
+pub fn compute_change_risk(
+    changed_files: &[String],
+    blast_radius_files: &[String],
+    affected_workflows_count: usize,
+    historical_failures_count: usize,
+    unverified_contracts_count: usize,
+) -> ChangeRiskAssessment {
+    let mut score: u32 = 0;
+    let mut factors: Vec<String> = Vec::new();
+
+    let high_risk_keywords = [
+        "auth", "security", "crypto", "token", "migration", "schema", "database", "db", "sql",
+        "payment", "billing", "order", "executor", "mcp",
+    ];
+    let sensitive_hits: Vec<String> = changed_files
+        .iter()
+        .filter(|f| {
+            let l = f.to_ascii_lowercase();
+            high_risk_keywords.iter().any(|k| l.contains(k))
+        })
+        .cloned()
+        .collect();
+    if !sensitive_hits.is_empty() {
+        score += 30;
+        factors.push(format!(
+            "Touches sensitive subsystem files ({})",
+            sensitive_hits.iter().take(4).cloned().collect::<Vec<_>>().join(", ")
+        ));
+    }
+
+    if !blast_radius_files.is_empty() {
+        score += (blast_radius_files.len() as u32 * 5).min(25);
+        factors.push(format!(
+            "{} downstream file(s) statically import modified module(s)",
+            blast_radius_files.len()
+        ));
+    }
+    if affected_workflows_count > 0 {
+        score += (affected_workflows_count as u32 * 8).min(20);
+        factors.push(format!(
+            "Impacts {affected_workflows_count} observed runtime workflow(s)"
+        ));
+    }
+    if historical_failures_count > 0 {
+        score += 20;
+        factors.push(format!(
+            "{historical_failures_count} historical failure pattern(s) overlap modified area"
+        ));
+    }
+    if unverified_contracts_count > 0 {
+        score += 10;
+        factors.push(format!(
+            "{unverified_contracts_count} Reality Contract(s) remain unverified against runtime"
+        ));
+    }
+
+    let risk_level = match score {
+        0..=19 => "low",
+        20..=44 => "medium",
+        45..=69 => "high",
+        _ => "critical",
+    };
+
+    ChangeRiskAssessment {
+        risk_level: risk_level.into(),
+        risk_score: score.min(100),
+        risk_factors: factors,
+        blast_radius_files: blast_radius_files.to_vec(),
+    }
+}
+
+/// Ranks candidate root-cause files by combining content hits, failed verification files,
+/// active git changes, and runtime error correlations.
+pub fn rank_root_cause_hypotheses(
+    code_hits: &[(String, usize, usize)], // (path, line, score)
+    failed_verifications: &[&VerificationRecord],
+    changed_files: &[String],
+) -> Vec<RootCauseHypothesis> {
+    let mut map: BTreeMap<String, (usize, Vec<String>, Vec<usize>, EvidenceClass)> = BTreeMap::new();
+
+    for (path, line, score) in code_hits {
+        let entry = map
+            .entry(path.clone())
+            .or_insert_with(|| (0, Vec::new(), Vec::new(), EvidenceClass::Inferred));
+        entry.0 += *score;
+        entry.2.push(*line);
+        entry.1.push(format!("Source/symbol match at line {line}"));
+    }
+
+    for ver in failed_verifications {
+        for f in &ver.affected_files {
+            let entry = map
+                .entry(f.clone())
+                .or_insert_with(|| (0, Vec::new(), Vec::new(), ver.evidence_class));
+            entry.0 += 6;
+            entry.3 = ver.evidence_class;
+            entry.1.push(format!(
+                "Implicated in failed verification '{}' ({})",
+                ver.command_or_scenario,
+                ver.evidence_class.as_str()
+            ));
+        }
+    }
+
+    for f in changed_files {
+        if let Some(entry) = map.get_mut(f) {
+            entry.0 += 4;
+            entry.1.push("Recently modified in active git working tree".into());
+        }
+    }
+
+    let mut out: Vec<RootCauseHypothesis> = map
+        .into_iter()
+        .map(|(candidate_file, (score, reasons, mut line_hints, evidence_class))| {
+            line_hints.sort_unstable();
+            line_hints.dedup();
+            let confidence = if score >= 12 {
+                "high"
+            } else if score >= 6 {
+                "medium"
+            } else {
+                "low"
+            };
+            RootCauseHypothesis {
+                candidate_file,
+                confidence: confidence.into(),
+                score,
+                evidence_class,
+                reasons,
+                line_hints,
+            }
+        })
+        .collect();
+    out.sort_by(|a, b| b.score.cmp(&a.score).then_with(|| a.candidate_file.cmp(&b.candidate_file)));
+    out.truncate(8);
+    out
+}
+
 /// Prepares a structured scenario for native AI harness execution WITHOUT executing it
 /// and WITHOUT trusting an AI-supplied `approved` boolean as human authorization.
 #[allow(clippy::too_many_arguments)]
@@ -181,7 +359,7 @@ pub fn prepare_scenario_for_harness(
     recommended_test_commands: &[String],
 ) -> PreparedScenarioExecution {
     let env_lower = target_environment.trim().to_ascii_lowercase();
-    if env_lower == "production" || env_lower == "prod" {
+    if env_lower == "production" || env_lower == "prod" || env_lower.contains("prod") {
         return PreparedScenarioExecution {
             status: "blocked_production_readonly".into(),
             scenario_id: scenario_id.to_string(),
@@ -226,36 +404,42 @@ pub fn prepare_scenario_for_harness(
     }
 }
 
-/// Correlates runtime error spans and failed verifications matching a bug query.
+/// Correlates runtime error spans and failed verifications matching multi-token bug queries.
 pub fn correlate_failure_evidence<'a>(
     query: &str,
     events: &'a [CanonicalEvent],
     verifications: &'a [VerificationRecord],
 ) -> (Vec<&'a CanonicalEvent>, Vec<&'a VerificationRecord>) {
-    let needle = query.trim().to_ascii_lowercase();
-    let error_events: Vec<&CanonicalEvent> = events
+    let tokens = tokenize_query(Some(query));
+    let mut scored_events: Vec<(usize, &'a CanonicalEvent)> = events
         .iter()
         .filter(|e| e.status != verprax_domain::EventStatus::Success)
-        .filter(|e| {
-            needle.is_empty()
-                || e.service_name.to_ascii_lowercase().contains(&needle)
-                || e.operation_name.to_ascii_lowercase().contains(&needle)
-                || e.trace_id.to_ascii_lowercase().contains(&needle)
+        .filter_map(|e| {
+            let hay = format!("{} {} {}", e.service_name, e.operation_name, e.trace_id);
+            let s = score_tokens(&tokens, &hay);
+            if s > 0 { Some((s, e)) } else { None }
         })
-        .take(15)
         .collect();
+    scored_events.sort_by(|a, b| b.0.cmp(&a.0));
+    let error_events = scored_events.into_iter().take(15).map(|(_, e)| e).collect();
 
-    let failed_verifications: Vec<&VerificationRecord> = verifications
+    let mut scored_vers: Vec<(usize, &'a VerificationRecord)> = verifications
         .iter()
         .filter(|v| v.status == "failed")
-        .filter(|v| {
-            needle.is_empty()
-                || v.command_or_scenario.to_ascii_lowercase().contains(&needle)
-                || v.summary.to_ascii_lowercase().contains(&needle)
-                || v.redacted_output.to_ascii_lowercase().contains(&needle)
+        .filter_map(|v| {
+            let hay = format!(
+                "{} {} {} {}",
+                v.command_or_scenario,
+                v.summary,
+                v.redacted_output,
+                v.affected_files.join(" ")
+            );
+            let s = score_tokens(&tokens, &hay);
+            if s > 0 { Some((s, v)) } else { None }
         })
-        .take(10)
         .collect();
+    scored_vers.sort_by(|a, b| b.0.cmp(&a.0));
+    let failed_verifications = scored_vers.into_iter().take(10).map(|(_, v)| v).collect();
 
     (error_events, failed_verifications)
 }

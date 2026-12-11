@@ -62,7 +62,7 @@ export type EvidenceClassName =
 export interface VerificationResultRecord {
   id: string;
   projectId: string;
-  source: 'harness_test' | 'scenario_adapter' | 'contract_check';
+  source: 'harness_test' | 'artifact_corroborated' | 'scenario_adapter' | 'contract_check';
   commandOrScenario: string;
   status: 'passed' | 'failed' | 'blocked' | 'inconclusive';
   exitCode: number | null;
@@ -81,7 +81,14 @@ export interface VerificationResultRecord {
 export interface BehaviourMemoryRecord {
   id: string;
   projectId: string;
-  kind: 'workflow' | 'failure_pattern' | 'edge_case' | 'regression' | 'dependency';
+  kind:
+    | 'workflow'
+    | 'failure_pattern'
+    | 'resolved_failure'
+    | 'verified_fix'
+    | 'edge_case'
+    | 'regression'
+    | 'dependency';
   title: string;
   summary: string;
   evidenceClass: EvidenceClassName;
@@ -946,6 +953,7 @@ export class VerpraxDatabase {
           evidence_refs_json, confidence, stale, updated_at
         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         ON CONFLICT(id) DO UPDATE SET
+          kind = excluded.kind,
           title = excluded.title,
           summary = excluded.summary,
           evidence_class = excluded.evidence_class,

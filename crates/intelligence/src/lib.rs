@@ -8,8 +8,9 @@ pub use comparison::{assess_change_impact, compare_behaviour};
 pub use contracts::{parse_and_validate_contract, ContractDocument, ContractValidationReport};
 pub use discovery::{build_behaviour_graph, discover_workflows};
 pub use retrieval::{
-    correlate_failure_evidence, prepare_scenario_for_harness, query_project_intelligence,
-    PreparedScenarioExecution, RankedIntelligenceItem,
+    compute_change_risk, correlate_failure_evidence, prepare_scenario_for_harness,
+    query_project_intelligence, rank_root_cause_hypotheses, tokenize_query, ChangeRiskAssessment,
+    PreparedScenarioExecution, RankedIntelligenceItem, RootCauseHypothesis,
 };
 pub use scenarios::{generate_deterministic_scenarios, ScenarioCategory, ScenarioDefinition};
 
@@ -19,7 +20,7 @@ mod tests {
     use chrono::Utc;
     use verprax_domain::{
         BehaviourMemoryEntry, DiscoveredWorkflow, EnvironmentId, EvidenceClass, ProjectId,
-        WorkflowId,
+        VerificationRecord, WorkflowId,
     };
 
     #[test]
@@ -78,5 +79,50 @@ mod tests {
         );
         assert_eq!(prep.status, "blocked_production_readonly");
         assert_eq!(prep.execution_mode, "blocked");
+    }
+
+    #[test]
+    fn change_risk_and_root_cause_hypotheses_score_evidence() {
+        let risk = compute_change_risk(
+            &["src/auth/token_validator.rs".into()],
+            &["src/api/middleware.rs".into(), "src/api/routes.rs".into()],
+            2,
+            1,
+            1,
+        );
+        assert!(risk.risk_score >= 70);
+        assert_eq!(risk.risk_level, "critical");
+        assert!(!risk.risk_factors.is_empty());
+
+        let failed = VerificationRecord {
+            id: "ver-1".into(),
+            workspace_id: "ws-1".into(),
+            source: "harness_test".into(),
+            command_or_scenario: "cargo test -p auth".into(),
+            working_directory: None,
+            test_framework: Some("cargo-test".into()),
+            status: "failed".into(),
+            exit_code: Some(101),
+            duration_ms: 420,
+            git_branch: Some("main".into()),
+            git_commit: Some("abc1234".into()),
+            summary: "Token expiry validation failed".into(),
+            redacted_output: String::new(),
+            affected_files: vec!["src/auth/token_validator.rs".into()],
+            artifact_refs: vec![],
+            artifact_sha256: None,
+            evidence_class: EvidenceClass::HarnessReported,
+            recorded_at: Utc::now(),
+        };
+
+        let hypotheses = rank_root_cause_hypotheses(
+            &[("src/auth/token_validator.rs".into(), 42, 8)],
+            &[&failed],
+            &["src/auth/token_validator.rs".into()],
+        );
+        assert_eq!(hypotheses.len(), 1);
+        assert_eq!(hypotheses[0].candidate_file, "src/auth/token_validator.rs");
+        assert_eq!(hypotheses[0].confidence, "high");
+        assert_eq!(hypotheses[0].line_hints, vec![42]);
     }
 }

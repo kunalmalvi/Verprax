@@ -293,6 +293,52 @@ pub fn profile_workspace(
     })
 }
 
+/// A bounded, non-secret source line hit returned by workspace symbol/content search.
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+pub struct CodeSnippetHit {
+    pub path: String,
+    pub line: usize,
+    pub snippet: String,
+    pub score: usize,
+}
+
+const STOP_WORDS: &[&str] = &[
+    "the", "and", "for", "with", "why", "how", "what", "when", "where", "this", "that", "from",
+    "into", "have", "does", "not", "are", "was", "were", "bug", "issue", "fix", "error", "fail",
+    "failed", "failing", "check", "test", "code", "file", "function",
+];
+
+/// Splits natural-language queries and identifiers (camelCase, snake_case, kebab-case, paths)
+/// into normalized, stop-word-filtered search tokens.
+pub fn smart_tokenize(input: &str) -> Vec<String> {
+    let mut expanded = String::with_capacity(input.len() + 16);
+    let chars: Vec<char> = input.chars().collect();
+    for (idx, &ch) in chars.iter().enumerate() {
+        if ch.is_ascii_uppercase()
+            && idx > 0
+            && chars[idx - 1].is_ascii_lowercase()
+        {
+            expanded.push(' ');
+        }
+        expanded.push(ch.to_ascii_lowercase());
+    }
+    let mut tokens: Vec<String> = expanded
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .filter(|t| t.len() >= 2 && !STOP_WORDS.contains(t))
+        .map(String::from)
+        .collect();
+    tokens.sort();
+    tokens.dedup();
+    tokens
+}
+
+fn is_searchable_source_file(path: &Path) -> bool {
+    matches!(
+        path.extension().and_then(|e| e.to_str()).unwrap_or(""),
+        "rs" | "ts" | "tsx" | "js" | "jsx" | "py" | "go" | "java" | "kt" | "sql" | "yaml" | "yml" | "toml" | "json" | "md"
+    )
+}
+
 /// Bounded, non-secret file discovery matching query tokens inside the authorized workspace root.
 pub fn find_relevant_workspace_files(
     workspace_root: &Path,
@@ -301,19 +347,14 @@ pub fn find_relevant_workspace_files(
 ) -> Vec<String> {
     let canonical = canonical_or_self(workspace_root);
     let max_items = limit.clamp(1, 50);
-    let tokens: Vec<String> = query
-        .to_ascii_lowercase()
-        .split(|c: char| !c.is_ascii_alphanumeric() && c != '_' && c != '-')
-        .filter(|t| t.len() >= 2)
-        .map(String::from)
-        .collect();
+    let tokens = smart_tokenize(query);
 
     let mut matches: Vec<(usize, String)> = Vec::new();
     let mut stack: Vec<(PathBuf, usize)> = vec![(canonical.clone(), 0)];
     let mut visited = 0usize;
 
     while let Some((dir, depth)) = stack.pop() {
-        if depth > 4 || visited > 600 {
+        if depth > 5 || visited > 800 {
             continue;
         }
         let Ok(entries) = fs::read_dir(&dir) else {
@@ -321,11 +362,10 @@ pub fn find_relevant_workspace_files(
         };
         for entry in entries.flatten() {
             visited += 1;
-            if visited > 600 {
+            if visited > 800 {
                 break;
             }
             let path = entry.path();
-            // Do not follow symlinks during bounded traversal
             if entry.file_type().map(|t| t.is_symlink()).unwrap_or(true) {
                 continue;
             }
@@ -345,7 +385,10 @@ pub fn find_relevant_workspace_files(
                 if tokens.is_empty() {
                     matches.push((1, rel_str));
                 } else {
-                    let score = tokens.iter().filter(|t| lower.contains(t.as_str())).count();
+                    let score = tokens
+                        .iter()
+                        .filter(|t| lower.contains(t.as_str()))
+                        .count();
                     if score > 0 {
                         matches.push((score, rel_str));
                     }
@@ -356,6 +399,282 @@ pub fn find_relevant_workspace_files(
 
     matches.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
     matches.into_iter().take(max_items).map(|(_, p)| p).collect()
+}
+
+/// Bounded, non-secret symbol & content line search across source files (max 250 files, <=128 KiB each).
+pub fn search_workspace_symbols_and_content(
+    workspace_root: &Path,
+    query: &str,
+    limit: usize,
+) -> Vec<CodeSnippetHit> {
+    let tokens = smart_tokenize(query);
+    if tokens.is_empty() {
+        return vec![];
+    }
+    let canonical = canonical_or_self(workspace_root);
+    let max_hits = limit.clamp(1, 30);
+    let mut hits: Vec<CodeSnippetHit> = Vec::new();
+    let mut stack: Vec<(PathBuf, usize)> = vec![(canonical.clone(), 0)];
+    let mut files_scanned = 0usize;
+
+    while let Some((dir, depth)) = stack.pop() {
+        if depth > 5 || files_scanned >= 250 {
+            continue;
+        }
+        let Ok(entries) = fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            if files_scanned >= 250 {
+                break;
+            }
+            let path = entry.path();
+            if entry.file_type().map(|t| t.is_symlink()).unwrap_or(true) {
+                continue;
+            }
+            let fname = entry.file_name().to_string_lossy().to_string();
+            if path.is_dir() {
+                if !IGNORED_DIRS.iter().any(|d| d.eq_ignore_ascii_case(&fname)) {
+                    stack.push((path, depth + 1));
+                }
+                continue;
+            }
+            if is_secret_file_path(&path) || !is_searchable_source_file(&path) {
+                continue;
+            }
+            let Ok(meta) = entry.metadata() else { continue };
+            if meta.len() > 131_072 {
+                continue;
+            }
+            files_scanned += 1;
+            let Ok(content) = fs::read_to_string(&path) else {
+                continue;
+            };
+            let rel = path
+                .strip_prefix(&canonical)
+                .map(|p| p.to_string_lossy().to_string())
+                .unwrap_or_default();
+            let rel_lower = rel.to_ascii_lowercase();
+            let path_bonus = tokens
+                .iter()
+                .filter(|t| rel_lower.contains(t.as_str()))
+                .count()
+                * 2;
+
+            let mut best_for_file: Option<CodeSnippetHit> = None;
+            for (idx, line) in content.lines().enumerate() {
+                let lower = line.to_ascii_lowercase();
+                let line_hits = tokens.iter().filter(|t| lower.contains(t.as_str())).count();
+                if line_hits == 0 {
+                    continue;
+                }
+                let symbol_bonus = if lower.contains("fn ")
+                    || lower.contains("struct ")
+                    || lower.contains("function ")
+                    || lower.contains("export ")
+                    || lower.contains("class ")
+                    || lower.contains("def ")
+                {
+                    2
+                } else {
+                    0
+                };
+                let score = line_hits * 3 + path_bonus + symbol_bonus;
+                let replace = best_for_file
+                    .as_ref()
+                    .map(|b| score > b.score)
+                    .unwrap_or(true);
+                if replace {
+                    best_for_file = Some(CodeSnippetHit {
+                        path: rel.clone(),
+                        line: idx + 1,
+                        snippet: line.trim().chars().take(180).collect(),
+                        score,
+                    });
+                }
+            }
+            if let Some(hit) = best_for_file {
+                hits.push(hit);
+            }
+        }
+    }
+
+    hits.sort_by(|a, b| b.score.cmp(&a.score).then_with(|| a.path.cmp(&b.path)));
+    hits.truncate(max_hits);
+    hits
+}
+
+/// Scans bounded non-secret workspace files to find static importers/dependents of `changed_files`.
+pub fn find_reverse_importers(
+    workspace_root: &Path,
+    changed_files: &[String],
+    limit: usize,
+) -> Vec<String> {
+    if changed_files.is_empty() {
+        return vec![];
+    }
+    let stems: Vec<String> = changed_files
+        .iter()
+        .filter_map(|f| Path::new(f).file_stem().and_then(|s| s.to_str()))
+        .filter(|s| s.len() >= 3 && *s != "lib" && *s != "mod" && *s != "index" && *s != "main")
+        .map(|s| s.to_ascii_lowercase())
+        .collect();
+    if stems.is_empty() {
+        return vec![];
+    }
+
+    let canonical = canonical_or_self(workspace_root);
+    let mut importers = Vec::new();
+    let mut stack = vec![(canonical.clone(), 0usize)];
+    let mut scanned = 0usize;
+
+    while let Some((dir, depth)) = stack.pop() {
+        if depth > 5 || scanned >= 250 || importers.len() >= limit.clamp(1, 30) {
+            continue;
+        }
+        let Ok(entries) = fs::read_dir(&dir) else { continue };
+        for entry in entries.flatten() {
+            if scanned >= 250 || importers.len() >= limit.clamp(1, 30) {
+                break;
+            }
+            let path = entry.path();
+            if entry.file_type().map(|t| t.is_symlink()).unwrap_or(true) {
+                continue;
+            }
+            let fname = entry.file_name().to_string_lossy().to_string();
+            if path.is_dir() {
+                if !IGNORED_DIRS.iter().any(|d| d.eq_ignore_ascii_case(&fname)) {
+                    stack.push((path, depth + 1));
+                }
+                continue;
+            }
+            if is_secret_file_path(&path) || !is_searchable_source_file(&path) {
+                continue;
+            }
+            let rel = path
+                .strip_prefix(&canonical)
+                .map(|p| p.to_string_lossy().to_string())
+                .unwrap_or_default();
+            if changed_files.iter().any(|c| c == &rel) {
+                continue;
+            }
+            let Ok(meta) = entry.metadata() else { continue };
+            if meta.len() > 131_072 {
+                continue;
+            }
+            scanned += 1;
+            let Ok(content) = fs::read_to_string(&path) else { continue };
+            let head: String = content.lines().take(60).collect::<Vec<_>>().join("\n").to_ascii_lowercase();
+            let imports_changed = stems.iter().any(|stem| {
+                head.contains(&format!("use {stem}"))
+                    || head.contains(&format!("verprax_{stem}"))
+                    || head.contains(&format!("/{stem}'"))
+                    || head.contains(&format!("/{stem}\""))
+                    || head.contains(&format!("import {stem}"))
+                    || head.contains(&format!("from {stem}"))
+            });
+            if imports_changed {
+                importers.push(rel);
+            }
+        }
+    }
+    importers.sort();
+    importers.dedup();
+    importers
+}
+
+/// Infers targeted, fast verification commands tailored to the specific changed files before falling back
+/// to full workspace suites.
+pub fn infer_targeted_test_commands(
+    workspace_root: &Path,
+    changed_files: &[String],
+    default_commands: &[String],
+) -> Vec<String> {
+    let mut cmds: Vec<String> = Vec::new();
+    let canonical = canonical_or_self(workspace_root);
+
+    for file in changed_files {
+        let norm = file.replace('\\', "/");
+        if norm.starts_with("crates/") {
+            if let Some(crate_dir) = norm.split('/').nth(1) {
+                let pkg = format!("verprax-{crate_dir}");
+                let cmd = format!("cargo test -p {pkg}");
+                if !cmds.contains(&cmd) {
+                    cmds.push(cmd);
+                }
+            }
+        } else if norm.starts_with("apps/mcp-server/") {
+            let cmd = "cargo test -p verprax-mcp-server".to_string();
+            if !cmds.contains(&cmd) {
+                cmds.push(cmd);
+            }
+        } else if norm.starts_with("tests/fixtures/order-service/") {
+            let cmd = "cargo test -p order-service-fixture".to_string();
+            if !cmds.contains(&cmd) {
+                cmds.push(cmd);
+            }
+        } else if norm.ends_with(".ts") || norm.ends_with(".tsx") {
+            let stem = norm.trim_end_matches(".tsx").trim_end_matches(".ts");
+            let candidate = format!("{stem}.test.ts");
+            if canonical.join(&candidate).is_file() {
+                let cmd = format!("npx --yes tsx --test {candidate}");
+                if !cmds.contains(&cmd) {
+                    cmds.push(cmd);
+                }
+            } else if norm.starts_with("server/") && canonical.join("server/server.test.ts").is_file() {
+                let cmd = "npx --yes tsx --test server/server.test.ts".to_string();
+                if !cmds.contains(&cmd) {
+                    cmds.push(cmd);
+                }
+            }
+        } else if norm.ends_with(".py") {
+            if let Some(stem) = Path::new(&norm).file_stem().and_then(|s| s.to_str()) {
+                let cmd = format!("pytest -k {stem}");
+                if !cmds.contains(&cmd) {
+                    cmds.push(cmd);
+                }
+            }
+        } else if norm.ends_with(".go") {
+            if let Some(parent) = Path::new(&norm).parent().and_then(|p| p.to_str()) {
+                let cmd = if parent.is_empty() {
+                    "go test ./...".to_string()
+                } else {
+                    format!("go test ./{parent}/...")
+                };
+                if !cmds.contains(&cmd) {
+                    cmds.push(cmd);
+                }
+            }
+        }
+    }
+
+    for def in default_commands {
+        if !cmds.contains(def) {
+            cmds.push(def.clone());
+        }
+    }
+    cmds.truncate(8);
+    cmds
+}
+
+/// Safely hashes a workspace-confined non-secret verification artifact using SHA-256.
+pub fn hash_workspace_artifact(workspace_root: &Path, relative: &Path) -> Result<String, DomainError> {
+    if is_secret_file_path(relative) {
+        return Err(DomainError::Unauthorized(
+            "refusing to hash secret or credential file".into(),
+        ));
+    }
+    let confined = confine_path(workspace_root, relative)?;
+    if is_secret_file_path(&confined) {
+        return Err(DomainError::Unauthorized(
+            "refusing to hash secret or credential file".into(),
+        ));
+    }
+    let bytes = fs::read(&confined)
+        .map_err(|e| DomainError::NotFound(format!("artifact not found or unreadable: {e}")))?;
+    let mut hasher = Sha256::new();
+    hasher.update(&bytes);
+    Ok(hex::encode(hasher.finalize()))
 }
 
 /// Returns bounded `git diff --stat` summary for change-impact context (strictly read-only).
@@ -420,5 +739,25 @@ mod tests {
         assert!(read_safe_workspace_file(root.path(), Path::new(".env")).is_err());
         assert!(read_safe_workspace_file(root.path(), Path::new("../../etc/passwd")).is_err());
         assert!(read_safe_workspace_file(root.path(), Path::new(".env.example")).is_ok());
+    }
+
+    #[test]
+    fn smart_content_search_and_artifact_hashing_work_safely() {
+        let root = tempdir().unwrap();
+        fs::create_dir_all(root.path().join("src")).unwrap();
+        fs::write(
+            root.path().join("src/order_service.rs"),
+            "pub fn createOrderIdempotent(key: &str) -> bool { !key.is_empty() }\n",
+        )
+        .unwrap();
+        fs::write(root.path().join("junit.xml"), "<testsuite tests=\"1\"/>").unwrap();
+
+        let hits = search_workspace_symbols_and_content(root.path(), "why duplicate order idempotent failing", 5);
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].path, "src/order_service.rs");
+        assert_eq!(hits[0].line, 1);
+
+        let digest = hash_workspace_artifact(root.path(), Path::new("junit.xml")).unwrap();
+        assert_eq!(digest.len(), 64);
     }
 }

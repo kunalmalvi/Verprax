@@ -840,3 +840,252 @@ test('STDIO MCP transport works with zero login and delivers server instructions
     db.close();
   }
 });
+
+test('smart MCP intelligence & strict protocol properness: schema validation, blast radius/risk scoring, root-cause ranking, on-disk SHA-256 corroboration, and memory resolution', async () => {
+  const srv = await startEphemeralServer();
+  try {
+    const initRes = await fetch(`${srv.baseUrl}/mcp`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        jsonrpc: '2.0',
+        id: 1,
+        method: 'initialize',
+        params: {
+          protocolVersion: '2025-06-18',
+          capabilities: {},
+          clientInfo: { name: 'smart-harness', version: '1.0.0' },
+        },
+      }),
+    });
+    const sessionId = initRes.headers.get('mcp-session-id')!;
+    const mcpHeaders = {
+      'Content-Type': 'application/json',
+      'Mcp-Session-Id': sessionId,
+      'MCP-Protocol-Version': '2025-06-18',
+    };
+
+    // 1. Strict runtime argument validation rejects unknown properties (additionalProperties: false) & invalid enums
+    const invalidArgRes = (await (
+      await fetch(`${srv.baseUrl}/mcp`, {
+        method: 'POST',
+        headers: mcpHeaders,
+        body: JSON.stringify({
+          jsonrpc: '2.0',
+          id: 101,
+          method: 'tools/call',
+          params: {
+            name: 'verprax_record_verification_result',
+            arguments: {
+              command_or_scenario: 'npm test',
+              status: 'invalid_status',
+              summary: 'Test',
+              approved: true,
+            },
+          },
+        }),
+      })
+    ).json()) as {
+      result: {
+        isError: boolean;
+        content: Array<{ text: string }>;
+        structuredContent: { status: string; validation_errors: string[] };
+      };
+    };
+    assert.equal(invalidArgRes.result.isError, true);
+    assert.equal(invalidArgRes.result.structuredContent.status, 'invalid_arguments');
+    assert.ok(invalidArgRes.result.structuredContent.validation_errors.length >= 2);
+    assert.match(invalidArgRes.result.content[0].text, /invalid_arguments/);
+
+    // 2. Analyze change computes blast radius, risk score, and targeted test commands
+    const changeRes = (await (
+      await fetch(`${srv.baseUrl}/mcp`, {
+        method: 'POST',
+        headers: mcpHeaders,
+        body: JSON.stringify({
+          jsonrpc: '2.0',
+          id: 102,
+          method: 'tools/call',
+          params: {
+            name: 'verprax_analyze_change',
+            arguments: { changed_files: ['server/intelligence.ts'] },
+          },
+        }),
+      })
+    ).json()) as {
+      result: {
+        isError: boolean;
+        structuredContent: {
+          blast_radius_files: string[];
+          risk_assessment: { risk_level: string; risk_score: number; risk_factors: string[] };
+          recommended_test_commands: string[];
+        };
+      };
+    };
+    assert.equal(changeRes.result.isError, false);
+    assert.ok(changeRes.result.structuredContent.blast_radius_files.includes('server/mcp.ts'));
+    assert.ok(changeRes.result.structuredContent.risk_assessment.risk_score > 0);
+    assert.equal(
+      changeRes.result.structuredContent.recommended_test_commands[0],
+      'npx --yes tsx --test server/intelligence.test.ts',
+    );
+
+    // 3. Record failure, then verify root-cause hypothesis ranking & memory auto-resolution on pass
+    const failRes = (await (
+      await fetch(`${srv.baseUrl}/mcp`, {
+        method: 'POST',
+        headers: mcpHeaders,
+        body: JSON.stringify({
+          jsonrpc: '2.0',
+          id: 103,
+          method: 'tools/call',
+          params: {
+            name: 'verprax_record_verification_result',
+            arguments: {
+              command_or_scenario: 'npx --yes tsx --test server/intelligence.test.ts',
+              status: 'failed',
+              exit_code: 1,
+              summary: 'smartTokenize failed on camelCase',
+              affected_files: ['server/intelligence.ts'],
+            },
+          },
+        }),
+      })
+    ).json()) as { result: { isError: boolean } };
+    assert.equal(failRes.result.isError, false);
+
+    const invRes = (await (
+      await fetch(`${srv.baseUrl}/mcp`, {
+        method: 'POST',
+        headers: mcpHeaders,
+        body: JSON.stringify({
+          jsonrpc: '2.0',
+          id: 104,
+          method: 'tools/call',
+          params: {
+            name: 'verprax_investigate_failure',
+            arguments: { query: 'smartTokenize camelCase' },
+          },
+        }),
+      })
+    ).json()) as {
+      result: {
+        isError: boolean;
+        structuredContent: {
+          root_cause_hypotheses: {
+            untrusted_data_notice: string;
+            data: Array<{ candidate_file: string; confidence: string }>;
+          };
+          code_hits: { data: Array<{ path: string; line: number }> };
+        };
+      };
+    };
+    assert.equal(invRes.result.isError, false);
+    assert.match(invRes.result.structuredContent.root_cause_hypotheses.untrusted_data_notice, /UNTRUSTED OBSERVED DATA/);
+    assert.ok(
+      invRes.result.structuredContent.root_cause_hypotheses.data.some(
+        (h) => h.candidate_file === 'server/intelligence.ts',
+      ),
+    );
+    assert.ok(invRes.result.structuredContent.code_hits.data.length >= 1);
+
+    // 4. Real on-disk workspace artifact SHA-256 corroboration & mismatch rejection (using package.json)
+    const mismatchRes = (await (
+      await fetch(`${srv.baseUrl}/mcp`, {
+        method: 'POST',
+        headers: mcpHeaders,
+        body: JSON.stringify({
+          jsonrpc: '2.0',
+          id: 105,
+          method: 'tools/call',
+          params: {
+            name: 'verprax_record_verification_result',
+            arguments: {
+              command_or_scenario: 'npx --yes tsx --test server/intelligence.test.ts',
+              status: 'passed',
+              exit_code: 0,
+              summary: 'Passed with wrong sha256 claim',
+              affected_files: ['server/intelligence.ts'],
+              artifact_refs: ['package.json'],
+              artifact_sha256: '0'.repeat(64),
+            },
+          },
+        }),
+      })
+    ).json()) as {
+      result: {
+        isError: boolean;
+        structuredContent: {
+          evidence_class: string;
+          artifact_verification_status: string;
+        };
+      };
+    };
+    assert.equal(mismatchRes.result.isError, false);
+    assert.equal(mismatchRes.result.structuredContent.evidence_class, 'harness_reported');
+    assert.equal(mismatchRes.result.structuredContent.artifact_verification_status, 'sha256_mismatch');
+
+    const diskVerifiedRes = (await (
+      await fetch(`${srv.baseUrl}/mcp`, {
+        method: 'POST',
+        headers: mcpHeaders,
+        body: JSON.stringify({
+          jsonrpc: '2.0',
+          id: 106,
+          method: 'tools/call',
+          params: {
+            name: 'verprax_record_verification_result',
+            arguments: {
+              command_or_scenario: 'npx --yes tsx --test server/intelligence.test.ts',
+              status: 'passed',
+              exit_code: 0,
+              summary: 'Passed and corroborated on disk',
+              affected_files: ['server/intelligence.ts'],
+              artifact_refs: ['package.json'],
+            },
+          },
+        }),
+      })
+    ).json()) as {
+      result: {
+        isError: boolean;
+        structuredContent: {
+          evidence_class: string;
+          artifact_verification_status: string;
+          verified_artifact_sha256: string;
+        };
+      };
+    };
+    assert.equal(diskVerifiedRes.result.isError, false);
+    assert.equal(diskVerifiedRes.result.structuredContent.evidence_class, 'artifact_correlated');
+    assert.equal(diskVerifiedRes.result.structuredContent.artifact_verification_status, 'verified_on_disk');
+    assert.equal(diskVerifiedRes.result.structuredContent.verified_artifact_sha256.length, 64);
+
+    // 5. Verify behavioural memory auto-resolved the failure and recorded verified_fix
+    const memRes = (await (
+      await fetch(`${srv.baseUrl}/mcp`, {
+        method: 'POST',
+        headers: mcpHeaders,
+        body: JSON.stringify({
+          jsonrpc: '2.0',
+          id: 107,
+          method: 'tools/call',
+          params: {
+            name: 'verprax_search_behaviour_memory',
+            arguments: { query: 'intelligence.test.ts' },
+          },
+        }),
+      })
+    ).json()) as {
+      result: {
+        structuredContent: {
+          entries: Array<{ kind: string; stale: boolean }>;
+        };
+      };
+    };
+    assert.ok(memRes.result.structuredContent.entries.some((e) => e.kind === 'resolved_failure' && e.stale));
+    assert.ok(memRes.result.structuredContent.entries.some((e) => e.kind === 'verified_fix' && !e.stale));
+  } finally {
+    await srv.close();
+  }
+});

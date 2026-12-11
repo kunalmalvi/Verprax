@@ -344,6 +344,7 @@ impl LocalDatabase {
                 evidence_refs_json, confidence, stale, updated_at
             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
             ON CONFLICT(id) DO UPDATE SET
+                kind = excluded.kind,
                 title = excluded.title,
                 summary = excluded.summary,
                 evidence_class = excluded.evidence_class,
