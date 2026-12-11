@@ -19,7 +19,8 @@ pub fn discover_workflows(
         }
     }
 
-    let mut grouped: BTreeMap<Vec<String>, Vec<(String, u64, bool, BTreeSet<String>)>> = BTreeMap::new();
+    type WorkflowRun = (String, u64, bool, BTreeSet<String>);
+    let mut grouped: BTreeMap<Vec<String>, Vec<WorkflowRun>> = BTreeMap::new();
 
     for (trace_id, mut spans) in traces {
         spans.sort_by_key(|s| s.timestamp);
@@ -31,10 +32,12 @@ pub fn discover_workflows(
         let has_error = spans.iter().any(|s| s.status != EventStatus::Success);
         let services: BTreeSet<String> = spans.iter().map(|s| s.service_name.clone()).collect();
 
-        grouped
-            .entry(steps)
-            .or_default()
-            .push((trace_id.to_string(), total_ms, has_error, services));
+        grouped.entry(steps).or_default().push((
+            trace_id.to_string(),
+            total_ms,
+            has_error,
+            services,
+        ));
     }
 
     grouped
@@ -72,7 +75,11 @@ pub fn discover_workflows(
                 evidence_class: EvidenceClass::RuntimeObserved,
                 confirmed_by_human: false,
                 observation_count: count,
-                error_rate: if count > 0 { error_count / count as f64 } else { 0.0 },
+                error_rate: if count > 0 {
+                    error_count / count as f64
+                } else {
+                    0.0
+                },
                 p95_duration_ms,
                 sample_trace_ids: trace_ids.into_iter().take(10).collect(),
             }
@@ -90,14 +97,16 @@ pub fn build_behaviour_graph(project_id: ProjectId, events: &[CanonicalEvent]) -
         span_by_id.insert(&ev.span_id, ev);
 
         let svc_id = format!("svc:{}", ev.service_name);
-        nodes.entry(svc_id.clone()).or_insert_with(|| BehaviourNode {
-            id: svc_id.clone(),
-            label: ev.service_name.clone(),
-            kind: GraphNodeKind::Service,
-            evidence_class: ev.evidence_class,
-            service: Some(ev.service_name.clone()),
-            trace_refs: vec![ev.trace_id.clone()],
-        });
+        nodes
+            .entry(svc_id.clone())
+            .or_insert_with(|| BehaviourNode {
+                id: svc_id.clone(),
+                label: ev.service_name.clone(),
+                kind: GraphNodeKind::Service,
+                evidence_class: ev.evidence_class,
+                service: Some(ev.service_name.clone()),
+                trace_refs: vec![ev.trace_id.clone()],
+            });
 
         let op_id = format!("op:{}:{}", ev.service_name, ev.operation_name);
         let entry = nodes.entry(op_id.clone()).or_insert_with(|| BehaviourNode {
@@ -126,25 +135,25 @@ pub fn build_behaviour_graph(project_id: ProjectId, events: &[CanonicalEvent]) -
     }
 
     for ev in events.iter().filter(|e| e.project_id == project_id) {
-        if let Some(parent_id) = &ev.parent_span_id {
-            if let Some(parent) = span_by_id.get(parent_id.as_str()) {
-                let src = format!("op:{}:{}", parent.service_name, parent.operation_name);
-                let dst = format!("op:{}:{}", ev.service_name, ev.operation_name);
-                if src != dst {
-                    let key = (src.clone(), dst.clone(), "CALLS");
-                    let edge = edges.entry(key).or_insert_with(|| BehaviourEdge {
-                        id: format!("edge:{}->{}", src, dst),
-                        source: src.clone(),
-                        target: dst.clone(),
-                        relation: RelationshipKind::Calls,
-                        evidence_class: EvidenceClass::RuntimeObserved,
-                        observation_count: 0,
-                        trace_refs: vec![],
-                    });
-                    edge.observation_count += 1;
-                    if !edge.trace_refs.contains(&ev.trace_id) && edge.trace_refs.len() < 10 {
-                        edge.trace_refs.push(ev.trace_id.clone());
-                    }
+        if let Some(parent_id) = &ev.parent_span_id
+            && let Some(parent) = span_by_id.get(parent_id.as_str())
+        {
+            let src = format!("op:{}:{}", parent.service_name, parent.operation_name);
+            let dst = format!("op:{}:{}", ev.service_name, ev.operation_name);
+            if src != dst {
+                let key = (src.clone(), dst.clone(), "CALLS");
+                let edge = edges.entry(key).or_insert_with(|| BehaviourEdge {
+                    id: format!("edge:{}->{}", src, dst),
+                    source: src.clone(),
+                    target: dst.clone(),
+                    relation: RelationshipKind::Calls,
+                    evidence_class: EvidenceClass::RuntimeObserved,
+                    observation_count: 0,
+                    trace_refs: vec![],
+                });
+                edge.observation_count += 1;
+                if !edge.trace_refs.contains(&ev.trace_id) && edge.trace_refs.len() < 10 {
+                    edge.trace_refs.push(ev.trace_id.clone());
                 }
             }
         }

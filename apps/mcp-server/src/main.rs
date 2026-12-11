@@ -2,21 +2,21 @@ use axum::extract::DefaultBodyLimit;
 use chrono::Utc;
 use clap::{Parser, Subcommand};
 use rmcp::{
-    handler::server::router::tool::ToolRouter,
+    RoleServer, ServerHandler,
+    handler::server::{router::tool::ToolRouter, wrapper::Parameters},
     model::{
-        Annotated, CallToolResult, Content, ErrorData as McpError, GetPromptRequestParam,
-        GetPromptResult, Implementation, ListPromptsResult, ListResourcesResult,
-        PaginatedRequestParam, Prompt, PromptArgument, PromptMessage, PromptMessageRole,
-        RawResource, ReadResourceRequestParam, ReadResourceResult, ResourceContents,
-        ServerCapabilities, ServerInfo,
+        CallToolResult, ContentBlock, ErrorData as McpError, GetPromptRequestParams,
+        GetPromptResponse, GetPromptResult, Implementation, ListPromptsResult, ListResourcesResult,
+        PaginatedRequestParams, Prompt, PromptArgument, PromptMessage, ReadResourceRequestParams,
+        ReadResourceResponse, ReadResourceResult, Resource, ResourceContents, Role,
+        ServerCapabilities, ServerConfig,
     },
     schemars,
     service::RequestContext,
     tool, tool_handler, tool_router,
     transport::streamable_http_server::{
-        session::local::LocalSessionManager, StreamableHttpServerConfig, StreamableHttpService,
+        StreamableHttpServerConfig, StreamableHttpService, session::local::LocalSessionManager,
     },
-    RoleServer, ServerHandler,
 };
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
@@ -31,19 +31,19 @@ use verprax_domain::{
     BehaviourMemoryEntry, EnvironmentId, EventStatus, EvidenceClass, ProjectId,
     UntrustedEvidenceEnvelope, VerificationRecord,
 };
-use verprax_installation::{install_harness, uninstall_harness, HarnessTarget};
+use verprax_installation::{HarnessTarget, install_harness, uninstall_harness};
 use verprax_intelligence::{
     assess_change_impact, build_behaviour_graph, compare_behaviour, compute_change_risk,
     correlate_failure_evidence, discover_workflows, generate_deterministic_scenarios,
     parse_and_validate_contract, prepare_scenario_for_harness, query_project_intelligence,
     rank_root_cause_hypotheses,
 };
-use verprax_security::{redact_attributes, validate_replay_target_url, RedactionPolicy};
-use verprax_telemetry::{ensure_loopback_bind, otlp_receiver_router, OtlpReceiverState};
+use verprax_security::{RedactionPolicy, redact_attributes, validate_replay_target_url};
+use verprax_telemetry::{OtlpReceiverState, ensure_loopback_bind, otlp_receiver_router};
 use verprax_workspace::{
-    find_relevant_workspace_files, find_reverse_importers, git_diff_stat, hash_workspace_artifact,
-    infer_targeted_test_commands, profile_workspace, read_safe_workspace_file,
-    resolve_workspace_root, search_workspace_symbols_and_content, WorkspaceProfile,
+    WorkspaceProfile, find_relevant_workspace_files, find_reverse_importers, git_diff_stat,
+    hash_workspace_artifact, infer_targeted_test_commands, profile_workspace,
+    read_safe_workspace_file, resolve_workspace_root, search_workspace_symbols_and_content,
 };
 
 const SERVER_INSTRUCTIONS: &str =
@@ -183,9 +183,13 @@ pub struct TraceDetailsArgs {
 
 #[derive(Debug, Default, Deserialize, schemars::JsonSchema)]
 pub struct AnalyzeChangeArgs {
-    #[schemars(description = "Optional branch, commit, or PR reference (defaults to active git branch)")]
+    #[schemars(
+        description = "Optional branch, commit, or PR reference (defaults to active git branch)"
+    )]
     pub change_ref: Option<String>,
-    #[schemars(description = "Optional modified files (auto-detected via git status when omitted)")]
+    #[schemars(
+        description = "Optional modified files (auto-detected via git status when omitted)"
+    )]
     pub changed_files: Option<Vec<String>>,
 }
 
@@ -253,7 +257,9 @@ pub struct RecordVerificationArgs {
     pub affected_files: Option<Vec<String>>,
     #[schemars(description = "Optional captured test artifact paths (e.g., JUnit XML)")]
     pub artifact_refs: Option<Vec<String>>,
-    #[schemars(description = "Optional SHA-256 digest of captured test artifact for artifact_correlated provenance")]
+    #[schemars(
+        description = "Optional SHA-256 digest of captured test artifact for artifact_correlated provenance"
+    )]
     pub artifact_sha256: Option<String>,
 }
 
@@ -266,12 +272,12 @@ pub struct VerpraxMcpServer {
 
 fn json_ok(value: serde_json::Value) -> CallToolResult {
     let text = serde_json::to_string_pretty(&value).unwrap_or_else(|_| "{}".into());
-    CallToolResult::success(vec![Content::text(text)])
+    CallToolResult::success(vec![ContentBlock::text(text)])
 }
 
 fn json_err(value: serde_json::Value) -> CallToolResult {
     let text = serde_json::to_string_pretty(&value).unwrap_or_else(|_| "{}".into());
-    CallToolResult::error(vec![Content::text(text)])
+    CallToolResult::error(vec![ContentBlock::text(text)])
 }
 
 #[tool_router]
@@ -285,9 +291,8 @@ impl VerpraxMcpServer {
     }
 
     async fn resolve_active_profile(&self) -> Result<(String, WorkspaceProfile), String> {
-        let (root, source) =
-            resolve_workspace_root(self.workspace_hint.as_deref(), None, &[])
-                .map_err(|e| e.to_string())?;
+        let (root, source) = resolve_workspace_root(self.workspace_hint.as_deref(), None, &[])
+            .map_err(|e| e.to_string())?;
         let profile = profile_workspace(&root, &source).map_err(|e| e.to_string())?;
         let ws_id = self
             .db
@@ -321,7 +326,9 @@ impl VerpraxMcpServer {
                 };
                 let cid = format!(
                     "ctr-{}",
-                    &hex::encode(Sha256::digest(format!("{ws_id}:{key}:{version}").as_bytes()))[..12]
+                    &hex::encode(Sha256::digest(
+                        format!("{ws_id}:{key}:{version}").as_bytes()
+                    ))[..12]
                 );
                 let _ = self
                     .db
@@ -349,12 +356,18 @@ impl VerpraxMcpServer {
 
     // ─── A. PROJECT CONTEXT (3 tools) ───────────────────────────────────────
 
-    #[tool(description = "Automatically discover the active workspace and return canonical root, git status, languages, frameworks, monorepo packages, test commands, and Reality Contracts.")]
+    #[tool(
+        description = "Automatically discover the active workspace and return canonical root, git status, languages, frameworks, monorepo packages, test commands, and Reality Contracts."
+    )]
     async fn verprax_get_workspace_context(&self) -> CallToolResult {
         match self.resolve_active_profile().await {
             Ok((ws_id, profile)) => {
                 let events = self.db.count_workspace_events(&ws_id).await.unwrap_or(0);
-                let verifications = self.db.list_verification_results(&ws_id, 5).await.unwrap_or_default();
+                let verifications = self
+                    .db
+                    .list_verification_results(&ws_id, 5)
+                    .await
+                    .unwrap_or_default();
                 let contracts = self.db.list_contracts(&ws_id).await.unwrap_or_default();
                 json_ok(serde_json::json!({
                     "status": "success",
@@ -394,13 +407,19 @@ impl VerpraxMcpServer {
         }
     }
 
-    #[tool(description = "Search and rank real project intelligence across workflows, persistent behaviour memory, Reality Contracts, verifications, and non-secret workspace files using query and bounded limit.")]
-    async fn verprax_get_project_intelligence(&self, args: QueryArgs) -> CallToolResult {
+    #[tool(
+        description = "Search and rank real project intelligence across workflows, persistent behaviour memory, Reality Contracts, verifications, and non-secret workspace files using query and bounded limit."
+    )]
+    async fn verprax_get_project_intelligence(
+        &self,
+        Parameters(args): Parameters<QueryArgs>,
+    ) -> CallToolResult {
         let limit = args.limit.unwrap_or(20).clamp(1, 50) as usize;
         match self.resolve_active_profile().await {
             Ok((ws_id, profile)) => {
                 let events = self.db.list_events(&ws_id, 300).await.unwrap_or_default();
-                let workflows = discover_workflows(ProjectId(Uuid::nil()), EnvironmentId(Uuid::nil()), &events);
+                let workflows =
+                    discover_workflows(ProjectId(Uuid::nil()), EnvironmentId(Uuid::nil()), &events);
                 let memory = self
                     .db
                     .search_behaviour_memory(&ws_id, args.query.as_deref(), limit as i64)
@@ -419,7 +438,14 @@ impl VerpraxMcpServer {
                 );
                 let contract_tuples: Vec<(String, String, bool, bool)> = contracts
                     .iter()
-                    .map(|c| (c.contract_key.clone(), c.name.clone(), c.schema_valid, c.runtime_verified))
+                    .map(|c| {
+                        (
+                            c.contract_key.clone(),
+                            c.name.clone(),
+                            c.schema_valid,
+                            c.runtime_verified,
+                        )
+                    })
                     .collect();
 
                 let ranked = query_project_intelligence(
@@ -452,8 +478,13 @@ impl VerpraxMcpServer {
         }
     }
 
-    #[tool(description = "Retrieve non-secret files, workflows, contracts, and failures relevant to a query or workspace-relative file path. Blocks path traversal and secret files.")]
-    async fn verprax_get_relevant_context(&self, args: RelevantContextArgs) -> CallToolResult {
+    #[tool(
+        description = "Retrieve non-secret files, workflows, contracts, and failures relevant to a query or workspace-relative file path. Blocks path traversal and secret files."
+    )]
+    async fn verprax_get_relevant_context(
+        &self,
+        Parameters(args): Parameters<RelevantContextArgs>,
+    ) -> CallToolResult {
         let limit = args.limit.unwrap_or(15).clamp(1, 50) as usize;
         match self.resolve_active_profile().await {
             Ok((ws_id, profile)) => {
@@ -477,7 +508,11 @@ impl VerpraxMcpServer {
                     None
                 };
 
-                let q = args.query.as_deref().or(args.file_path.as_deref()).unwrap_or("");
+                let q = args
+                    .query
+                    .as_deref()
+                    .or(args.file_path.as_deref())
+                    .unwrap_or("");
                 let files = find_relevant_workspace_files(root, q, limit);
                 let code_hits = search_workspace_symbols_and_content(root, q, limit.min(12));
                 let memory = self
@@ -505,13 +540,19 @@ impl VerpraxMcpServer {
 
     // ─── B. BEHAVIOUR INTELLIGENCE (4 tools) ────────────────────────────────
 
-    #[tool(description = "Discover observed execution workflows and build a typed behaviour graph with explicit provenance from persisted traces.")]
-    async fn verprax_discover_behaviour(&self, args: QueryArgs) -> CallToolResult {
+    #[tool(
+        description = "Discover observed execution workflows and build a typed behaviour graph with explicit provenance from persisted traces."
+    )]
+    async fn verprax_discover_behaviour(
+        &self,
+        Parameters(args): Parameters<QueryArgs>,
+    ) -> CallToolResult {
         let limit = args.limit.unwrap_or(20).clamp(1, 50) as usize;
         match self.resolve_active_profile().await {
             Ok((ws_id, profile)) => {
                 let events = self.db.list_events(&ws_id, 500).await.unwrap_or_default();
-                let workflows = discover_workflows(ProjectId(Uuid::nil()), EnvironmentId(Uuid::nil()), &events);
+                let workflows =
+                    discover_workflows(ProjectId(Uuid::nil()), EnvironmentId(Uuid::nil()), &events);
                 let graph = build_behaviour_graph(ProjectId(Uuid::nil()), &events);
                 json_ok(serde_json::json!({
                     "status": "success",
@@ -525,12 +566,18 @@ impl VerpraxMcpServer {
         }
     }
 
-    #[tool(description = "Return detailed steps, services, latency, error rate, and trace references for a specific observed workflow.")]
-    async fn verprax_get_workflow(&self, args: WorkflowLookupArgs) -> CallToolResult {
+    #[tool(
+        description = "Return detailed steps, services, latency, error rate, and trace references for a specific observed workflow."
+    )]
+    async fn verprax_get_workflow(
+        &self,
+        Parameters(args): Parameters<WorkflowLookupArgs>,
+    ) -> CallToolResult {
         match self.resolve_active_profile().await {
             Ok((ws_id, _)) => {
                 let events = self.db.list_events(&ws_id, 500).await.unwrap_or_default();
-                let workflows = discover_workflows(ProjectId(Uuid::nil()), EnvironmentId(Uuid::nil()), &events);
+                let workflows =
+                    discover_workflows(ProjectId(Uuid::nil()), EnvironmentId(Uuid::nil()), &events);
                 let needle = args.workflow.unwrap_or_default().to_ascii_lowercase();
                 let found = workflows
                     .into_iter()
@@ -548,8 +595,13 @@ impl VerpraxMcpServer {
         }
     }
 
-    #[tool(description = "Identify observed service and operation dependency edges (CALLS, PART_OF) and inferred workspace frameworks.")]
-    async fn verprax_get_system_dependencies(&self, args: ServiceFilterArgs) -> CallToolResult {
+    #[tool(
+        description = "Identify observed service and operation dependency edges (CALLS, PART_OF) and inferred workspace frameworks."
+    )]
+    async fn verprax_get_system_dependencies(
+        &self,
+        Parameters(args): Parameters<ServiceFilterArgs>,
+    ) -> CallToolResult {
         let limit = args.limit.unwrap_or(25).clamp(1, 50) as usize;
         match self.resolve_active_profile().await {
             Ok((ws_id, profile)) => {
@@ -578,8 +630,13 @@ impl VerpraxMcpServer {
         }
     }
 
-    #[tool(description = "Search persistent local behavioural memory (past failures, regressions, workflows, edge cases) scoped to the active workspace.")]
-    async fn verprax_search_behaviour_memory(&self, args: QueryArgs) -> CallToolResult {
+    #[tool(
+        description = "Search persistent local behavioural memory (past failures, regressions, workflows, edge cases) scoped to the active workspace."
+    )]
+    async fn verprax_search_behaviour_memory(
+        &self,
+        Parameters(args): Parameters<QueryArgs>,
+    ) -> CallToolResult {
         let limit = args.limit.unwrap_or(20).clamp(1, 50) as i64;
         match self.resolve_active_profile().await {
             Ok((ws_id, _)) => {
@@ -600,13 +657,22 @@ impl VerpraxMcpServer {
 
     // ─── C. RUNTIME EVIDENCE (4 tools) ──────────────────────────────────────
 
-    #[tool(description = "Search redacted runtime spans and recorded verification runs for the active workspace.")]
-    async fn verprax_search_runtime_evidence(&self, args: EvidenceSearchArgs) -> CallToolResult {
+    #[tool(
+        description = "Search redacted runtime spans and recorded verification runs for the active workspace."
+    )]
+    async fn verprax_search_runtime_evidence(
+        &self,
+        Parameters(args): Parameters<EvidenceSearchArgs>,
+    ) -> CallToolResult {
         let limit = args.limit.unwrap_or(20).clamp(1, 50) as usize;
         match self.resolve_active_profile().await {
             Ok((ws_id, _)) => {
                 let events = self.db.list_events(&ws_id, 300).await.unwrap_or_default();
-                let verifications = self.db.list_verification_results(&ws_id, 50).await.unwrap_or_default();
+                let verifications = self
+                    .db
+                    .list_verification_results(&ws_id, 50)
+                    .await
+                    .unwrap_or_default();
                 let q = args.query.unwrap_or_default().to_ascii_lowercase();
                 let st = args.status.unwrap_or_default().to_ascii_lowercase();
 
@@ -644,7 +710,10 @@ impl VerpraxMcpServer {
     }
 
     #[tool(description = "Retrieve full redacted span timeline for a specific observed trace ID.")]
-    async fn verprax_get_trace_details(&self, args: TraceDetailsArgs) -> CallToolResult {
+    async fn verprax_get_trace_details(
+        &self,
+        Parameters(args): Parameters<TraceDetailsArgs>,
+    ) -> CallToolResult {
         match self.resolve_active_profile().await {
             Ok((ws_id, _)) => {
                 let spans = self
@@ -663,15 +732,27 @@ impl VerpraxMcpServer {
         }
     }
 
-    #[tool(description = "Find historical runtime error spans and failed verification runs matching a query, service, or symptom.")]
-    async fn verprax_find_related_failures(&self, args: QueryArgs) -> CallToolResult {
+    #[tool(
+        description = "Find historical runtime error spans and failed verification runs matching a query, service, or symptom."
+    )]
+    async fn verprax_find_related_failures(
+        &self,
+        Parameters(args): Parameters<QueryArgs>,
+    ) -> CallToolResult {
         let limit = args.limit.unwrap_or(15).clamp(1, 50) as usize;
         match self.resolve_active_profile().await {
             Ok((ws_id, _)) => {
                 let events = self.db.list_events(&ws_id, 300).await.unwrap_or_default();
-                let verifications = self.db.list_verification_results(&ws_id, 50).await.unwrap_or_default();
-                let (err_events, failed_ver) =
-                    correlate_failure_evidence(args.query.as_deref().unwrap_or(""), &events, &verifications);
+                let verifications = self
+                    .db
+                    .list_verification_results(&ws_id, 50)
+                    .await
+                    .unwrap_or_default();
+                let (err_events, failed_ver) = correlate_failure_evidence(
+                    args.query.as_deref().unwrap_or(""),
+                    &events,
+                    &verifications,
+                );
                 json_ok(serde_json::json!({
                     "status": "success",
                     "runtime_errors": UntrustedEvidenceEnvelope::wrap(
@@ -688,13 +769,19 @@ impl VerpraxMcpServer {
         }
     }
 
-    #[tool(description = "Check whether OpenTelemetry instrumentation, runtime traces, contracts, and test evidence exist for the active workspace.")]
+    #[tool(
+        description = "Check whether OpenTelemetry instrumentation, runtime traces, contracts, and test evidence exist for the active workspace."
+    )]
     async fn verprax_get_instrumentation_status(&self) -> CallToolResult {
         match self.resolve_active_profile().await {
             Ok((ws_id, profile)) => {
                 let event_count = self.db.count_workspace_events(&ws_id).await.unwrap_or(0);
                 let contracts = self.db.list_contracts(&ws_id).await.unwrap_or_default();
-                let verifications = self.db.list_verification_results(&ws_id, 20).await.unwrap_or_default();
+                let verifications = self
+                    .db
+                    .list_verification_results(&ws_id, 20)
+                    .await
+                    .unwrap_or_default();
                 json_ok(serde_json::json!({
                     "status": "success",
                     "workspace_id": ws_id,
@@ -711,32 +798,50 @@ impl VerpraxMcpServer {
 
     // ─── D. CODE MODIFICATIONS (4 tools) ────────────────────────────────────
 
-    #[tool(description = "Analyze active git modifications (or supplied changed files) against persisted workflows, Reality Contracts, and historical failures.")]
-    async fn verprax_analyze_change(&self, args: AnalyzeChangeArgs) -> CallToolResult {
+    #[tool(
+        description = "Analyze active git modifications (or supplied changed files) against persisted workflows, Reality Contracts, and historical failures."
+    )]
+    async fn verprax_analyze_change(
+        &self,
+        Parameters(args): Parameters<AnalyzeChangeArgs>,
+    ) -> CallToolResult {
         match self.resolve_active_profile().await {
             Ok((ws_id, profile)) => {
                 let change_ref = args
                     .change_ref
                     .or(profile.git_branch.clone())
                     .unwrap_or_else(|| "HEAD".into());
-                let changed = args.changed_files.unwrap_or_else(|| profile.changed_files.clone());
+                let changed = args
+                    .changed_files
+                    .unwrap_or_else(|| profile.changed_files.clone());
                 let events = self.db.list_events(&ws_id, 500).await.unwrap_or_default();
-                let workflows = discover_workflows(ProjectId(Uuid::nil()), EnvironmentId(Uuid::nil()), &events);
+                let workflows =
+                    discover_workflows(ProjectId(Uuid::nil()), EnvironmentId(Uuid::nil()), &events);
                 let contracts = self.db.list_contracts(&ws_id).await.unwrap_or_default();
                 let contract_pairs: Vec<(String, Vec<String>)> = contracts
                     .iter()
                     .map(|c| (c.contract_key.clone(), c.mapped_services.clone()))
                     .collect();
-                let verifications = self.db.list_verification_results(&ws_id, 30).await.unwrap_or_default();
+                let verifications = self
+                    .db
+                    .list_verification_results(&ws_id, 30)
+                    .await
+                    .unwrap_or_default();
                 let root = Path::new(&profile.root_path);
                 let diff_stat = git_diff_stat(root);
                 let blast_radius_files = find_reverse_importers(root, &changed, 20);
                 let targeted_test_commands =
                     infer_targeted_test_commands(root, &changed, &profile.test_commands);
 
-                let assessment =
-                    assess_change_impact(&change_ref, &changed, &workflows, &contract_pairs, &verifications);
-                let unverified_contracts_count = contracts.iter().filter(|c| !c.runtime_verified).count();
+                let assessment = assess_change_impact(
+                    &change_ref,
+                    &changed,
+                    &workflows,
+                    &contract_pairs,
+                    &verifications,
+                );
+                let unverified_contracts_count =
+                    contracts.iter().filter(|c| !c.runtime_verified).count();
                 let risk_assessment = compute_change_risk(
                     &changed,
                     &blast_radius_files,
@@ -759,18 +864,36 @@ impl VerpraxMcpServer {
         }
     }
 
-    #[tool(description = "Identify workflows, Reality Contracts, and services potentially affected by active or supplied modifications.")]
-    async fn verprax_get_affected_behaviours(&self, args: AnalyzeChangeArgs) -> CallToolResult {
+    #[tool(
+        description = "Identify workflows, Reality Contracts, and services potentially affected by active or supplied modifications."
+    )]
+    async fn verprax_get_affected_behaviours(
+        &self,
+        args: Parameters<AnalyzeChangeArgs>,
+    ) -> CallToolResult {
         self.verprax_analyze_change(args).await
     }
 
-    #[tool(description = "Generate a targeted verification plan with native harness test commands, prior failures to retest, and unverified Reality Contracts.")]
-    async fn verprax_get_verification_plan(&self, _args: QueryArgs) -> CallToolResult {
+    #[tool(
+        description = "Generate a targeted verification plan with native harness test commands, prior failures to retest, and unverified Reality Contracts."
+    )]
+    async fn verprax_get_verification_plan(
+        &self,
+        Parameters(_args): Parameters<QueryArgs>,
+    ) -> CallToolResult {
         match self.resolve_active_profile().await {
             Ok((ws_id, profile)) => {
-                let verifications = self.db.list_verification_results(&ws_id, 20).await.unwrap_or_default();
+                let verifications = self
+                    .db
+                    .list_verification_results(&ws_id, 20)
+                    .await
+                    .unwrap_or_default();
                 let contracts = self.db.list_contracts(&ws_id).await.unwrap_or_default();
-                let failed: Vec<_> = verifications.iter().filter(|v| v.status == "failed").take(5).collect();
+                let failed: Vec<_> = verifications
+                    .iter()
+                    .filter(|v| v.status == "failed")
+                    .take(5)
+                    .collect();
                 let unverified_contracts: Vec<_> = contracts
                     .iter()
                     .filter(|c| !c.runtime_verified)
@@ -782,7 +905,10 @@ impl VerpraxMcpServer {
                     &profile.test_commands,
                 );
                 let recommended_commands = if targeted_commands.is_empty() {
-                    vec!["Run relevant unit/integration tests via your native harness shell tool".to_string()]
+                    vec![
+                        "Run relevant unit/integration tests via your native harness shell tool"
+                            .to_string(),
+                    ]
                 } else {
                     targeted_commands
                 };
@@ -802,7 +928,10 @@ impl VerpraxMcpServer {
     }
 
     #[tool(description = "Retrieve stored regression scenarios relevant to the active workspace.")]
-    async fn verprax_find_regression_scenarios(&self, args: QueryArgs) -> CallToolResult {
+    async fn verprax_find_regression_scenarios(
+        &self,
+        Parameters(args): Parameters<QueryArgs>,
+    ) -> CallToolResult {
         let limit = args.limit.unwrap_or(20).clamp(1, 50) as usize;
         match self.resolve_active_profile().await {
             Ok((ws_id, _)) => {
@@ -829,7 +958,9 @@ impl VerpraxMcpServer {
 
     // ─── E. BEHAVIOUR CONTRACTS (4 tools) ───────────────────────────────────
 
-    #[tool(description = "List Reality Contracts (verprax.reality.yaml) indexed for the active workspace with schema vs runtime verification status.")]
+    #[tool(
+        description = "List Reality Contracts (verprax.reality.yaml) indexed for the active workspace with schema vs runtime verification status."
+    )]
     async fn verprax_list_behaviour_contracts(&self) -> CallToolResult {
         match self.resolve_active_profile().await {
             Ok((ws_id, _)) => {
@@ -855,7 +986,10 @@ impl VerpraxMcpServer {
     }
 
     #[tool(description = "Read a specific Reality Contract YAML document and validation metadata.")]
-    async fn verprax_get_behaviour_contract(&self, args: ContractLookupArgs) -> CallToolResult {
+    async fn verprax_get_behaviour_contract(
+        &self,
+        Parameters(args): Parameters<ContractLookupArgs>,
+    ) -> CallToolResult {
         match self.resolve_active_profile().await {
             Ok((ws_id, _)) => {
                 let contracts = self.db.list_contracts(&ws_id).await.unwrap_or_default();
@@ -864,31 +998,49 @@ impl VerpraxMcpServer {
                     q.is_empty()
                         || c.contract_key.to_ascii_lowercase().contains(&q)
                         || c.name.to_ascii_lowercase().contains(&q)
-                        || c.source_path.as_deref().unwrap_or("").to_ascii_lowercase().contains(&q)
+                        || c.source_path
+                            .as_deref()
+                            .unwrap_or("")
+                            .to_ascii_lowercase()
+                            .contains(&q)
                 });
                 match found {
                     Some(c) => json_ok(serde_json::json!({
                         "status": "success",
                         "contract": UntrustedEvidenceEnvelope::wrap(EvidenceClass::Declared, c)
                     })),
-                    None => json_ok(serde_json::json!({ "status": "not_found", "message": "No matching Reality Contract found." })),
+                    None => json_ok(
+                        serde_json::json!({ "status": "not_found", "message": "No matching Reality Contract found." }),
+                    ),
                 }
             }
             Err(err) => json_err(serde_json::json!({ "status": "error", "message": err })),
         }
     }
 
-    #[tool(description = "Validate a Reality Contract YAML document (schema + semantics). Never marks unexecuted contracts as runtime_verified.")]
-    async fn verprax_validate_behaviour_contract(&self, args: ValidateContractArgs) -> CallToolResult {
+    #[tool(
+        description = "Validate a Reality Contract YAML document (schema + semantics). Never marks unexecuted contracts as runtime_verified."
+    )]
+    async fn verprax_validate_behaviour_contract(
+        &self,
+        Parameters(args): Parameters<ValidateContractArgs>,
+    ) -> CallToolResult {
         let report = parse_and_validate_contract(&args.raw_yaml);
         json_ok(serde_json::to_value(&report).unwrap_or_default())
     }
 
-    #[tool(description = "Draft a candidate Reality Contract YAML template from active workspace context (marked as declared draft; requires human review).")]
-    async fn verprax_propose_behaviour_contract(&self, args: WorkflowLookupArgs) -> CallToolResult {
+    #[tool(
+        description = "Draft a candidate Reality Contract YAML template from active workspace context (marked as declared draft; requires human review)."
+    )]
+    async fn verprax_propose_behaviour_contract(
+        &self,
+        Parameters(args): Parameters<WorkflowLookupArgs>,
+    ) -> CallToolResult {
         match self.resolve_active_profile().await {
             Ok((_ws_id, profile)) => {
-                let wf = args.workflow.unwrap_or_else(|| format!("{}-core-flow", profile.workspace_slug));
+                let wf = args
+                    .workflow
+                    .unwrap_or_else(|| format!("{}-core-flow", profile.workspace_slug));
                 let yaml = format!(
                     "schema_version: \"1.0\"\ncontract:\n  id: \"{wf}\"\n  name: \"Candidate contract for {wf}\"\n  version: 1\nscope:\n  services: [\"{}\"]\n  environments: [\"local\", \"testing\"]\nrequirements:\n  - id: \"req-1\"\n    actions:\n      - operation: \"primary_operation\"\n    expected:\n      - \"Completes without unhandled errors or duplicate side effects\"\n    prohibited:\n      - \"No unredacted secrets emitted\"\n    severity: \"high\"\nverification:\n  methods: [\"api\", \"state_assertion\"]\n",
                     profile.workspace_slug
@@ -906,12 +1058,18 @@ impl VerpraxMcpServer {
 
     // ─── F. SCENARIO INTELLIGENCE (5 tools) ─────────────────────────────────
 
-    #[tool(description = "Propose deterministic normal, duplicate-idempotency, and timeout/recovery verification scenarios from observed workflows.")]
-    async fn verprax_propose_scenarios(&self, _args: QueryArgs) -> CallToolResult {
+    #[tool(
+        description = "Propose deterministic normal, duplicate-idempotency, and timeout/recovery verification scenarios from observed workflows."
+    )]
+    async fn verprax_propose_scenarios(
+        &self,
+        Parameters(_args): Parameters<QueryArgs>,
+    ) -> CallToolResult {
         match self.resolve_active_profile().await {
             Ok((ws_id, profile)) => {
                 let events = self.db.list_events(&ws_id, 500).await.unwrap_or_default();
-                let workflows = discover_workflows(ProjectId(Uuid::nil()), EnvironmentId(Uuid::nil()), &events);
+                let workflows =
+                    discover_workflows(ProjectId(Uuid::nil()), EnvironmentId(Uuid::nil()), &events);
                 let mut proposals = Vec::new();
                 for wf in workflows.iter().take(5) {
                     for scn in generate_deterministic_scenarios(wf) {
@@ -954,8 +1112,13 @@ impl VerpraxMcpServer {
         }
     }
 
-    #[tool(description = "Return steps, assertions, prohibited side effects, and risk classification for a stored scenario.")]
-    async fn verprax_get_scenario_details(&self, args: ScenarioLookupArgs) -> CallToolResult {
+    #[tool(
+        description = "Return steps, assertions, prohibited side effects, and risk classification for a stored scenario."
+    )]
+    async fn verprax_get_scenario_details(
+        &self,
+        Parameters(args): Parameters<ScenarioLookupArgs>,
+    ) -> CallToolResult {
         match self.resolve_active_profile().await {
             Ok((ws_id, _)) => {
                 let scenarios = self.db.list_scenarios(&ws_id).await.unwrap_or_default();
@@ -964,16 +1127,25 @@ impl VerpraxMcpServer {
                     None => scenarios.into_iter().next(),
                 };
                 match found {
-                    Some(scn) => json_ok(serde_json::json!({ "status": "success", "scenario": scn })),
-                    None => json_ok(serde_json::json!({ "status": "not_found", "message": "Scenario not found." })),
+                    Some(scn) => {
+                        json_ok(serde_json::json!({ "status": "success", "scenario": scn }))
+                    }
+                    None => json_ok(
+                        serde_json::json!({ "status": "not_found", "message": "Scenario not found." }),
+                    ),
                 }
             }
             Err(err) => json_err(serde_json::json!({ "status": "error", "message": err })),
         }
     }
 
-    #[tool(description = "Validate a candidate HTTP scenario target URL against production read-only locks and SSRF host allowlists.")]
-    async fn verprax_validate_scenario(&self, args: ValidateScenarioArgs) -> CallToolResult {
+    #[tool(
+        description = "Validate a candidate HTTP scenario target URL against production read-only locks and SSRF host allowlists."
+    )]
+    async fn verprax_validate_scenario(
+        &self,
+        Parameters(args): Parameters<ValidateScenarioArgs>,
+    ) -> CallToolResult {
         let env = args.environment.unwrap_or_else(|| "local".into());
         if env.eq_ignore_ascii_case("production") || env.eq_ignore_ascii_case("prod") {
             return json_err(serde_json::json!({
@@ -998,15 +1170,20 @@ impl VerpraxMcpServer {
         }
     }
 
-    #[tool(description = "Prepare structured execution instructions, preconditions, safety classification, and assertions for a non-production scenario to be run by the AI harness. Never executes directly and never trusts AI-supplied approval flags.")]
-    async fn verprax_prepare_scenario_execution(&self, args: PrepareScenarioArgs) -> CallToolResult {
+    #[tool(
+        description = "Prepare structured execution instructions, preconditions, safety classification, and assertions for a non-production scenario to be run by the AI harness. Never executes directly and never trusts AI-supplied approval flags."
+    )]
+    async fn verprax_prepare_scenario_execution(
+        &self,
+        Parameters(args): Parameters<PrepareScenarioArgs>,
+    ) -> CallToolResult {
         match self.resolve_active_profile().await {
             Ok((ws_id, profile)) => {
                 let env = args.environment.unwrap_or_else(|| "local".into());
                 let scenarios = self.db.list_scenarios(&ws_id).await.unwrap_or_default();
-                let found = scenarios
-                    .iter()
-                    .find(|s| s.id == args.scenario_id || s.title.eq_ignore_ascii_case(&args.scenario_id));
+                let found = scenarios.iter().find(|s| {
+                    s.id == args.scenario_id || s.title.eq_ignore_ascii_case(&args.scenario_id)
+                });
                 let prep = match found {
                     Some(s) => prepare_scenario_for_harness(
                         &s.id,
@@ -1039,12 +1216,21 @@ impl VerpraxMcpServer {
         }
     }
 
-    #[tool(description = "Retrieve recorded verification outcomes associated with scenarios and tests in the active workspace.")]
-    async fn verprax_get_scenario_result(&self, args: ScenarioLookupArgs) -> CallToolResult {
+    #[tool(
+        description = "Retrieve recorded verification outcomes associated with scenarios and tests in the active workspace."
+    )]
+    async fn verprax_get_scenario_result(
+        &self,
+        Parameters(args): Parameters<ScenarioLookupArgs>,
+    ) -> CallToolResult {
         let limit = args.limit.unwrap_or(15).clamp(1, 50) as i64;
         match self.resolve_active_profile().await {
             Ok((ws_id, _)) => {
-                let mut results = self.db.list_verification_results(&ws_id, limit).await.unwrap_or_default();
+                let mut results = self
+                    .db
+                    .list_verification_results(&ws_id, limit)
+                    .await
+                    .unwrap_or_default();
                 if let Some(ref sid) = args.scenario_id {
                     results.retain(|r| r.command_or_scenario.contains(sid) || r.id == *sid);
                 }
@@ -1056,16 +1242,26 @@ impl VerpraxMcpServer {
 
     // ─── G. FAILURE & REGRESSION INVESTIGATION (4 tools) ────────────────────
 
-    #[tool(description = "Correlate a bug description, error message, or symptom with historical runtime errors, failed verifications, contracts, and matching files.")]
-    async fn verprax_investigate_failure(&self, args: QueryArgs) -> CallToolResult {
+    #[tool(
+        description = "Correlate a bug description, error message, or symptom with historical runtime errors, failed verifications, contracts, and matching files."
+    )]
+    async fn verprax_investigate_failure(
+        &self,
+        Parameters(args): Parameters<QueryArgs>,
+    ) -> CallToolResult {
         let limit = args.limit.unwrap_or(15).clamp(1, 50) as usize;
         match self.resolve_active_profile().await {
             Ok((ws_id, profile)) => {
                 let q = args.query.unwrap_or_default();
                 let root = Path::new(&profile.root_path);
                 let events = self.db.list_events(&ws_id, 500).await.unwrap_or_default();
-                let verifications = self.db.list_verification_results(&ws_id, 30).await.unwrap_or_default();
-                let (err_events, failed_ver) = correlate_failure_evidence(&q, &events, &verifications);
+                let verifications = self
+                    .db
+                    .list_verification_results(&ws_id, 30)
+                    .await
+                    .unwrap_or_default();
+                let (err_events, failed_ver) =
+                    correlate_failure_evidence(&q, &events, &verifications);
                 let matching_files = find_relevant_workspace_files(root, &q, limit);
                 let code_hits = search_workspace_symbols_and_content(root, &q, limit.min(12));
                 let hit_tuples: Vec<(String, usize, usize)> = code_hits
@@ -1074,7 +1270,11 @@ impl VerpraxMcpServer {
                     .collect();
                 let root_cause_hypotheses =
                     rank_root_cause_hypotheses(&hit_tuples, &failed_ver, &profile.changed_files);
-                let memory = self.db.search_behaviour_memory(&ws_id, Some(&q), 10).await.unwrap_or_default();
+                let memory = self
+                    .db
+                    .search_behaviour_memory(&ws_id, Some(&q), 10)
+                    .await
+                    .unwrap_or_default();
 
                 json_ok(serde_json::json!({
                     "status": "success",
@@ -1101,19 +1301,35 @@ impl VerpraxMcpServer {
         }
     }
 
-    #[tool(description = "Generate structured, harness-executable reproduction steps for an observed trace failure or reported bug symptom.")]
-    async fn verprax_prepare_failure_reproduction(&self, args: FailureReproductionArgs) -> CallToolResult {
+    #[tool(
+        description = "Generate structured, harness-executable reproduction steps for an observed trace failure or reported bug symptom."
+    )]
+    async fn verprax_prepare_failure_reproduction(
+        &self,
+        Parameters(args): Parameters<FailureReproductionArgs>,
+    ) -> CallToolResult {
         match self.resolve_active_profile().await {
             Ok((ws_id, profile)) => {
                 let trace_spans = if let Some(ref tid) = args.trace_id {
-                    self.db.get_trace_events(&ws_id, tid).await.unwrap_or_default()
+                    self.db
+                        .get_trace_events(&ws_id, tid)
+                        .await
+                        .unwrap_or_default()
                 } else {
                     vec![]
                 };
                 let steps: Vec<String> = if !trace_spans.is_empty() {
                     trace_spans
                         .iter()
-                        .map(|s| format!("Trigger {}:{} ({}ms, status={})", s.service_name, s.operation_name, s.duration_ms, s.status.as_str()))
+                        .map(|s| {
+                            format!(
+                                "Trigger {}:{} ({}ms, status={})",
+                                s.service_name,
+                                s.operation_name,
+                                s.duration_ms,
+                                s.status.as_str()
+                            )
+                        })
                         .collect()
                 } else {
                     vec![
@@ -1133,22 +1349,42 @@ impl VerpraxMcpServer {
         }
     }
 
-    #[tool(description = "Compare older vs newer workflow observations and verification runs to surface regressions or behaviour drift.")]
+    #[tool(
+        description = "Compare older vs newer workflow observations and verification runs to surface regressions or behaviour drift."
+    )]
     async fn verprax_compare_execution_results(&self) -> CallToolResult {
         match self.resolve_active_profile().await {
             Ok((ws_id, _)) => {
                 let events = self.db.list_events(&ws_id, 500).await.unwrap_or_default();
                 let mid = events.len() / 2;
                 let findings = if mid > 0 {
-                    let cand = discover_workflows(ProjectId(Uuid::nil()), EnvironmentId(Uuid::nil()), &events[..mid]);
-                    let base = discover_workflows(ProjectId(Uuid::nil()), EnvironmentId(Uuid::nil()), &events[mid..]);
+                    let cand = discover_workflows(
+                        ProjectId(Uuid::nil()),
+                        EnvironmentId(Uuid::nil()),
+                        &events[..mid],
+                    );
+                    let base = discover_workflows(
+                        ProjectId(Uuid::nil()),
+                        EnvironmentId(Uuid::nil()),
+                        &events[mid..],
+                    );
                     compare_behaviour(&base, &cand)
                 } else {
                     vec![]
                 };
-                let verifications = self.db.list_verification_results(&ws_id, 20).await.unwrap_or_default();
-                let passed = verifications.iter().filter(|v| v.status == "passed").count();
-                let failed = verifications.iter().filter(|v| v.status == "failed").count();
+                let verifications = self
+                    .db
+                    .list_verification_results(&ws_id, 20)
+                    .await
+                    .unwrap_or_default();
+                let passed = verifications
+                    .iter()
+                    .filter(|v| v.status == "passed")
+                    .count();
+                let failed = verifications
+                    .iter()
+                    .filter(|v| v.status == "failed")
+                    .count();
 
                 json_ok(serde_json::json!({
                     "status": "success",
@@ -1164,15 +1400,22 @@ impl VerpraxMcpServer {
         }
     }
 
-    #[tool(description = "Return evidence-backed regression findings across observed workflows and verification runs.")]
+    #[tool(
+        description = "Return evidence-backed regression findings across observed workflows and verification runs."
+    )]
     async fn verprax_get_regression_evidence(&self) -> CallToolResult {
         self.verprax_compare_execution_results().await
     }
 
     // ─── H. EVIDENCE & WORKFLOW (3 tools) ───────────────────────────────────
 
-    #[tool(description = "Record test/command verification outcomes run by the AI harness. Automatically redacts secrets, verifies on-disk workspace artifact SHA-256 digests, resolves prior failure memory when commands pass, and records truthful provenance.")]
-    async fn verprax_record_verification_result(&self, args: RecordVerificationArgs) -> CallToolResult {
+    #[tool(
+        description = "Record test/command verification outcomes run by the AI harness. Automatically redacts secrets, verifies on-disk workspace artifact SHA-256 digests, resolves prior failure memory when commands pass, and records truthful provenance."
+    )]
+    async fn verprax_record_verification_result(
+        &self,
+        Parameters(args): Parameters<RecordVerificationArgs>,
+    ) -> CallToolResult {
         let normalized_status = args.status.trim().to_ascii_lowercase();
         if !matches!(
             normalized_status.as_str(),
@@ -1190,7 +1433,10 @@ impl VerpraxMcpServer {
         match self.resolve_active_profile().await {
             Ok((ws_id, profile)) => {
                 let mut raw_map = BTreeMap::new();
-                raw_map.insert("summary".into(), serde_json::Value::String(args.summary.clone()));
+                raw_map.insert(
+                    "summary".into(),
+                    serde_json::Value::String(args.summary.clone()),
+                );
                 if let Some(ref excerpt) = args.output_excerpt {
                     raw_map.insert("output".into(), serde_json::Value::String(excerpt.clone()));
                 }
@@ -1232,12 +1478,18 @@ impl VerpraxMcpServer {
                     }
                 }
 
-                let (evidence_class, verified_sha256, artifact_verification_status) = if artifacts.is_empty() {
+                let (evidence_class, verified_sha256, artifact_verification_status) = if artifacts
+                    .is_empty()
+                {
                     (EvidenceClass::HarnessReported, None, "none")
                 } else if !disk_hashes.is_empty() {
                     if let Some(ref claim) = claimed_sha {
                         if disk_hashes.iter().any(|(_, d)| d == claim) {
-                            (EvidenceClass::ArtifactCorrelated, Some(claim.clone()), "verified_on_disk")
+                            (
+                                EvidenceClass::ArtifactCorrelated,
+                                Some(claim.clone()),
+                                "verified_on_disk",
+                            )
                         } else {
                             artifact_warnings.push(
                                 "Claimed artifact_sha256 did not match on-disk workspace artifact digest; downgraded to harness_reported.".into(),
@@ -1262,18 +1514,30 @@ impl VerpraxMcpServer {
                         artifact_warnings.push(
                             "Artifact file not found on workspace disk; recorded caller-supplied 64-hex SHA-256 as unverified_external_ref.".into(),
                         );
-                        (EvidenceClass::ArtifactCorrelated, Some(claim.clone()), "unverified_external_ref")
+                        (
+                            EvidenceClass::ArtifactCorrelated,
+                            Some(claim.clone()),
+                            "unverified_external_ref",
+                        )
                     } else {
                         artifact_warnings.push(
                             "Artifact not found on disk and artifact_sha256 is not a valid 64-hex SHA-256; recorded as harness_reported.".into(),
                         );
-                        (EvidenceClass::HarnessReported, None, "unverified_external_ref")
+                        (
+                            EvidenceClass::HarnessReported,
+                            None,
+                            "unverified_external_ref",
+                        )
                     }
                 } else {
                     artifact_warnings.push(
                         "Artifact path not found on local disk and no SHA-256 provided; recorded as harness_reported.".into(),
                     );
-                    (EvidenceClass::HarnessReported, None, "unverified_external_ref")
+                    (
+                        EvidenceClass::HarnessReported,
+                        None,
+                        "unverified_external_ref",
+                    )
                 };
 
                 let record = VerificationRecord {
@@ -1294,7 +1558,9 @@ impl VerpraxMcpServer {
                     git_commit: profile.git_commit.clone(),
                     summary: clean_summary.clone(),
                     redacted_output: clean_output,
-                    affected_files: args.affected_files.unwrap_or_else(|| profile.changed_files.clone()),
+                    affected_files: args
+                        .affected_files
+                        .unwrap_or_else(|| profile.changed_files.clone()),
                     artifact_refs: artifacts,
                     artifact_sha256: verified_sha256.clone(),
                     evidence_class,
@@ -1316,7 +1582,10 @@ impl VerpraxMcpServer {
                                     id: fail_mem_id,
                                     workspace_id: ws_id.clone(),
                                     kind: "failure_pattern".into(),
-                                    title: format!("Verification failed: {}", args.command_or_scenario),
+                                    title: format!(
+                                        "Verification failed: {}",
+                                        args.command_or_scenario
+                                    ),
                                     summary: clean_summary,
                                     evidence_class,
                                     evidence_refs: vec![record_id.clone()],
@@ -1332,8 +1601,13 @@ impl VerpraxMcpServer {
                                     id: fail_mem_id,
                                     workspace_id: ws_id.clone(),
                                     kind: "resolved_failure".into(),
-                                    title: format!("Resolved failure: {}", args.command_or_scenario),
-                                    summary: format!("Later verified passing in {record_id}: {clean_summary}"),
+                                    title: format!(
+                                        "Resolved failure: {}",
+                                        args.command_or_scenario
+                                    ),
+                                    summary: format!(
+                                        "Later verified passing in {record_id}: {clean_summary}"
+                                    ),
                                     evidence_class,
                                     evidence_refs: vec![record_id.clone()],
                                     confidence: "medium".into(),
@@ -1347,7 +1621,10 @@ impl VerpraxMcpServer {
                                     id: fix_mem_id,
                                     workspace_id: ws_id.clone(),
                                     kind: "verified_fix".into(),
-                                    title: format!("Verified passing: {}", args.command_or_scenario),
+                                    title: format!(
+                                        "Verified passing: {}",
+                                        args.command_or_scenario
+                                    ),
                                     summary: clean_summary,
                                     evidence_class,
                                     evidence_refs: vec![record_id.clone()],
@@ -1394,18 +1671,26 @@ impl VerpraxMcpServer {
                             }
                         }))
                     }
-                    Err(e) => json_err(serde_json::json!({ "status": "error", "message": e.to_string() })),
+                    Err(e) => {
+                        json_err(serde_json::json!({ "status": "error", "message": e.to_string() }))
+                    }
                 }
             }
             Err(err) => json_err(serde_json::json!({ "status": "error", "message": err })),
         }
     }
 
-    #[tool(description = "Summarize completion evidence before finishing a task, separating independently corroborated evidence (runtime_observed/artifact_correlated) from harness_reported runs, stale commits, and uncovered changed files.")]
+    #[tool(
+        description = "Summarize completion evidence before finishing a task, separating independently corroborated evidence (runtime_observed/artifact_correlated) from harness_reported runs, stale commits, and uncovered changed files."
+    )]
     async fn verprax_get_completion_evidence(&self) -> CallToolResult {
         match self.resolve_active_profile().await {
             Ok((ws_id, profile)) => {
-                let verifications = self.db.list_verification_results(&ws_id, 25).await.unwrap_or_default();
+                let verifications = self
+                    .db
+                    .list_verification_results(&ws_id, 25)
+                    .await
+                    .unwrap_or_default();
                 let contracts = self.db.list_contracts(&ws_id).await.unwrap_or_default();
                 let events = self.db.count_workspace_events(&ws_id).await.unwrap_or(0);
 
@@ -1439,7 +1724,10 @@ impl VerpraxMcpServer {
                     .copied()
                     .filter(|v| v.evidence_class == EvidenceClass::HarnessReported)
                     .collect();
-                let failed: Vec<_> = verifications.iter().filter(|v| v.status == "failed").collect();
+                let failed: Vec<_> = verifications
+                    .iter()
+                    .filter(|v| v.status == "failed")
+                    .collect();
                 let unverified_contracts: Vec<_> = contracts
                     .iter()
                     .filter(|c| !c.runtime_verified)
@@ -1504,7 +1792,9 @@ impl VerpraxMcpServer {
         }
     }
 
-    #[tool(description = "Return headless Rust MCP server diagnostics, local SQLite integrity status, active workspace identity, and authoritative tool count.")]
+    #[tool(
+        description = "Return headless Rust MCP server diagnostics, local SQLite integrity status, active workspace identity, and authoritative tool count."
+    )]
     async fn verprax_get_server_status(&self) -> CallToolResult {
         let diag = self.db.diagnostics().await.ok();
         let ws = self.resolve_active_profile().await.ok();
@@ -1526,75 +1816,103 @@ impl VerpraxMcpServer {
     }
 }
 
-#[tool_handler]
+#[tool_handler(router = self.tool_router)]
 impl ServerHandler for VerpraxMcpServer {
-    fn get_info(&self) -> ServerInfo {
-        ServerInfo {
-            instructions: Some(SERVER_INSTRUCTIONS.to_string()),
-            capabilities: ServerCapabilities::builder()
+    fn get_info(&self) -> ServerConfig {
+        let mut impl_info = Implementation::from_build_env();
+        impl_info.name = SERVER_NAME.to_string();
+        impl_info.version = env!("CARGO_PKG_VERSION").to_string();
+        ServerConfig::new(
+            ServerCapabilities::builder()
                 .enable_tools()
                 .enable_resources()
                 .enable_prompts()
                 .build(),
-            server_info: Implementation {
-                name: SERVER_NAME.to_string(),
-                version: env!("CARGO_PKG_VERSION").to_string(),
-                ..Default::default()
-            },
-            ..Default::default()
-        }
+        )
+        .with_server_info(impl_info)
+        .with_instructions(SERVER_INSTRUCTIONS.to_string())
     }
 
     async fn list_resources(
         &self,
-        _request: Option<PaginatedRequestParam>,
+        _request: Option<PaginatedRequestParams>,
         _context: RequestContext<RoleServer>,
     ) -> Result<ListResourcesResult, McpError> {
         let entries = [
-            ("verprax://workspace/overview", "Workspace Overview", "Active workspace profile, stack, git state, and evidence counts"),
-            ("verprax://workspace/behaviour", "Workspace Behaviour", "Observed runtime workflows and persistent behaviour memory"),
-            ("verprax://workspace/dependencies", "System Dependencies", "Typed behaviour graph edges and detected frameworks"),
-            ("verprax://workspace/failures", "Workspace Failures", "Historical runtime error spans and failed verification runs"),
-            ("verprax://workspace/contracts", "Reality Contracts", "Indexed Reality Contracts with schema vs runtime status"),
-            ("verprax://workspace/regressions", "Regression Evidence", "Behavioural drift comparison across observed executions"),
-            ("verprax://workspace/verification", "Verification Evidence", "Recorded verification runs with provenance classification"),
+            (
+                "verprax://workspace/overview",
+                "Workspace Overview",
+                "Active workspace profile, stack, git state, and evidence counts",
+            ),
+            (
+                "verprax://workspace/behaviour",
+                "Workspace Behaviour",
+                "Observed runtime workflows and persistent behaviour memory",
+            ),
+            (
+                "verprax://workspace/dependencies",
+                "System Dependencies",
+                "Typed behaviour graph edges and detected frameworks",
+            ),
+            (
+                "verprax://workspace/failures",
+                "Workspace Failures",
+                "Historical runtime error spans and failed verification runs",
+            ),
+            (
+                "verprax://workspace/contracts",
+                "Reality Contracts",
+                "Indexed Reality Contracts with schema vs runtime status",
+            ),
+            (
+                "verprax://workspace/regressions",
+                "Regression Evidence",
+                "Behavioural drift comparison across observed executions",
+            ),
+            (
+                "verprax://workspace/verification",
+                "Verification Evidence",
+                "Recorded verification runs with provenance classification",
+            ),
         ];
         let resources = entries
             .into_iter()
             .map(|(uri, name, desc)| {
-                Annotated::new(
-                    RawResource {
-                        uri: uri.to_string(),
-                        name: name.to_string(),
-                        description: Some(desc.to_string()),
-                        mime_type: Some("application/json".to_string()),
-                        size: None,
-                    },
-                    None,
-                )
+                Resource::new(uri, name)
+                    .with_description(desc)
+                    .with_mime_type("application/json")
             })
             .collect();
         Ok(ListResourcesResult {
             resources,
-            next_cursor: None,
+            ..Default::default()
         })
     }
 
     async fn read_resource(
         &self,
-        request: ReadResourceRequestParam,
+        request: ReadResourceRequestParams,
         _context: RequestContext<RoleServer>,
-    ) -> Result<ReadResourceResult, McpError> {
+    ) -> Result<ReadResourceResponse, McpError> {
         let (ws_id, profile) = self
             .resolve_active_profile()
             .await
             .map_err(|e| McpError::internal_error(e, None))?;
         let uri = request.uri.as_str();
         let events = self.db.list_events(&ws_id, 300).await.unwrap_or_default();
-        let workflows = discover_workflows(ProjectId(Uuid::nil()), EnvironmentId(Uuid::nil()), &events);
+        let workflows =
+            discover_workflows(ProjectId(Uuid::nil()), EnvironmentId(Uuid::nil()), &events);
         let contracts = self.db.list_contracts(&ws_id).await.unwrap_or_default();
-        let verifications = self.db.list_verification_results(&ws_id, 25).await.unwrap_or_default();
-        let memory = self.db.search_behaviour_memory(&ws_id, None, 25).await.unwrap_or_default();
+        let verifications = self
+            .db
+            .list_verification_results(&ws_id, 25)
+            .await
+            .unwrap_or_default();
+        let memory = self
+            .db
+            .search_behaviour_memory(&ws_id, None, 25)
+            .await
+            .unwrap_or_default();
 
         let body = match uri {
             "verprax://workspace/overview" => serde_json::json!({
@@ -1608,10 +1926,10 @@ impl ServerHandler for VerpraxMcpServer {
                 "workflows": workflows,
                 "memory": memory
             }),
-            "verprax://workspace/dependencies" => serde_json::to_value(
-                build_behaviour_graph(ProjectId(Uuid::nil()), &events),
-            )
-            .unwrap_or_default(),
+            "verprax://workspace/dependencies" => {
+                serde_json::to_value(build_behaviour_graph(ProjectId(Uuid::nil()), &events))
+                    .unwrap_or_default()
+            }
             "verprax://workspace/failures" => serde_json::json!({
                 "runtime_errors": events.iter().filter(|e| e.status != EventStatus::Success).take(20).collect::<Vec<_>>(),
                 "failed_verifications": verifications.iter().filter(|v| v.status == "failed").collect::<Vec<_>>()
@@ -1621,15 +1939,25 @@ impl ServerHandler for VerpraxMcpServer {
                 let mid = events.len() / 2;
                 let findings = if mid > 0 {
                     compare_behaviour(
-                        &discover_workflows(ProjectId(Uuid::nil()), EnvironmentId(Uuid::nil()), &events[mid..]),
-                        &discover_workflows(ProjectId(Uuid::nil()), EnvironmentId(Uuid::nil()), &events[..mid]),
+                        &discover_workflows(
+                            ProjectId(Uuid::nil()),
+                            EnvironmentId(Uuid::nil()),
+                            &events[mid..],
+                        ),
+                        &discover_workflows(
+                            ProjectId(Uuid::nil()),
+                            EnvironmentId(Uuid::nil()),
+                            &events[..mid],
+                        ),
                     )
                 } else {
                     vec![]
                 };
                 serde_json::json!({ "findings": findings })
             }
-            "verprax://workspace/verification" => serde_json::json!({ "verifications": verifications }),
+            "verprax://workspace/verification" => {
+                serde_json::json!({ "verifications": verifications })
+            }
             _ => {
                 return Err(McpError::resource_not_found(
                     format!("Unknown Verprax resource URI: {uri}"),
@@ -1638,47 +1966,77 @@ impl ServerHandler for VerpraxMcpServer {
             }
         };
 
-        Ok(ReadResourceResult {
-            contents: vec![ResourceContents::text(
+        Ok(ReadResourceResult::new(vec![
+            ResourceContents::text(
                 serde_json::to_string_pretty(&body).unwrap_or_else(|_| "{}".into()),
                 request.uri,
-            )],
-        })
+            )
+            .with_mime_type("application/json"),
+        ])
+        .into())
     }
 
     async fn list_prompts(
         &self,
-        _request: Option<PaginatedRequestParam>,
+        _request: Option<PaginatedRequestParams>,
         _context: RequestContext<RoleServer>,
     ) -> Result<ListPromptsResult, McpError> {
         let prompts = vec![
-            Prompt::new("understand_project", Some("Discover workspace structure, contracts, memory, and test commands"), Some(vec![])),
+            Prompt::new(
+                "understand_project",
+                Some("Discover workspace structure, contracts, memory, and test commands"),
+                Some(vec![]),
+            ),
             Prompt::new(
                 "investigate_bug",
-                Some("Correlate a reported bug with historical failures, runtime errors, and workspace context"),
-                Some(vec![PromptArgument {
-                    name: "symptom".into(),
-                    description: Some("Error message, failing test, or bug symptom".into()),
-                    required: Some(true),
-                }]),
+                Some(
+                    "Correlate a reported bug with historical failures, runtime errors, and workspace context",
+                ),
+                Some(vec![
+                    PromptArgument::new("symptom")
+                        .with_description("Error message, failing test, or bug symptom")
+                        .with_required(true),
+                ]),
             ),
-            Prompt::new("review_code_change", Some("Analyze active git changes against workflows, contracts, and regression risks"), Some(vec![])),
-            Prompt::new("identify_regressions", Some("Compare execution results and workflows against previous baselines"), Some(vec![])),
-            Prompt::new("verify_feature", Some("Generate a verification plan, run native tests, and record evidence"), Some(vec![])),
-            Prompt::new("reproduce_failure", Some("Prepare safe non-production reproduction steps for an observed failure"), Some(vec![])),
-            Prompt::new("explain_workflow", Some("Inspect an observed workflow and its dependencies with provenance"), Some(vec![])),
+            Prompt::new(
+                "review_code_change",
+                Some(
+                    "Analyze active git changes against workflows, contracts, and regression risks",
+                ),
+                Some(vec![]),
+            ),
+            Prompt::new(
+                "identify_regressions",
+                Some("Compare execution results and workflows against previous baselines"),
+                Some(vec![]),
+            ),
+            Prompt::new(
+                "verify_feature",
+                Some("Generate a verification plan, run native tests, and record evidence"),
+                Some(vec![]),
+            ),
+            Prompt::new(
+                "reproduce_failure",
+                Some("Prepare safe non-production reproduction steps for an observed failure"),
+                Some(vec![]),
+            ),
+            Prompt::new(
+                "explain_workflow",
+                Some("Inspect an observed workflow and its dependencies with provenance"),
+                Some(vec![]),
+            ),
         ];
         Ok(ListPromptsResult {
             prompts,
-            next_cursor: None,
+            ..Default::default()
         })
     }
 
     async fn get_prompt(
         &self,
-        request: GetPromptRequestParam,
+        request: GetPromptRequestParams,
         _context: RequestContext<RoleServer>,
-    ) -> Result<GetPromptResult, McpError> {
+    ) -> Result<GetPromptResponse, McpError> {
         let symptom = request
             .arguments
             .as_ref()
@@ -1702,10 +2060,11 @@ impl ServerHandler for VerpraxMcpServer {
             }
         };
 
-        Ok(GetPromptResult {
-            description: Some(format!("Verprax autonomous workflow: {}", request.name)),
-            messages: vec![PromptMessage::new_text(PromptMessageRole::User, instruction)],
-        })
+        Ok(
+            GetPromptResult::new(vec![PromptMessage::new_text(Role::User, instruction)])
+                .with_description(format!("Verprax autonomous workflow: {}", request.name))
+                .into(),
+        )
     }
 }
 
@@ -1767,7 +2126,9 @@ async fn main() -> anyhow::Result<()> {
                     seen_hashes: Arc::new(Mutex::new(HashSet::new())),
                 });
                 let listener = tokio::net::TcpListener::bind(otlp_addr).await?;
-                tracing::info!("OTLP/HTTP trace receiver listening on http://{otlp_addr}/v1/traces");
+                tracing::info!(
+                    "OTLP/HTTP trace receiver listening on http://{otlp_addr}/v1/traces"
+                );
                 tokio::spawn(async move {
                     if let Err(err) = axum::serve(listener, otlp_router).await {
                         tracing::error!(error = %err, "OTLP receiver stopped");
@@ -1783,7 +2144,9 @@ async fn main() -> anyhow::Result<()> {
                     "Starting headless MCP server (STDIO)"
                 );
                 let service = VerpraxMcpServer::new(db, workspace);
-                rmcp::serve_server(service, (tokio::io::stdin(), tokio::io::stdout())).await?;
+                let running =
+                    rmcp::serve_server(service, (tokio::io::stdin(), tokio::io::stdout())).await?;
+                running.waiting().await?;
             } else {
                 let http_addr: SocketAddr = bind.parse()?;
                 ensure_loopback_bind(&http_addr, allow_non_loopback)
@@ -1791,10 +2154,7 @@ async fn main() -> anyhow::Result<()> {
 
                 let db_clone = db.clone();
                 let ws_clone = workspace.clone();
-                let http_config = StreamableHttpServerConfig {
-                    stateful_mode: false,
-                    ..Default::default()
-                };
+                let http_config = StreamableHttpServerConfig::default();
                 let http_service = StreamableHttpService::new(
                     move || Ok(VerpraxMcpServer::new(db_clone.clone(), ws_clone.clone())),
                     Arc::new(LocalSessionManager::default()),

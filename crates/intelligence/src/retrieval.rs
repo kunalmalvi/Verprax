@@ -101,7 +101,12 @@ pub fn query_project_intelligence(
     let mut ranked: Vec<RankedIntelligenceItem> = Vec::new();
 
     for wf in workflows {
-        let haystack = format!("{} {} {}", wf.name, wf.services.join(" "), wf.steps.join(" "));
+        let haystack = format!(
+            "{} {} {}",
+            wf.name,
+            wf.services.join(" "),
+            wf.steps.join(" ")
+        );
         let score = score_tokens(&tokens, &haystack);
         if score > 0 {
             ranked.push(RankedIntelligenceItem {
@@ -218,8 +223,20 @@ pub fn compute_change_risk(
     let mut factors: Vec<String> = Vec::new();
 
     let high_risk_keywords = [
-        "auth", "security", "crypto", "token", "migration", "schema", "database", "db", "sql",
-        "payment", "billing", "order", "executor", "mcp",
+        "auth",
+        "security",
+        "crypto",
+        "token",
+        "migration",
+        "schema",
+        "database",
+        "db",
+        "sql",
+        "payment",
+        "billing",
+        "order",
+        "executor",
+        "mcp",
     ];
     let sensitive_hits: Vec<String> = changed_files
         .iter()
@@ -233,7 +250,12 @@ pub fn compute_change_risk(
         score += 30;
         factors.push(format!(
             "Touches sensitive subsystem files ({})",
-            sensitive_hits.iter().take(4).cloned().collect::<Vec<_>>().join(", ")
+            sensitive_hits
+                .iter()
+                .take(4)
+                .cloned()
+                .collect::<Vec<_>>()
+                .join(", ")
         ));
     }
 
@@ -285,7 +307,8 @@ pub fn rank_root_cause_hypotheses(
     failed_verifications: &[&VerificationRecord],
     changed_files: &[String],
 ) -> Vec<RootCauseHypothesis> {
-    let mut map: BTreeMap<String, (usize, Vec<String>, Vec<usize>, EvidenceClass)> = BTreeMap::new();
+    let mut map: BTreeMap<String, (usize, Vec<String>, Vec<usize>, EvidenceClass)> =
+        BTreeMap::new();
 
     for (path, line, score) in code_hits {
         let entry = map
@@ -314,33 +337,41 @@ pub fn rank_root_cause_hypotheses(
     for f in changed_files {
         if let Some(entry) = map.get_mut(f) {
             entry.0 += 4;
-            entry.1.push("Recently modified in active git working tree".into());
+            entry
+                .1
+                .push("Recently modified in active git working tree".into());
         }
     }
 
     let mut out: Vec<RootCauseHypothesis> = map
         .into_iter()
-        .map(|(candidate_file, (score, reasons, mut line_hints, evidence_class))| {
-            line_hints.sort_unstable();
-            line_hints.dedup();
-            let confidence = if score >= 12 {
-                "high"
-            } else if score >= 6 {
-                "medium"
-            } else {
-                "low"
-            };
-            RootCauseHypothesis {
-                candidate_file,
-                confidence: confidence.into(),
-                score,
-                evidence_class,
-                reasons,
-                line_hints,
-            }
-        })
+        .map(
+            |(candidate_file, (score, reasons, mut line_hints, evidence_class))| {
+                line_hints.sort_unstable();
+                line_hints.dedup();
+                let confidence = if score >= 12 {
+                    "high"
+                } else if score >= 6 {
+                    "medium"
+                } else {
+                    "low"
+                };
+                RootCauseHypothesis {
+                    candidate_file,
+                    confidence: confidence.into(),
+                    score,
+                    evidence_class,
+                    reasons,
+                    line_hints,
+                }
+            },
+        )
         .collect();
-    out.sort_by(|a, b| b.score.cmp(&a.score).then_with(|| a.candidate_file.cmp(&b.candidate_file)));
+    out.sort_by(|a, b| {
+        b.score
+            .cmp(&a.score)
+            .then_with(|| a.candidate_file.cmp(&b.candidate_file))
+    });
     out.truncate(8);
     out
 }
@@ -394,8 +425,11 @@ pub fn prepare_scenario_for_harness(
         safety_classification: format!("non_production_{risk_level}_risk"),
         execution_mode: "native_harness_with_host_approval".into(),
         preconditions: vec![
-            format!("Verify target environment '{target_environment}' is non-production and isolated."),
-            "Obtain explicit host/user permission before executing mutating or network commands.".into(),
+            format!(
+                "Verify target environment '{target_environment}' is non-production and isolated."
+            ),
+            "Obtain explicit host/user permission before executing mutating or network commands."
+                .into(),
         ],
         steps: steps.to_vec(),
         expected_outcomes: assertions.to_vec(),
@@ -420,7 +454,7 @@ pub fn correlate_failure_evidence<'a>(
             if s > 0 { Some((s, e)) } else { None }
         })
         .collect();
-    scored_events.sort_by(|a, b| b.0.cmp(&a.0));
+    scored_events.sort_by_key(|a| std::cmp::Reverse(a.0));
     let error_events = scored_events.into_iter().take(15).map(|(_, e)| e).collect();
 
     let mut scored_vers: Vec<(usize, &'a VerificationRecord)> = verifications
@@ -438,7 +472,7 @@ pub fn correlate_failure_evidence<'a>(
             if s > 0 { Some((s, v)) } else { None }
         })
         .collect();
-    scored_vers.sort_by(|a, b| b.0.cmp(&a.0));
+    scored_vers.sort_by_key(|a| std::cmp::Reverse(a.0));
     let failed_verifications = scored_vers.into_iter().take(10).map(|(_, v)| v).collect();
 
     (error_events, failed_verifications)

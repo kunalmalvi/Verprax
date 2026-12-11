@@ -13,4 +13,3 @@ serde_yaml_ng = { workspace = true }
 thiserror = { workspace = true }
 uuid = { workspace = true }
 verprax-domain = { workspace = true }
-verprax-security = { workspace = true }

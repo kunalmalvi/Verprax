@@ -55,8 +55,14 @@ impl InMemoryOrderService {
             duration_ms: 45,
             status: Some(EventStatus::Success),
             attributes: BTreeMap::from([
-                ("http.header.authorization".into(), serde_json::json!("Bearer fixture-secret-token")),
-                ("order.idempotency_key".into(), serde_json::json!(idempotency_key)),
+                (
+                    "http.header.authorization".into(),
+                    serde_json::json!("Bearer fixture-secret-token"),
+                ),
+                (
+                    "order.idempotency_key".into(),
+                    serde_json::json!(idempotency_key),
+                ),
             ]),
         }];
 
@@ -97,7 +103,8 @@ impl InMemoryOrderService {
             amount_cents,
         };
         self.orders.push(order.clone());
-        self.by_key.insert(idempotency_key.into(), order.order_id.clone());
+        self.by_key
+            .insert(idempotency_key.into(), order.order_id.clone());
 
         spans.push(RawOtlpSpan {
             event_id: None,
@@ -134,7 +141,9 @@ mod tests {
     use std::collections::HashSet;
     use uuid::Uuid;
     use verprax_database::LocalDatabase;
-    use verprax_domain::{EnvironmentId, EvidenceClass, ProjectId, RegressionKind, VerificationRecord};
+    use verprax_domain::{
+        EnvironmentId, EvidenceClass, ProjectId, RegressionKind, VerificationRecord,
+    };
     use verprax_intelligence::{
         assess_change_impact, compare_behaviour, discover_workflows, parse_and_validate_contract,
         prepare_scenario_for_harness,
@@ -212,9 +221,11 @@ mod tests {
 
         // 4. Compare baseline vs candidate -> detects ConfirmedRegression
         let findings = compare_behaviour(&baseline_wf, &candidate_wf);
-        assert!(findings
-            .iter()
-            .any(|f| f.classification == RegressionKind::ConfirmedRegression));
+        assert!(
+            findings
+                .iter()
+                .any(|f| f.classification == RegressionKind::ConfirmedRegression)
+        );
 
         // 5. Change impact consumes real persisted workflows & contracts
         let impact = assess_change_impact(
@@ -225,7 +236,11 @@ mod tests {
             &[],
         );
         assert!(!impact.affected_workflows.is_empty());
-        assert!(impact.related_contracts.contains(&"order-idempotency".to_string()));
+        assert!(
+            impact
+                .related_contracts
+                .contains(&"order-idempotency".to_string())
+        );
 
         // 6. Scenario preparation blocks production and guides harness execution in testing
         let prod_prep = prepare_scenario_for_harness(

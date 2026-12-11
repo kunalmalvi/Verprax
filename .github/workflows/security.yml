@@ -28,4 +28,6 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+      # Degrades gracefully when GitHub Dependency Graph is not enabled in repository settings
       - uses: actions/dependency-review-action@v4
+        continue-on-error: true

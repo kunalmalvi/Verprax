@@ -1,8 +1,8 @@
 use chrono::{DateTime, Duration as ChronoDuration, Utc};
 use serde::{Deserialize, Serialize};
 use sqlx::{
-    sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions},
     Row, SqlitePool,
+    sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions},
 };
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -73,10 +73,10 @@ pub struct LocalDatabase {
 impl LocalDatabase {
     /// Resolves the default OS-local SQLite path (`~/.local/share/verprax/verprax.db` or `VERPRAX_DB_PATH`).
     pub fn default_db_path() -> PathBuf {
-        if let Ok(custom) = std::env::var("VERPRAX_DB_PATH") {
-            if !custom.trim().is_empty() {
-                return PathBuf::from(custom.trim());
-            }
+        if let Ok(custom) = std::env::var("VERPRAX_DB_PATH")
+            && !custom.trim().is_empty()
+        {
+            return PathBuf::from(custom.trim());
         }
         let base = dirs::data_local_dir().unwrap_or_else(|| PathBuf::from("."));
         base.join("verprax").join("verprax.db")
@@ -470,7 +470,10 @@ impl LocalDatabase {
         Ok(())
     }
 
-    pub async fn list_contracts(&self, workspace_id: &str) -> Result<Vec<StoredContract>, sqlx::Error> {
+    pub async fn list_contracts(
+        &self,
+        workspace_id: &str,
+    ) -> Result<Vec<StoredContract>, sqlx::Error> {
         let rows = sqlx::query(
             r#"
             SELECT id, workspace_id, contract_key, name, version, source_path, raw_yaml,
@@ -497,8 +500,10 @@ impl LocalDatabase {
                 raw_yaml: r.get("raw_yaml"),
                 schema_valid: r.get::<i64, _>("schema_valid") != 0,
                 runtime_verified: r.get::<i64, _>("runtime_verified") != 0,
-                errors: serde_json::from_str(&r.get::<String, _>("errors_json")).unwrap_or_default(),
-                warnings: serde_json::from_str(&r.get::<String, _>("warnings_json")).unwrap_or_default(),
+                errors: serde_json::from_str(&r.get::<String, _>("errors_json"))
+                    .unwrap_or_default(),
+                warnings: serde_json::from_str(&r.get::<String, _>("warnings_json"))
+                    .unwrap_or_default(),
                 mapped_services: serde_json::from_str(&r.get::<String, _>("mapped_services_json"))
                     .unwrap_or_default(),
                 updated_at: r.get("updated_at"),
@@ -541,7 +546,10 @@ impl LocalDatabase {
         Ok(())
     }
 
-    pub async fn list_scenarios(&self, workspace_id: &str) -> Result<Vec<StoredScenario>, sqlx::Error> {
+    pub async fn list_scenarios(
+        &self,
+        workspace_id: &str,
+    ) -> Result<Vec<StoredScenario>, sqlx::Error> {
         let rows = sqlx::query(
             r#"
             SELECT id, workspace_id, title, category, source_workflow, target_environment,
@@ -570,7 +578,8 @@ impl LocalDatabase {
                     target_environment: r.get("target_environment"),
                     risk_level: r.get("risk_level"),
                     evidence_class: EvidenceClass::parse(&ev_cls),
-                    steps: serde_json::from_str(&r.get::<String, _>("steps_json")).unwrap_or_default(),
+                    steps: serde_json::from_str(&r.get::<String, _>("steps_json"))
+                        .unwrap_or_default(),
                     assertions: serde_json::from_str(&r.get::<String, _>("assertions_json"))
                         .unwrap_or_default(),
                     prohibited: serde_json::from_str(&r.get::<String, _>("prohibited_json"))
@@ -676,8 +685,10 @@ impl LocalDatabase {
                     git_commit: r.get("git_commit"),
                     summary: r.get("summary"),
                     redacted_output: r.get("redacted_output"),
-                    affected_files: serde_json::from_str(&r.get::<String, _>("affected_files_json"))
-                        .unwrap_or_default(),
+                    affected_files: serde_json::from_str(
+                        &r.get::<String, _>("affected_files_json"),
+                    )
+                    .unwrap_or_default(),
                     artifact_refs: serde_json::from_str(&r.get::<String, _>("artifact_refs_json"))
                         .unwrap_or_default(),
                     artifact_sha256: r.get("artifact_sha256"),
@@ -782,11 +793,10 @@ impl LocalDatabase {
         let (integrity,): (String,) = sqlx::query_as("PRAGMA integrity_check")
             .fetch_one(&self.pool)
             .await?;
-        let (applied_migrations,): (i64,) =
-            sqlx::query_as("SELECT COUNT(*) FROM _sqlx_migrations")
-                .fetch_one(&self.pool)
-                .await
-                .unwrap_or((0,));
+        let (applied_migrations,): (i64,) = sqlx::query_as("SELECT COUNT(*) FROM _sqlx_migrations")
+            .fetch_one(&self.pool)
+            .await
+            .unwrap_or((0,));
         let (workspace_count,): (i64,) = sqlx::query_as("SELECT COUNT(*) FROM workspaces")
             .fetch_one(&self.pool)
             .await?;
@@ -819,11 +829,33 @@ mod tests {
     async fn supports_duplicate_workspace_folder_names_without_collision() {
         let db = LocalDatabase::open_in_memory().await.unwrap();
         let ws1 = db
-            .upsert_workspace("ws-aaa", "api", "api", "/team-a/api", None, Some("main"), &[], &[], &[], &[])
+            .upsert_workspace(
+                "ws-aaa",
+                "api",
+                "api",
+                "/team-a/api",
+                None,
+                Some("main"),
+                &[],
+                &[],
+                &[],
+                &[],
+            )
             .await
             .unwrap();
         let ws2 = db
-            .upsert_workspace("ws-bbb", "api", "api", "/team-b/api", None, Some("main"), &[], &[], &[], &[])
+            .upsert_workspace(
+                "ws-bbb",
+                "api",
+                "api",
+                "/team-b/api",
+                None,
+                Some("main"),
+                &[],
+                &[],
+                &[],
+                &[],
+            )
             .await
             .unwrap();
         assert_ne!(ws1, ws2);
@@ -836,9 +868,20 @@ mod tests {
     #[tokio::test]
     async fn enforces_harness_reported_vs_artifact_correlated_provenance() {
         let db = LocalDatabase::open_in_memory().await.unwrap();
-        db.upsert_workspace("ws-1", "demo", "demo", "/demo", None, None, &[], &[], &[], &[])
-            .await
-            .unwrap();
+        db.upsert_workspace(
+            "ws-1",
+            "demo",
+            "demo",
+            "/demo",
+            None,
+            None,
+            &[],
+            &[],
+            &[],
+            &[],
+        )
+        .await
+        .unwrap();
 
         let self_reported = VerificationRecord {
             id: "ver-1".into(),

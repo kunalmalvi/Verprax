@@ -8,7 +8,5 @@ license.workspace = true
 regex = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
-sha2 = { workspace = true }
-hex = { workspace = true }
 url = { workspace = true }
 verprax-domain = { workspace = true }

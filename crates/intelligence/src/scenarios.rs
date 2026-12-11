@@ -56,7 +56,10 @@ pub fn generate_deterministic_scenarios(workflow: &DiscoveredWorkflow) -> Vec<Sc
             steps: base_steps.clone(),
             assertions: vec![
                 "All workflow spans finish with status=success".into(),
-                format!("Total duration remains within p95 threshold ({}ms)", workflow.p95_duration_ms.max(250)),
+                format!(
+                    "Total duration remains within p95 threshold ({}ms)",
+                    workflow.p95_duration_ms.max(250)
+                ),
             ],
             prohibited_side_effects: vec!["No unredacted secrets emitted in telemetry".into()],
         },
@@ -70,7 +73,9 @@ pub fn generate_deterministic_scenarios(workflow: &DiscoveredWorkflow) -> Vec<Sc
             approved: false,
             evidence_class: EvidenceClass::Declared,
             steps: base_steps.clone(),
-            assertions: vec!["Repeated submission does not create duplicate state mutations".into()],
+            assertions: vec![
+                "Repeated submission does not create duplicate state mutations".into(),
+            ],
             prohibited_side_effects: vec!["Double-charge or duplicate session record".into()],
         },
         ScenarioDefinition {
@@ -87,7 +92,9 @@ pub fn generate_deterministic_scenarios(workflow: &DiscoveredWorkflow) -> Vec<Sc
                 "Downstream timeout is surfaced cleanly without hanging worker threads".into(),
                 "Partial state transitions roll back deterministically".into(),
             ],
-            prohibited_side_effects: vec!["Orphaned uncommitted records or leaked credentials".into()],
+            prohibited_side_effects: vec![
+                "Orphaned uncommitted records or leaked credentials".into(),
+            ],
         },
     ]
 }

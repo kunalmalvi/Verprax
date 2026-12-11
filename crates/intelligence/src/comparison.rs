@@ -108,12 +108,15 @@ pub fn assess_change_impact(
     contracts: &[(String, Vec<String>)], // (contract_key_or_name, mapped_services)
     recent_verifications: &[VerificationRecord],
 ) -> ChangeAssessment {
+    const PATH_STOPWORDS: &[&str] = &[
+        "src", "lib", "mod", "index", "main", "test", "tests", "crates", "apps", "pkg", "cmd",
+    ];
     let tokens: BTreeSet<String> = changed_files
         .iter()
         .flat_map(|f| {
             f.to_ascii_lowercase()
-                .split(|c: char| !c.is_ascii_alphanumeric() && c != '-' && c != '_')
-                .filter(|t| t.len() >= 3)
+                .split(|c: char| !c.is_ascii_alphanumeric())
+                .filter(|t| t.len() >= 3 && !PATH_STOPWORDS.contains(t))
                 .map(String::from)
                 .collect::<Vec<_>>()
         })
@@ -157,12 +160,20 @@ pub fn assess_change_impact(
     let mut historical_failures: Vec<String> = workflows
         .iter()
         .filter(|w| w.error_rate > 0.0)
-        .map(|w| format!("{} ({:.1}% observed error rate)", w.name, w.error_rate * 100.0))
+        .map(|w| {
+            format!(
+                "{} ({:.1}% observed error rate)",
+                w.name,
+                w.error_rate * 100.0
+            )
+        })
         .collect();
 
     for ver in recent_verifications.iter().filter(|v| v.status == "failed") {
         let touches_file = ver.affected_files.iter().any(|f| changed_files.contains(f))
-            || tokens.iter().any(|t| ver.command_or_scenario.to_ascii_lowercase().contains(t));
+            || tokens
+                .iter()
+                .any(|t| ver.command_or_scenario.to_ascii_lowercase().contains(t));
         if touches_file || tokens.is_empty() {
             historical_failures.push(format!(
                 "[{}] {} failed: {}",
@@ -197,7 +208,12 @@ pub fn assess_change_impact(
     if suggested_scenarios.is_empty() && !changed_files.is_empty() {
         suggested_scenarios.push(format!(
             "Run targeted unit & integration tests covering modified files ({})",
-            changed_files.iter().take(5).cloned().collect::<Vec<_>>().join(", ")
+            changed_files
+                .iter()
+                .take(5)
+                .cloned()
+                .collect::<Vec<_>>()
+                .join(", ")
         ));
     }
 

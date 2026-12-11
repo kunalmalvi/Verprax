@@ -1,8 +1,8 @@
 use axum::{
+    Json, Router,
     extract::{DefaultBodyLimit, State},
     http::{HeaderMap, StatusCode},
     routing::post,
-    Json, Router,
 };
 use chrono::{DateTime, TimeZone, Utc};
 use serde::{Deserialize, Serialize};
@@ -17,7 +17,7 @@ use verprax_database::LocalDatabase;
 use verprax_domain::{
     CanonicalEvent, EnvironmentId, EventCategory, EventStatus, EvidenceClass, ProjectId,
 };
-use verprax_security::{redact_attributes, RedactionPolicy};
+use verprax_security::{RedactionPolicy, redact_attributes};
 
 /// Maximum OTLP HTTP request body size (2 MiB) to protect the local MCP process from telemetry floods.
 pub const MAX_OTLP_BODY_BYTES: usize = 2 * 1024 * 1024;
@@ -60,7 +60,9 @@ pub struct IngestionBatchReport {
 }
 
 /// Parses standard OpenTelemetry OTLP/HTTP JSON (`resourceSpans -> scopeSpans -> spans`) into `RawOtlpSpan`s.
-pub fn parse_otlp_json_payload(payload: &serde_json::Value) -> Result<Vec<RawOtlpSpan>, IngestionError> {
+pub fn parse_otlp_json_payload(
+    payload: &serde_json::Value,
+) -> Result<Vec<RawOtlpSpan>, IngestionError> {
     let mut out = Vec::new();
     let Some(resource_spans) = payload.get("resourceSpans").and_then(|v| v.as_array()) else {
         return Ok(out);
@@ -74,12 +76,11 @@ pub fn parse_otlp_json_payload(payload: &serde_json::Value) -> Result<Vec<RawOtl
             .and_then(|a| a.as_array())
         {
             for attr in res_attrs {
-                if attr.get("key").and_then(|k| k.as_str()) == Some("service.name") {
-                    if let Some(sv) = attr.get("value").and_then(extract_otlp_any_value) {
-                        if let Some(s) = sv.as_str() {
-                            service_name = s.to_string();
-                        }
-                    }
+                if attr.get("key").and_then(|k| k.as_str()) == Some("service.name")
+                    && let Some(sv) = attr.get("value").and_then(extract_otlp_any_value)
+                    && let Some(s) = sv.as_str()
+                {
+                    service_name = s.to_string();
                 }
             }
         }
@@ -140,10 +141,10 @@ pub fn parse_otlp_json_payload(payload: &serde_json::Value) -> Result<Vec<RawOtl
                 let mut attributes = BTreeMap::new();
                 if let Some(arr) = sp.get("attributes").and_then(|v| v.as_array()) {
                     for attr in arr {
-                        if let Some(key) = attr.get("key").and_then(|k| k.as_str()) {
-                            if let Some(val) = attr.get("value").and_then(extract_otlp_any_value) {
-                                attributes.insert(key.to_string(), val);
-                            }
+                        if let Some(key) = attr.get("key").and_then(|k| k.as_str())
+                            && let Some(val) = attr.get("value").and_then(extract_otlp_any_value)
+                        {
+                            attributes.insert(key.to_string(), val);
                         }
                     }
                 }
@@ -178,10 +179,10 @@ fn extract_otlp_any_value(v: &serde_json::Value) -> Option<serde_json::Value> {
     if let Some(s) = v.get("stringValue").and_then(|x| x.as_str()) {
         return Some(serde_json::Value::String(s.to_string()));
     }
-    if let Some(i) = v
-        .get("intValue")
-        .and_then(|x| x.as_i64().or_else(|| x.as_str().and_then(|s| s.parse().ok())))
-    {
+    if let Some(i) = v.get("intValue").and_then(|x| {
+        x.as_i64()
+            .or_else(|| x.as_str().and_then(|s| s.parse().ok()))
+    }) {
         return Some(serde_json::json!(i));
     }
     if let Some(d) = v.get("doubleValue").and_then(|x| x.as_f64()) {
@@ -321,7 +322,9 @@ async fn handle_otlp_traces(
             tracing::error!(error = %err, "Failed to persist OTLP telemetry batch");
             return (
                 StatusCode::INTERNAL_SERVER_ERROR,
-                Json(serde_json::json!({ "status": "error", "message": "failed to store telemetry" })),
+                Json(
+                    serde_json::json!({ "status": "error", "message": "failed to store telemetry" }),
+                ),
             );
         }
     };
@@ -422,7 +425,10 @@ mod tests {
             &RedactionPolicy::default(),
         );
         assert_eq!(r1.accepted.len(), 1);
-        assert_eq!(r1.accepted[0].evidence_class, EvidenceClass::RuntimeObserved);
+        assert_eq!(
+            r1.accepted[0].evidence_class,
+            EvidenceClass::RuntimeObserved
+        );
         assert_eq!(r1.redacted_field_count, 2);
 
         let r2 = ingest_otlp_batch(

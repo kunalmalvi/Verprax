@@ -93,7 +93,12 @@ pub fn parse_and_validate_contract(raw_yaml: &str) -> ContractValidationReport {
     if parsed.scope.environments.is_empty() {
         errors.push("scope.environments must declare at least one target environment".into());
     }
-    if parsed.scope.environments.iter().any(|e| e.eq_ignore_ascii_case("production")) {
+    if parsed
+        .scope
+        .environments
+        .iter()
+        .any(|e| e.eq_ignore_ascii_case("production"))
+    {
         warnings.push(
             "Scope includes 'production': active execution remains blocked by default unless explicitly overridden.".into(),
         );
@@ -123,7 +128,10 @@ pub fn parse_and_validate_contract(raw_yaml: &str) -> ContractValidationReport {
     }
 
     if parsed.verification.methods.is_empty() {
-        errors.push("verification.methods must list at least one method (api, browser, state_assertion)".into());
+        errors.push(
+            "verification.methods must list at least one method (api, browser, state_assertion)"
+                .into(),
+        );
     }
 
     ContractValidationReport {

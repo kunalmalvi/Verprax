@@ -84,13 +84,13 @@ pub fn resolve_workspace_root(
         )));
     }
 
-    if let Some(cwd) = host_cwd {
-        if cwd.is_dir() {
-            if let Some(found) = find_marker_root(cwd, 4) {
-                return Ok((found, "host_configured_cwd".into()));
-            }
-            return Ok((canonical_or_self(cwd), "host_configured_cwd".into()));
+    if let Some(cwd) = host_cwd
+        && cwd.is_dir()
+    {
+        if let Some(found) = find_marker_root(cwd, 4) {
+            return Ok((found, "host_configured_cwd".into()));
         }
+        return Ok((canonical_or_self(cwd), "host_configured_cwd".into()));
     }
 
     const ENV_KEY: &str = "VERPRAX_WORKSPACE_ROOT";
@@ -137,10 +137,10 @@ fn find_marker_root(start: &Path, max_depth: usize) -> Option<PathBuf> {
 
     for _ in 0..=max_depth {
         // Never scan the user's entire home directory as a workspace root
-        if let Some(ref h) = home {
-            if &current == h {
-                break;
-            }
+        if let Some(ref h) = home
+            && &current == h
+        {
+            break;
         }
         if WORKSPACE_MARKERS.iter().any(|m| current.join(m).exists()) {
             return Some(current);
@@ -185,20 +185,29 @@ pub fn profile_workspace(
         build_tools.push("cargo".into());
         test_commands.push("cargo test --workspace".into());
         if let Ok(text) = read_safe_workspace_file(&canonical, Path::new("Cargo.toml")) {
-            if text.contains("axum") { frameworks.push("Axum".into()); }
-            if text.contains("rmcp") { frameworks.push("RMCP".into()); }
-            if text.contains("sqlx") { frameworks.push("SQLx".into()); }
-            if text.contains("opentelemetry") { otel_detected = true; }
+            if text.contains("axum") {
+                frameworks.push("Axum".into());
+            }
+            if text.contains("rmcp") {
+                frameworks.push("RMCP".into());
+            }
+            if text.contains("sqlx") {
+                frameworks.push("SQLx".into());
+            }
+            if text.contains("opentelemetry") {
+                otel_detected = true;
+            }
             if text.contains("[workspace]") {
                 for container in ["crates", "apps", "services", "packages"] {
                     let sub = canonical.join(container);
                     if let Ok(entries) = fs::read_dir(&sub) {
                         for entry in entries.flatten().take(30) {
                             let p = entry.path();
-                            if p.is_dir() && p.join("Cargo.toml").is_file() {
-                                if let Ok(rel) = p.strip_prefix(&canonical) {
-                                    monorepo_packages.push(rel.to_string_lossy().to_string());
-                                }
+                            if p.is_dir()
+                                && p.join("Cargo.toml").is_file()
+                                && let Ok(rel) = p.strip_prefix(&canonical)
+                            {
+                                monorepo_packages.push(rel.to_string_lossy().to_string());
                             }
                         }
                     }
@@ -211,10 +220,18 @@ pub fn profile_workspace(
         languages.push("TypeScript / JavaScript".into());
         build_tools.push("npm".into());
         if let Ok(text) = read_safe_workspace_file(&canonical, Path::new("package.json")) {
-            if text.contains("\"react\"") { frameworks.push("React".into()); }
-            if text.contains("\"express\"") { frameworks.push("Express".into()); }
-            if text.contains("\"next\"") { frameworks.push("Next.js".into()); }
-            if text.contains("opentelemetry") { otel_detected = true; }
+            if text.contains("\"react\"") {
+                frameworks.push("React".into());
+            }
+            if text.contains("\"express\"") {
+                frameworks.push("Express".into());
+            }
+            if text.contains("\"next\"") {
+                frameworks.push("Next.js".into());
+            }
+            if text.contains("opentelemetry") {
+                otel_detected = true;
+            }
             if text.contains("\"test\"") {
                 test_commands.push("npm test".into());
             }
@@ -242,14 +259,13 @@ pub fn profile_workspace(
         if let Ok(entries) = fs::read_dir(&sub) {
             for entry in entries.flatten().take(30) {
                 let p = entry.path();
-                if p.is_file() && !is_secret_file_path(&p) {
-                    if let Some(ext) = p.extension().and_then(|e| e.to_str()) {
-                        if ext == "yaml" || ext == "yml" {
-                            if let Ok(rel) = p.strip_prefix(&canonical) {
-                                contract_files.push(rel.to_string_lossy().to_string());
-                            }
-                        }
-                    }
+                if p.is_file()
+                    && !is_secret_file_path(&p)
+                    && let Some(ext) = p.extension().and_then(|e| e.to_str())
+                    && (ext == "yaml" || ext == "yml")
+                    && let Ok(rel) = p.strip_prefix(&canonical)
+                {
+                    contract_files.push(rel.to_string_lossy().to_string());
                 }
             }
         }
@@ -314,10 +330,7 @@ pub fn smart_tokenize(input: &str) -> Vec<String> {
     let mut expanded = String::with_capacity(input.len() + 16);
     let chars: Vec<char> = input.chars().collect();
     for (idx, &ch) in chars.iter().enumerate() {
-        if ch.is_ascii_uppercase()
-            && idx > 0
-            && chars[idx - 1].is_ascii_lowercase()
-        {
+        if ch.is_ascii_uppercase() && idx > 0 && chars[idx - 1].is_ascii_lowercase() {
             expanded.push(' ');
         }
         expanded.push(ch.to_ascii_lowercase());
@@ -335,7 +348,20 @@ pub fn smart_tokenize(input: &str) -> Vec<String> {
 fn is_searchable_source_file(path: &Path) -> bool {
     matches!(
         path.extension().and_then(|e| e.to_str()).unwrap_or(""),
-        "rs" | "ts" | "tsx" | "js" | "jsx" | "py" | "go" | "java" | "kt" | "sql" | "yaml" | "yml" | "toml" | "json" | "md"
+        "rs" | "ts"
+            | "tsx"
+            | "js"
+            | "jsx"
+            | "py"
+            | "go"
+            | "java"
+            | "kt"
+            | "sql"
+            | "yaml"
+            | "yml"
+            | "toml"
+            | "json"
+            | "md"
     )
 }
 
@@ -385,10 +411,7 @@ pub fn find_relevant_workspace_files(
                 if tokens.is_empty() {
                     matches.push((1, rel_str));
                 } else {
-                    let score = tokens
-                        .iter()
-                        .filter(|t| lower.contains(t.as_str()))
-                        .count();
+                    let score = tokens.iter().filter(|t| lower.contains(t.as_str())).count();
                     if score > 0 {
                         matches.push((score, rel_str));
                     }
@@ -398,7 +421,11 @@ pub fn find_relevant_workspace_files(
     }
 
     matches.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
-    matches.into_iter().take(max_items).map(|(_, p)| p).collect()
+    matches
+        .into_iter()
+        .take(max_items)
+        .map(|(_, p)| p)
+        .collect()
 }
 
 /// Bounded, non-secret symbol & content line search across source files (max 250 files, <=128 KiB each).
@@ -532,7 +559,9 @@ pub fn find_reverse_importers(
         if depth > 5 || scanned >= 250 || importers.len() >= limit.clamp(1, 30) {
             continue;
         }
-        let Ok(entries) = fs::read_dir(&dir) else { continue };
+        let Ok(entries) = fs::read_dir(&dir) else {
+            continue;
+        };
         for entry in entries.flatten() {
             if scanned >= 250 || importers.len() >= limit.clamp(1, 30) {
                 break;
@@ -563,8 +592,15 @@ pub fn find_reverse_importers(
                 continue;
             }
             scanned += 1;
-            let Ok(content) = fs::read_to_string(&path) else { continue };
-            let head: String = content.lines().take(60).collect::<Vec<_>>().join("\n").to_ascii_lowercase();
+            let Ok(content) = fs::read_to_string(&path) else {
+                continue;
+            };
+            let head: String = content
+                .lines()
+                .take(60)
+                .collect::<Vec<_>>()
+                .join("\n")
+                .to_ascii_lowercase();
             let imports_changed = stems.iter().any(|stem| {
                 head.contains(&format!("use {stem}"))
                     || head.contains(&format!("verprax_{stem}"))
@@ -621,7 +657,9 @@ pub fn infer_targeted_test_commands(
                 if !cmds.contains(&cmd) {
                     cmds.push(cmd);
                 }
-            } else if norm.starts_with("server/") && canonical.join("server/server.test.ts").is_file() {
+            } else if norm.starts_with("server/")
+                && canonical.join("server/server.test.ts").is_file()
+            {
                 let cmd = "npx --yes tsx --test server/server.test.ts".to_string();
                 if !cmds.contains(&cmd) {
                     cmds.push(cmd);
@@ -634,16 +672,16 @@ pub fn infer_targeted_test_commands(
                     cmds.push(cmd);
                 }
             }
-        } else if norm.ends_with(".go") {
-            if let Some(parent) = Path::new(&norm).parent().and_then(|p| p.to_str()) {
-                let cmd = if parent.is_empty() {
-                    "go test ./...".to_string()
-                } else {
-                    format!("go test ./{parent}/...")
-                };
-                if !cmds.contains(&cmd) {
-                    cmds.push(cmd);
-                }
+        } else if norm.ends_with(".go")
+            && let Some(parent) = Path::new(&norm).parent().and_then(|p| p.to_str())
+        {
+            let cmd = if parent.is_empty() {
+                "go test ./...".to_string()
+            } else {
+                format!("go test ./{parent}/...")
+            };
+            if !cmds.contains(&cmd) {
+                cmds.push(cmd);
             }
         }
     }
@@ -658,7 +696,10 @@ pub fn infer_targeted_test_commands(
 }
 
 /// Safely hashes a workspace-confined non-secret verification artifact using SHA-256.
-pub fn hash_workspace_artifact(workspace_root: &Path, relative: &Path) -> Result<String, DomainError> {
+pub fn hash_workspace_artifact(
+    workspace_root: &Path,
+    relative: &Path,
+) -> Result<String, DomainError> {
     if is_secret_file_path(relative) {
         return Err(DomainError::Unauthorized(
             "refusing to hash secret or credential file".into(),
@@ -684,7 +725,10 @@ pub fn git_diff_stat(workspace_root: &Path) -> Option<String> {
 }
 
 /// Reads a text file confined strictly within workspace_root while rejecting secret files.
-pub fn read_safe_workspace_file(workspace_root: &Path, relative: &Path) -> Result<String, DomainError> {
+pub fn read_safe_workspace_file(
+    workspace_root: &Path,
+    relative: &Path,
+) -> Result<String, DomainError> {
     if is_secret_file_path(relative) {
         return Err(DomainError::Unauthorized(
             "refusing to read secret, .env, or private key file".into(),
@@ -701,7 +745,11 @@ pub fn read_safe_workspace_file(workspace_root: &Path, relative: &Path) -> Resul
 }
 
 fn run_git_readonly(cwd: &Path, args: &[&str]) -> Option<String> {
-    let output = Command::new("git").args(args).current_dir(cwd).output().ok()?;
+    let output = Command::new("git")
+        .args(args)
+        .current_dir(cwd)
+        .output()
+        .ok()?;
     if !output.status.success() {
         return None;
     }
@@ -752,7 +800,11 @@ mod tests {
         .unwrap();
         fs::write(root.path().join("junit.xml"), "<testsuite tests=\"1\"/>").unwrap();
 
-        let hits = search_workspace_symbols_and_content(root.path(), "why duplicate order idempotent failing", 5);
+        let hits = search_workspace_symbols_and_content(
+            root.path(),
+            "why duplicate order idempotent failing",
+            5,
+        );
         assert_eq!(hits.len(), 1);
         assert_eq!(hits[0].path, "src/order_service.rs");
         assert_eq!(hits[0].line, 1);

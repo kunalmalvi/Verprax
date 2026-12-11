@@ -1,4 +1,4 @@
-use anyhow::{bail, Context, Result};
+use anyhow::{Context, Result, bail};
 use chrono::Utc;
 use serde::{Deserialize, Serialize};
 use std::fs;
@@ -174,7 +174,11 @@ pub fn install_harness(
     actions.push(FileAction {
         path: config_path.to_string_lossy().to_string(),
         action: if existing_config.is_some() {
-            if dry_run { "would_merge_config" } else { "merged_config" }
+            if dry_run {
+                "would_merge_config"
+            } else {
+                "merged_config"
+            }
         } else if dry_run {
             "would_create_config"
         } else {
@@ -263,31 +267,29 @@ pub fn uninstall_harness(
 
     if let Ok(raw_cfg) = fs::read_to_string(&config_path) {
         if !harness.uses_toml_config() {
-            if let Ok(mut doc) = serde_json::from_str::<serde_json::Value>(&raw_cfg) {
-                if let Some(obj) = doc
+            if let Ok(mut doc) = serde_json::from_str::<serde_json::Value>(&raw_cfg)
+                && let Some(obj) = doc
                     .get_mut(harness.json_root_key())
                     .and_then(|v| v.as_object_mut())
-                {
-                    if obj.remove(SERVER_SLUG).is_some() {
-                        let next = serde_json::to_string_pretty(&doc)?;
-                        let bk = if !dry_run {
-                            write_with_backup_and_validate(&config_path, &next, false)?
-                        } else {
-                            None
-                        };
-                        actions.push(FileAction {
-                            path: config_path.to_string_lossy().to_string(),
-                            action: if dry_run {
-                                "would_remove_verprax_server_entry"
-                            } else {
-                                "removed_verprax_server_entry"
-                            }
-                            .into(),
-                            backup_path: bk.map(|p| p.to_string_lossy().to_string()),
-                            validated: true,
-                        });
+                && obj.remove(SERVER_SLUG).is_some()
+            {
+                let next = serde_json::to_string_pretty(&doc)?;
+                let bk = if !dry_run {
+                    write_with_backup_and_validate(&config_path, &next, false)?
+                } else {
+                    None
+                };
+                actions.push(FileAction {
+                    path: config_path.to_string_lossy().to_string(),
+                    action: if dry_run {
+                        "would_remove_verprax_server_entry"
+                    } else {
+                        "removed_verprax_server_entry"
                     }
-                }
+                    .into(),
+                    backup_path: bk.map(|p| p.to_string_lossy().to_string()),
+                    validated: true,
+                });
             }
         } else {
             let cleaned = strip_marked_section(&raw_cfg);
@@ -334,16 +336,15 @@ pub fn uninstall_harness(
         }
     }
 
-    if !dry_run {
-        if let Ok(raw) = fs::read_to_string(&manifest_path) {
-            if let Ok(mut manifest) = serde_json::from_str::<InstallManifest>(&raw) {
-                manifest
-                    .owned_entries
-                    .retain(|e| e.harness != harness.slug());
-                manifest.updated_at = Utc::now().to_rfc3339();
-                let _ = fs::write(&manifest_path, serde_json::to_string_pretty(&manifest)?);
-            }
-        }
+    if !dry_run
+        && let Ok(raw) = fs::read_to_string(&manifest_path)
+        && let Ok(mut manifest) = serde_json::from_str::<InstallManifest>(&raw)
+    {
+        manifest
+            .owned_entries
+            .retain(|e| e.harness != harness.slug());
+        manifest.updated_at = Utc::now().to_rfc3339();
+        let _ = fs::write(&manifest_path, serde_json::to_string_pretty(&manifest)?);
     }
 
     Ok(InstallReport {
@@ -424,18 +425,18 @@ pub fn merge_marked_markdown(existing: Option<&str>, guidance: &str) -> String {
 }
 
 pub fn strip_marked_section(content: &str) -> String {
-    if let (Some(start), Some(end)) = (content.find(BEGIN_MARKER), content.find(END_MARKER)) {
-        if end >= start {
-            let after_end = end + END_MARKER.len();
-            let before = content[..start].trim_end();
-            let after = content[after_end..].trim_start();
-            return match (before.is_empty(), after.is_empty()) {
-                (true, true) => String::new(),
-                (true, false) => format!("{after}\n"),
-                (false, true) => format!("{before}\n"),
-                (false, false) => format!("{before}\n\n{after}\n"),
-            };
-        }
+    if let (Some(start), Some(end)) = (content.find(BEGIN_MARKER), content.find(END_MARKER))
+        && end >= start
+    {
+        let after_end = end + END_MARKER.len();
+        let before = content[..start].trim_end();
+        let after = content[after_end..].trim_start();
+        return match (before.is_empty(), after.is_empty()) {
+            (true, true) => String::new(),
+            (true, false) => format!("{after}\n"),
+            (false, true) => format!("{before}\n"),
+            (false, false) => format!("{before}\n\n{after}\n"),
+        };
     }
     strip_toml_verprax_section(content)
 }
@@ -443,18 +444,18 @@ pub fn strip_marked_section(content: &str) -> String {
 fn strip_toml_verprax_section(content: &str) -> String {
     const T_BEGIN: &str = "# VERPRAX:BEGIN";
     const T_END: &str = "# VERPRAX:END";
-    if let (Some(start), Some(end)) = (content.find(T_BEGIN), content.find(T_END)) {
-        if end >= start {
-            let after_end = end + T_END.len();
-            let before = content[..start].trim_end();
-            let after = content[after_end..].trim_start();
-            return match (before.is_empty(), after.is_empty()) {
-                (true, true) => String::new(),
-                (true, false) => format!("{after}\n"),
-                (false, true) => format!("{before}\n"),
-                (false, false) => format!("{before}\n\n{after}\n"),
-            };
-        }
+    if let (Some(start), Some(end)) = (content.find(T_BEGIN), content.find(T_END))
+        && end >= start
+    {
+        let after_end = end + T_END.len();
+        let before = content[..start].trim_end();
+        let after = content[after_end..].trim_start();
+        return match (before.is_empty(), after.is_empty()) {
+            (true, true) => String::new(),
+            (true, false) => format!("{after}\n"),
+            (false, true) => format!("{before}\n"),
+            (false, false) => format!("{before}\n\n{after}\n"),
+        };
     }
     content.to_string()
 }

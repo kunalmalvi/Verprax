@@ -5,14 +5,14 @@ pub mod retrieval;
 pub mod scenarios;
 
 pub use comparison::{assess_change_impact, compare_behaviour};
-pub use contracts::{parse_and_validate_contract, ContractDocument, ContractValidationReport};
+pub use contracts::{ContractDocument, ContractValidationReport, parse_and_validate_contract};
 pub use discovery::{build_behaviour_graph, discover_workflows};
 pub use retrieval::{
+    ChangeRiskAssessment, PreparedScenarioExecution, RankedIntelligenceItem, RootCauseHypothesis,
     compute_change_risk, correlate_failure_evidence, prepare_scenario_for_harness,
-    query_project_intelligence, rank_root_cause_hypotheses, tokenize_query, ChangeRiskAssessment,
-    PreparedScenarioExecution, RankedIntelligenceItem, RootCauseHypothesis,
+    query_project_intelligence, rank_root_cause_hypotheses, tokenize_query,
 };
-pub use scenarios::{generate_deterministic_scenarios, ScenarioCategory, ScenarioDefinition};
+pub use scenarios::{ScenarioCategory, ScenarioDefinition, generate_deterministic_scenarios};
 
 #[cfg(test)]
 mod tests {

@@ -40,11 +40,27 @@ fn secret_value_patterns() -> &'static [(&'static str, Regex)] {
     static PATTERNS: OnceLock<Vec<(&'static str, Regex)>> = OnceLock::new();
     PATTERNS.get_or_init(|| {
         vec![
-            ("bearer_token", Regex::new(r"(?i)Bearer\s+[A-Za-z0-9\-._~+/]+=*").unwrap()),
-            ("jwt", Regex::new(r"eyJ[A-Za-z0-9_-]{8,}\.eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}").unwrap()),
-            ("private_key", Regex::new(r"-----BEGIN [A-Z ]*PRIVATE KEY-----").unwrap()),
-            ("api_key", Regex::new(r"(?i)(sk|pk|ghp|AIza)[A-Za-z0-9_\-]{12,}").unwrap()),
-            ("email", Regex::new(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}").unwrap()),
+            (
+                "bearer_token",
+                Regex::new(r"(?i)Bearer\s+[A-Za-z0-9\-._~+/]+=*").unwrap(),
+            ),
+            (
+                "jwt",
+                Regex::new(r"eyJ[A-Za-z0-9_-]{8,}\.eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}")
+                    .unwrap(),
+            ),
+            (
+                "private_key",
+                Regex::new(r"-----BEGIN [A-Z ]*PRIVATE KEY-----").unwrap(),
+            ),
+            (
+                "api_key",
+                Regex::new(r"(?i)(sk|pk|ghp|AIza)[A-Za-z0-9_\-]{12,}").unwrap(),
+            ),
+            (
+                "email",
+                Regex::new(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}").unwrap(),
+            ),
         ]
     })
 }
@@ -119,7 +135,10 @@ pub fn enforce_replay_safety(
 
 /// Blocks SSRF targets (non-http(s), loopback, RFC1918 private networks, cloud metadata endpoints)
 /// unless explicitly listed in a project's test allowlist.
-pub fn validate_replay_target_url(raw_url: &str, allowed_hosts: &[String]) -> Result<Url, DomainError> {
+pub fn validate_replay_target_url(
+    raw_url: &str,
+    allowed_hosts: &[String],
+) -> Result<Url, DomainError> {
     let parsed = Url::parse(raw_url)
         .map_err(|e| DomainError::Validation(format!("invalid target URL: {e}")))?;
 
@@ -136,7 +155,10 @@ pub fn validate_replay_target_url(raw_url: &str, allowed_hosts: &[String]) -> Re
         .host_str()
         .ok_or_else(|| DomainError::Validation("URL missing host".into()))?;
 
-    if allowed_hosts.iter().any(|allowed| allowed.eq_ignore_ascii_case(host)) {
+    if allowed_hosts
+        .iter()
+        .any(|allowed| allowed.eq_ignore_ascii_case(host))
+    {
         return Ok(parsed);
     }
 
@@ -149,10 +171,7 @@ pub fn validate_replay_target_url(raw_url: &str, allowed_hosts: &[String]) -> Re
     if let Ok(ip) = host.parse::<IpAddr>() {
         let is_restricted = match ip {
             IpAddr::V4(v4) => {
-                v4.is_loopback()
-                    || v4.is_private()
-                    || v4.is_link_local()
-                    || v4.is_unspecified()
+                v4.is_loopback() || v4.is_private() || v4.is_link_local() || v4.is_unspecified()
             }
             IpAddr::V6(v6) => v6.is_loopback() || v6.is_unspecified(),
         };
@@ -195,7 +214,9 @@ pub fn is_secret_file_path(path: &Path) -> bool {
         .to_ascii_lowercase();
 
     if file_name == ".env"
-        || (file_name.starts_with(".env.") && !file_name.ends_with(".example") && !file_name.ends_with(".sample"))
+        || (file_name.starts_with(".env.")
+            && !file_name.ends_with(".example")
+            && !file_name.ends_with(".sample"))
         || file_name == ".npmrc"
         || file_name == ".netrc"
         || file_name == ".pypirc"
@@ -226,12 +247,21 @@ mod tests {
     #[test]
     fn redacts_secrets_and_bearer_tokens() {
         let mut attrs = BTreeMap::new();
-        attrs.insert("http.header.authorization".into(), serde_json::json!("Bearer secret_token_12345"));
-        attrs.insert("user.note".into(), serde_json::json!("Contact alice@example.com"));
+        attrs.insert(
+            "http.header.authorization".into(),
+            serde_json::json!("Bearer secret_token_12345"),
+        );
+        attrs.insert(
+            "user.note".into(),
+            serde_json::json!("Contact alice@example.com"),
+        );
         attrs.insert("http.status_code".into(), serde_json::json!(200));
 
         let (redacted, fields) = redact_attributes(&attrs, &RedactionPolicy::default());
-        assert_eq!(redacted["http.header.authorization"], "[REDACTED:http.header.authorization]");
+        assert_eq!(
+            redacted["http.header.authorization"],
+            "[REDACTED:http.header.authorization]"
+        );
         assert_eq!(redacted["user.note"], "Contact [REDACTED:email]");
         assert_eq!(redacted["http.status_code"], 200);
         assert_eq!(fields.len(), 2);
@@ -252,7 +282,15 @@ mod tests {
 
     #[test]
     fn blocks_metadata_ssrf() {
-        assert!(validate_replay_target_url("http://169.254.169.254/latest/meta-data", &[]).is_err());
-        assert!(validate_replay_target_url("http://sandbox.local:8080/health", &["sandbox.local".into()]).is_ok());
+        assert!(
+            validate_replay_target_url("http://169.254.169.254/latest/meta-data", &[]).is_err()
+        );
+        assert!(
+            validate_replay_target_url(
+                "http://sandbox.local:8080/health",
+                &["sandbox.local".into()]
+            )
+            .is_ok()
+        );
     }
 }
