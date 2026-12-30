@@ -13,30 +13,18 @@ env:
   CARGO_TERM_COLOR: always
 
 jobs:
-  fmt-lint-and-zero-deps:
-    name: Format, Clippy & Zero-Deps
+  lint:
+    name: Format and Clippy
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt, clippy
-      - name: Verify zero external crates.io dependencies
-        run: |
-          if grep -q 'source = "registry' Cargo.lock 2>/dev/null; then
-            echo "ERROR: external registry dependency found in Cargo.lock"
-            exit 1
-          fi
-          if find . -name '*.ts' -o -name '*.tsx' -o -name 'package.json' | grep -q .; then
-            echo "ERROR: TypeScript/Node.js files must not exist in pure-Rust repository"
-            exit 1
-          fi
-          echo "Verified: 0 external Rust dependencies, 0 TypeScript/Node.js files"
       - run: cargo fmt --all -- --check
-      - run: cargo check --workspace --all-targets
-      - run: cargo clippy --workspace --all-targets -- -D warnings
+      - run: cargo clippy --all-targets --locked -- -D warnings
 
-  test-matrix:
+  test:
     name: Test (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
     strategy:
@@ -44,15 +32,38 @@ jobs:
       matrix:
         os: [ubuntu-latest, macos-latest, windows-latest]
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
-      - run: cargo test --workspace
-      - run: cargo build --workspace --release
+      - run: cargo test --locked
+      - run: cargo build --release --locked
 
   msrv:
-    name: MSRV Check (1.94)
+    name: Minimum Rust (1.88)
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@1.94.0
-      - run: cargo check --workspace --all-targets
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@1.88.0
+      # The explicit toolchain wins over rust-toolchain.toml.
+      - run: cargo +1.88.0 test --locked
+
+  action:
+    name: GitHub Action, end to end
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Make a small project with a tested change
+        run: |
+          mkdir sample && cd sample
+          git init -q
+          printf 'def double(x):\n    return x * 2\n' > calc.py
+          printf 'import unittest\nimport calc\n\n\nclass T(unittest.TestCase):\n    def test_double(self):\n        self.assertEqual(calc.double(2), 4)\n' > test_calc.py
+          git add -A
+          git -c user.name=ci -c user.email=ci@example.com commit -qm base
+          printf '\n\ndef triple(x):\n    return x * 3\n' >> calc.py
+          printf '\n    def test_triple(self):\n        self.assertEqual(calc.triple(2), 6)\n' >> test_calc.py
+      - uses: ./
+        with:
+          working-directory: sample
+          base: HEAD
+          test-command: python3 -m unittest -q

@@ -1,25 +1,24 @@
 # Security Policy
 
-## Reporting a Vulnerability
+## Reporting a vulnerability
 
-Please report security vulnerabilities privately via GitHub Security Advisories at `https://github.com/kunalmalvi/Verprax/security/advisories/new` rather than opening a public issue.
+Report privately through GitHub Security Advisories:
+`https://github.com/kunalmalvi/Verprax/security/advisories/new`.
+Include reproduction steps, the affected commit and the impact. We aim to reply within 72 hours.
 
-Include reproduction steps, affected version/commit, and potential impact. We aim to acknowledge reports within 72 hours.
-
-## Supported Versions
+## Supported versions
 
 | Version | Supported |
 | --- | --- |
-| `0.3.x` (pure Rust `std`, 0 external deps) | Yes |
-| `< 0.3.0` | No — upgrade to `0.3.0` |
+| `0.4.x` | Yes |
+| `< 0.4.0` | No |
 
-## Security Guarantees Enforced in Code
+## What Verprax does and does not protect
 
-- **Zero external dependencies & zero `unsafe` code** (`#![forbid(unsafe_code)]`).
-- Canonical workspace path confinement and symlink-escape blocking (`verprax_security::confine_path`).
-- Unconditional exclusion of secret/credential files (`verprax_security::is_secret_file_path`).
-- Linear-time recursive secret & PII redaction before WAL persistence (`verprax_security::redact_attributes`).
-- Prompt-injection isolation (`UntrustedEvidenceEnvelope`) and active signal detection (`audit_prompt_injection_signals`).
-- Hardened SSRF guard (`validate_replay_target_url`) and unconditional production read-only lock.
-- Loopback-only HTTP/OTLP defaults, DNS-rebinding `Origin` rejection, and mandatory Bearer auth for non-loopback HTTP MCP binds.
-- Independent JUnit XML / TAP / Cargo / NDJSON artifact verification catching forged `"passed"` claims.
+- It runs **your test command, many times, with your permissions**. The scratch copy keeps
+  your working tree safe; it is not a security sandbox. Do not run it on code you would not
+  run the tests of, and do not point tests at production systems.
+- Ignored dependency folders (`node_modules`, `.venv`, `venv`, and any `--link`) are shared
+  with the scratch copy, so tests that write into them write into the real ones.
+- It makes no network requests of its own and has no third-party dependencies.
+- Its git calls disable repository hooks and ignore inherited `GIT_DIR`-style variables.

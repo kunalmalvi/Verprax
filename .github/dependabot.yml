@@ -4,3 +4,6 @@ updates:
     directory: "/"
     schedule:
       interval: "weekly"
+    ignore:
+      # Its tag is the Rust version under test (the minimum supported one).
+      - dependency-name: "dtolnay/rust-toolchain"

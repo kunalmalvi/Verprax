@@ -1,0 +1,55 @@
+name: Verprax
+description: Show which parts of a pull request your tests actually depend on
+branding:
+  icon: check-circle
+  color: yellow
+
+inputs:
+  test-command:
+    description: Test command, split on spaces (e.g. "pytest -q"). No quotes, pipes or "&&".
+    required: true
+  base:
+    description: Revision to compare against. Defaults to the pull request's target branch.
+    default: ""
+  build-command:
+    description: Optional compile or type-check command for your source (not your tests)
+    default: ""
+  setup-command:
+    description: Optional command run once in each scratch copy, e.g. "npm ci"
+    default: ""
+  args:
+    description: Extra verprax options, e.g. "--min-score 80 --jobs 4"
+    default: ""
+  working-directory:
+    description: Directory of the repository to check
+    default: "."
+
+runs:
+  using: composite
+  steps:
+    - name: Install Verprax
+      shell: bash
+      run: cargo install --path "$GITHUB_ACTION_PATH" --locked --quiet
+
+    - name: Prove the change
+      shell: bash
+      working-directory: ${{ inputs.working-directory }}
+      env:
+        TEST_COMMAND: ${{ inputs.test-command }}
+        BASE: ${{ inputs.base }}
+        BUILD_COMMAND: ${{ inputs.build-command }}
+        SETUP_COMMAND: ${{ inputs.setup-command }}
+        EXTRA_ARGS: ${{ inputs.args }}
+      run: |
+        options=(--md "$RUNNER_TEMP/verprax.md")
+        if [ -z "$BASE" ] && [ -n "${GITHUB_BASE_REF:-}" ]; then BASE="origin/$GITHUB_BASE_REF"; fi
+        if [ -n "$BASE" ]; then options+=(--base "$BASE"); fi
+        if [ -n "$BUILD_COMMAND" ]; then options+=(--build "$BUILD_COMMAND"); fi
+        if [ -n "$SETUP_COMMAND" ]; then options+=(--setup "$SETUP_COMMAND"); fi
+        read -r -a extra <<< "$EXTRA_ARGS"
+        read -r -a command <<< "$TEST_COMMAND"
+        rm -f "$RUNNER_TEMP/verprax.md"
+        status=0
+        verprax "${options[@]}" ${extra[@]+"${extra[@]}"} -- "${command[@]}" || status=$?
+        if [ -f "$RUNNER_TEMP/verprax.md" ]; then cat "$RUNNER_TEMP/verprax.md" >> "$GITHUB_STEP_SUMMARY"; fi
+        exit "$status"

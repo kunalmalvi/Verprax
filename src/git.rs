@@ -1,0 +1,283 @@
+//! A small, hardened wrapper around the `git` executable.
+
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+
+/// Variables that redirect git at another repository. Git sets them inside hooks,
+/// so every git call and every test run must start without them. Otherwise a
+/// reset in the scratch copy could land on the real working tree.
+pub const GIT_ENV: &[&str] = &[
+    "GIT_DIR",
+    "GIT_WORK_TREE",
+    "GIT_INDEX_FILE",
+    "GIT_COMMON_DIR",
+    "GIT_NAMESPACE",
+    "GIT_OBJECT_DIRECTORY",
+    "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+    "GIT_PREFIX",
+];
+
+pub fn command(dir: &Path) -> Command {
+    let mut c = Command::new("git");
+    for var in GIT_ENV {
+        c.env_remove(var);
+    }
+    c.arg("-C").arg(dir).args([
+        "-c",
+        "core.quotePath=false",
+        "-c",
+        "core.fsmonitor=false",
+        "-c",
+        "core.hooksPath=.verprax-no-hooks",
+    ]);
+    c.stdin(Stdio::null());
+    c
+}
+
+pub fn output(mut c: Command) -> Result<Vec<u8>, String> {
+    let out = c.output().map_err(|e| format!("could not run git: {e}"))?;
+    if !out.status.success() {
+        return Err(format!(
+            "git failed: {}",
+            String::from_utf8_lossy(&out.stderr).trim()
+        ));
+    }
+    Ok(out.stdout)
+}
+
+fn text(c: Command) -> Result<String, String> {
+    Ok(String::from_utf8_lossy(&output(c)?).trim().to_string())
+}
+
+/// One changed path between two trees.
+#[derive(Debug, Clone)]
+pub struct Entry {
+    pub path: String,
+    pub old_mode: String,
+    pub new_mode: String,
+    pub old_oid: String,
+    pub new_oid: String,
+}
+
+impl Entry {
+    pub fn added(&self) -> bool {
+        self.old_mode == "000000"
+    }
+    pub fn deleted(&self) -> bool {
+        self.new_mode == "000000"
+    }
+}
+
+/// Copies an index and keeps its timestamp. Git compares that time with file
+/// times to notice same-second edits; a newer copy would hide them.
+fn copy_index(from: &Path, to: &Path) -> std::io::Result<()> {
+    let written = std::fs::metadata(from)?.modified()?;
+    std::fs::copy(from, to)?;
+    std::fs::File::options()
+        .write(true)
+        .open(to)?
+        .set_modified(written)
+}
+
+#[derive(Debug, Clone)]
+pub struct Repo {
+    pub root: PathBuf,
+    /// Where verprax was started, relative to the root. Commands run there too.
+    pub prefix: PathBuf,
+}
+
+impl Repo {
+    pub fn discover(start: &Path) -> Result<Self, String> {
+        let mut c = command(start);
+        c.args(["rev-parse", "--show-toplevel"]);
+        let root = text(c).map_err(|_| format!("{} is not a git repository", start.display()))?;
+        let mut c = command(start);
+        c.args(["rev-parse", "--show-prefix"]);
+        Ok(Self {
+            root: PathBuf::from(root),
+            prefix: PathBuf::from(text(c)?),
+        })
+    }
+
+    fn git(&self, args: &[&str]) -> Command {
+        let mut c = command(&self.root);
+        c.args(args);
+        c
+    }
+
+    pub fn commit(&self, rev: &str) -> Option<String> {
+        let spec = format!("{rev}^{{commit}}");
+        text(self.git(&[
+            "rev-parse",
+            "--verify",
+            "--quiet",
+            "--end-of-options",
+            &spec,
+        ]))
+        .ok()
+        .filter(|s| !s.is_empty())
+    }
+
+    pub fn tree_of(&self, commit: &str) -> Result<String, String> {
+        let spec = format!("{commit}^{{tree}}");
+        text(self.git(&["rev-parse", "--verify", &spec]))
+    }
+
+    pub fn empty_tree(&self) -> Result<String, String> {
+        text(self.git(&["hash-object", "-t", "tree", "--stdin"]))
+    }
+
+    pub fn merge_base(&self, a: &str, b: &str) -> Option<String> {
+        text(self.git(&["merge-base", a, b])).ok()
+    }
+
+    /// Writes the working tree (tracked and untracked, minus ignored files) as a
+    /// tree object through a private index. The user's index is left untouched.
+    pub fn snapshot(&self, scratch: &Path) -> Result<String, String> {
+        let index = scratch.join("snapshot-index");
+        let real = text(self.git(&["rev-parse", "--git-path", "index"]))?;
+        let real = self.root.join(real);
+        if real.exists() {
+            copy_index(&real, &index).map_err(|e| format!("cannot copy git index: {e}"))?;
+        }
+        let mut add = self.git(&["add", "-A"]);
+        add.env("GIT_INDEX_FILE", &index);
+        output(add)?;
+        let mut write = self.git(&["write-tree"]);
+        write.env("GIT_INDEX_FILE", &index);
+        text(write)
+    }
+
+    /// Checks a tree out into `dest` without touching the repository's own files.
+    pub fn export(&self, tree: &str, dest: &Path, scratch: &Path) -> Result<(), String> {
+        let index = scratch.join("export-index");
+        let mut read = self.git(&["-c", "core.autocrlf=false", "read-tree", tree]);
+        read.env("GIT_INDEX_FILE", &index);
+        output(read)?;
+        let dest = dest.to_string_lossy().replace('\\', "/");
+        let prefix = format!("--prefix={dest}/");
+        let mut checkout = self.git(&[
+            "-c",
+            "core.autocrlf=false",
+            "checkout-index",
+            "-a",
+            "-f",
+            &prefix,
+        ]);
+        checkout.env("GIT_INDEX_FILE", &index);
+        output(checkout)?;
+        Ok(())
+    }
+
+    pub fn changed(&self, base: &str, head: &str) -> Result<Vec<Entry>, String> {
+        let raw = output(self.git(&["diff-tree", "-r", "-z", "--no-renames", base, head]))?;
+        let mut fields = raw.split(|b| *b == 0);
+        let mut out = Vec::new();
+        while let Some(meta) = fields.next() {
+            if meta.is_empty() {
+                continue;
+            }
+            let Some(path) = fields.next() else { break };
+            let meta = String::from_utf8_lossy(meta);
+            let parts: Vec<&str> = meta.trim_start_matches(':').split_whitespace().collect();
+            if parts.len() < 5 {
+                return Err(format!("unexpected git diff-tree record: {meta}"));
+            }
+            let path = std::str::from_utf8(path)
+                .map_err(|_| "a changed path is not valid UTF-8".to_string())?;
+            out.push(Entry {
+                path: path.to_string(),
+                old_mode: parts[0].to_string(),
+                new_mode: parts[1].to_string(),
+                old_oid: parts[2].to_string(),
+                new_oid: parts[3].to_string(),
+            });
+        }
+        Ok(out)
+    }
+
+    /// Zero-context patch for one path.
+    pub fn patch(&self, base: &str, head: &str, path: &str) -> Result<Vec<u8>, String> {
+        output(self.git(&[
+            "--literal-pathspecs",
+            "diff-tree",
+            "-r",
+            "-p",
+            "-U0",
+            "--no-renames",
+            "--no-color",
+            "--no-ext-diff",
+            "--no-textconv",
+            "--diff-algorithm=histogram",
+            base,
+            head,
+            "--",
+            path,
+        ]))
+    }
+
+    pub fn blob(&self, oid: &str) -> Result<Vec<u8>, String> {
+        output(self.git(&["cat-file", "blob", oid]))
+    }
+
+    /// `(mode, oid, path)` for every entry in a tree.
+    pub fn tree_entries(&self, tree: &str) -> Result<Vec<(String, String, String)>, String> {
+        let raw = output(self.git(&["ls-tree", "-r", "-z", "--full-tree", tree]))?;
+        Ok(raw
+            .split(|b| *b == 0)
+            .filter_map(|rec| {
+                let rec = std::str::from_utf8(rec).ok()?;
+                let (meta, path) = rec.split_once('\t')?;
+                let mut parts = meta.split_whitespace();
+                let mode = parts.next()?;
+                let _type = parts.next()?;
+                let oid = parts.next()?;
+                Some((mode.to_string(), oid.to_string(), path.to_string()))
+            })
+            .collect())
+    }
+
+    /// Paths in `tree` whose content contains `needle`.
+    pub fn files_containing(&self, tree: &str, needle: &str) -> Vec<String> {
+        let raw = output(self.git(&[
+            "grep",
+            "-z",
+            "-l",
+            "-F",
+            "--full-name",
+            "-e",
+            needle,
+            tree,
+            "--",
+        ]))
+        .unwrap_or_default();
+        raw.split(|b| *b == 0)
+            .filter_map(|p| std::str::from_utf8(p).ok())
+            .filter_map(|p| p.strip_prefix(tree)?.strip_prefix(':'))
+            .map(str::to_string)
+            .collect()
+    }
+
+    /// Ignored directories that tests usually need, such as `node_modules`.
+    pub fn ignored_dependency_dirs(&self) -> Vec<String> {
+        const NAMES: &[&str] = &["node_modules", ".venv", "venv"];
+        let raw = output(self.git(&[
+            "ls-files",
+            "-z",
+            "--others",
+            "--ignored",
+            "--exclude-standard",
+            "--directory",
+        ]))
+        .unwrap_or_default();
+        raw.split(|b| *b == 0)
+            .filter_map(|p| std::str::from_utf8(p).ok())
+            .map(|p| p.trim_end_matches('/'))
+            .filter(|p| {
+                let name = p.rsplit('/').next().unwrap_or(p);
+                NAMES.contains(&name)
+            })
+            .map(str::to_string)
+            .collect()
+    }
+}

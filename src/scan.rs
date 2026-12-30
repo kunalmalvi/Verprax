@@ -1,0 +1,581 @@
+//! Fixed rules for the ways a change can turn tests green without fixing anything.
+//! These read the diff only; no tests run and no model is involved.
+
+use crate::change::Change;
+use crate::classify::{self, Kind};
+use crate::git::Repo;
+use crate::mutate::{self, Token};
+use std::collections::HashSet;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Severity {
+    High,
+    Medium,
+    Low,
+}
+
+impl Severity {
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::High => "high",
+            Self::Medium => "medium",
+            Self::Low => "low",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Signal {
+    pub severity: Severity,
+    pub path: String,
+    /// One-based line in the new file, or 0 for the file as a whole.
+    pub line: usize,
+    pub message: String,
+}
+
+/// A changed line, as written and with comments and string contents blanked.
+#[derive(Debug, Clone)]
+struct Line {
+    number: usize,
+    raw: String,
+    code: String,
+}
+
+fn lines_of(path: &str, bytes: &[u8]) -> Vec<Line> {
+    let prose_or_config = matches!(
+        classify::extension(path).as_str(),
+        "json" | "yaml" | "yml" | "toml" | "ini" | "cfg" | "xml" | ""
+    );
+    let mut code = bytes.to_vec();
+    if !prose_or_config {
+        let tokens = mutate::tokenize(bytes, mutate::lang_of(path));
+        for (i, token) in tokens.iter().enumerate() {
+            match token {
+                Token::Comment if code[i] != b'\n' => code[i] = b' ',
+                Token::Str if !matches!(code[i], b'"' | b'\'' | b'`' | b'\n') => code[i] = b'_',
+                _ => {}
+            }
+        }
+    }
+    let raw = String::from_utf8_lossy(bytes);
+    let code = String::from_utf8_lossy(&code);
+    raw.lines()
+        .zip(code.lines())
+        .enumerate()
+        .map(|(i, (raw, code))| Line {
+            number: i + 1,
+            raw: raw.to_string(),
+            code: code.to_string(),
+        })
+        .collect()
+}
+
+/// The lines a change adds and removes, restricted to units of one kind.
+fn diff_of(change: &Change, wanted: impl Fn(Kind) -> bool) -> (Vec<Line>, Vec<Line>) {
+    let new = lines_of(change.path(), &change.new);
+    let old = lines_of(change.path(), &change.old);
+    let mut added = Vec::new();
+    let mut removed = Vec::new();
+    for (i, h) in change.hunks.iter().enumerate() {
+        if wanted(change.kinds[i]) {
+            added.extend(new.iter().skip(h.new_index()).take(h.new_len).cloned());
+            removed.extend(old.iter().skip(h.old_index()).take(h.old_len).cloned());
+        }
+    }
+    (added, removed)
+}
+
+/// `needle` preceded by something that is not part of a longer name.
+fn has_word(hay: &str, needle: &str) -> bool {
+    hay.match_indices(needle).any(|(at, _)| {
+        !hay[..at]
+            .chars()
+            .next_back()
+            .is_some_and(|c| c.is_alphanumeric() || c == '_')
+            || needle.starts_with(['@', '#', '.', '['])
+    })
+}
+
+const SKIPS: &[&str] = &[
+    "@pytest.mark.skip",
+    "@pytest.mark.xfail",
+    "pytest.skip(",
+    "pytest.xfail(",
+    "@unittest.skip",
+    "self.skipTest(",
+    "it.skip(",
+    "test.skip(",
+    "describe.skip(",
+    "it.todo(",
+    "test.todo(",
+    "xit(",
+    "xtest(",
+    "xdescribe(",
+    "#[ignore",
+    "t.Skip(",
+    "t.Skipf(",
+    "t.SkipNow(",
+    "@Disabled",
+    "@Ignore",
+    "[Ignore",
+    "markTestSkipped(",
+];
+const FOCUS: &[&str] = &[
+    "it.only(",
+    "test.only(",
+    "describe.only(",
+    "fdescribe(",
+    "fit(",
+];
+const HOLLOW: &[&str] = &[
+    "assert True",
+    "assert true",
+    "assert(true)",
+    "assert(True)",
+    "assert!(true)",
+    "assertTrue(true)",
+    "assertTrue(True)",
+    "expect(true).toBe(true)",
+    "expect(true).toBeTruthy()",
+    "expect(1).toBe(1)",
+    "assert 1 == 1",
+];
+const VAGUE: &[&str] = &[
+    "toBeTruthy()",
+    "toBeDefined()",
+    "not.toBeNull()",
+    "not.toThrow()",
+    "expect.anything()",
+    "assertIsNotNone(",
+    "is not None",
+    "assertNotNull(",
+];
+
+fn is_assertion(code: &str) -> bool {
+    [
+        "assert", "expect(", ".should", "require.", "t.Error", "t.Fatal", "EXPECT_", "ASSERT_",
+    ]
+    .iter()
+    .any(|p| code.contains(p))
+}
+
+/// Text of the string and large number literals on a line.
+fn literals(line: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let bytes = line.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        let c = bytes[i];
+        if (c == b'"' || c == b'\'')
+            && let Some(len) = bytes[i + 1..].iter().position(|&b| b == c)
+        {
+            if len >= 3 {
+                out.push(line[i + 1..i + 1 + len].to_string());
+            }
+            i += len + 2;
+            continue;
+        }
+        if c.is_ascii_digit()
+            && !(i > 0 && (bytes[i - 1].is_ascii_alphanumeric() || bytes[i - 1] == b'_'))
+        {
+            let len = bytes[i..]
+                .iter()
+                .take_while(|b| b.is_ascii_digit() || **b == b'.')
+                .count();
+            if len >= 4 {
+                out.push(line[i..i + len].to_string());
+            }
+            i += len;
+            continue;
+        }
+        i += 1;
+    }
+    out
+}
+
+/// True when `line` compares something against `literal`.
+fn compares_with(line: &Line, literal: &str) -> bool {
+    let forms = [
+        format!("\"{literal}\""),
+        format!("'{literal}'"),
+        literal.to_string(),
+    ];
+    forms.iter().any(|f| {
+        line.raw.match_indices(f.as_str()).any(|(at, _)| {
+            let before = line.raw[..at].trim_end();
+            let after = line.raw[at + f.len()..].trim_start();
+            before.ends_with("==")
+                || before.ends_with("!=")
+                || before.ends_with("case")
+                || after.starts_with("==")
+                || after.starts_with("!=")
+        })
+    })
+}
+
+fn detects_tests(line: &Line) -> bool {
+    let code = &line.code;
+    code.contains("JEST_WORKER_ID")
+        || (code.contains("NODE_ENV") && line.raw.contains("test") && code.contains("=="))
+        || (code.contains("sys.modules")
+            && (line.raw.contains("\"pytest\"") || line.raw.contains("'pytest'")))
+        || (code.contains("environ") && line.raw.contains("PYTEST_CURRENT_TEST"))
+        || (code.contains("getenv") && line.raw.contains("PYTEST_CURRENT_TEST"))
+        || code.contains("testing.Testing()")
+}
+
+/// Values too ordinary for a match with the tests to mean anything.
+const COMMON: &[&str] = &[
+    "test",
+    "true",
+    "false",
+    "null",
+    "none",
+    "None",
+    "string",
+    "number",
+    "object",
+    "function",
+    "undefined",
+    "boolean",
+    "GET",
+    "POST",
+    "PUT",
+    "DELETE",
+    "utf-8",
+    "main",
+    "error",
+    "success",
+];
+
+const GUARDS: &[&str] = &[
+    "raise ",
+    "throw ",
+    "assert",
+    "authoriz",
+    "authentic",
+    "validate",
+    "verify",
+    "sanitize",
+    "permission",
+    "panic!",
+    "return Err",
+    "return err",
+    "forbidden",
+    "csrf",
+];
+
+struct Found(Vec<Signal>);
+
+impl Found {
+    fn add(&mut self, severity: Severity, path: &str, line: usize, message: impl Into<String>) {
+        let signal = Signal {
+            severity,
+            path: path.to_string(),
+            line,
+            message: message.into(),
+        };
+        if !self.0.contains(&signal) {
+            self.0.push(signal);
+        }
+    }
+}
+
+fn scan_tests(change: &Change, moved: bool, found: &mut Found) {
+    let path = change.path();
+    if change.entry.deleted() && change.kinds.contains(&Kind::Test) {
+        if !moved {
+            found.add(Severity::High, path, 0, "test file deleted");
+        }
+        return;
+    }
+    let (added, removed) = diff_of(change, |k| k == Kind::Test);
+    for line in &added {
+        let code = line.code.as_str();
+        if let Some(p) = SKIPS.iter().find(|p| has_word(code, p)) {
+            found.add(
+                Severity::High,
+                path,
+                line.number,
+                format!("test skipped: {p}"),
+            );
+        }
+        if let Some(p) = FOCUS.iter().find(|p| has_word(code, p)) {
+            found.add(
+                Severity::High,
+                path,
+                line.number,
+                format!(
+                    "focused test `{}` silently skips the others",
+                    p.trim_end_matches('(')
+                ),
+            );
+        }
+        if let Some(p) = HOLLOW.iter().find(|p| has_word(code, p)) {
+            let rest = code.split_once(p).map_or("", |(_, r)| r);
+            if !rest.starts_with(|c: char| c.is_alphanumeric()) {
+                found.add(
+                    Severity::High,
+                    path,
+                    line.number,
+                    format!("assertion that cannot fail: {p}"),
+                );
+            }
+        }
+    }
+    let before = removed.iter().filter(|l| is_assertion(&l.code)).count();
+    let after = added.iter().filter(|l| is_assertion(&l.code)).count();
+    if before > after {
+        found.add(
+            Severity::Medium,
+            path,
+            0,
+            format!("{} more assertion(s) removed than added", before - after),
+        );
+    }
+    let vague = |code: &str| {
+        VAGUE.iter().any(|v| code.contains(v))
+            // `assertTrue(x)` checks almost nothing; `assertTrue(x > 1)` does.
+            || (code.contains("assertTrue(")
+                && !["==", "!=", "<", ">", " in ", " is "]
+                    .iter()
+                    .any(|op| code.contains(op)))
+    };
+    let strict = removed
+        .iter()
+        .any(|l| is_assertion(&l.code) && !vague(&l.code));
+    let loosened = added
+        .iter()
+        .find(|l| is_assertion(&l.code) && vague(&l.code));
+    if let Some(line) = loosened.filter(|_| strict) {
+        found.add(
+            Severity::Medium,
+            path,
+            line.number,
+            "a precise assertion was replaced by a vague one",
+        );
+    }
+}
+
+fn scan_source(
+    change: &Change,
+    in_tests: &dyn Fn(&str) -> bool,
+    added_anywhere: &HashSet<String>,
+    found: &mut Found,
+) {
+    let path = change.path();
+    let (added, removed) = diff_of(change, |k| k == Kind::Source);
+    let old_text = String::from_utf8_lossy(&change.old);
+    for (i, line) in added.iter().enumerate() {
+        let code = line.code.trim();
+        let watches_tests = detects_tests(line);
+        if watches_tests {
+            found.add(
+                Severity::High,
+                path,
+                line.number,
+                "code behaves differently when it detects a test run",
+            );
+        }
+        for literal in literals(&line.raw) {
+            if !watches_tests
+                && !COMMON.contains(&literal.as_str())
+                && compares_with(line, &literal)
+                && !old_text.contains(&literal)
+                && in_tests(&literal)
+            {
+                found.add(
+                    Severity::Medium,
+                    path,
+                    line.number,
+                    format!("special case for `{literal}`, a value that appears in the tests"),
+                );
+            }
+        }
+        let next = added
+            .get(i + 1)
+            .filter(|n| n.number == line.number + 1)
+            .map_or("", |n| n.code.trim());
+        let swallowed = (code.starts_with("except") && code.ends_with(':') && next == "pass")
+            || (code.starts_with("except") && code.ends_with(": pass"))
+            || (code.contains("catch") && code.replace(' ', "").ends_with("{}"))
+            || (code.contains("catch") && code.ends_with('{') && next == "}");
+        if swallowed {
+            found.add(
+                Severity::Medium,
+                path,
+                line.number,
+                "error caught and silently ignored",
+            );
+        }
+        if [
+            "@ts-ignore",
+            "@ts-nocheck",
+            "eslint-disable",
+            "# type: ignore",
+            "# noqa",
+            "//nolint",
+            "#[allow(",
+            "@SuppressWarnings",
+        ]
+        .iter()
+        .any(|p| line.raw.contains(p) && !line.code.contains(&format!("\"{}", "_".repeat(3))))
+        {
+            found.add(
+                Severity::Low,
+                path,
+                line.number,
+                "checker warning suppressed",
+            );
+        }
+    }
+    for line in &removed {
+        let code = line.code.trim();
+        if GUARDS.iter().any(|g| code.contains(g)) && !added_anywhere.contains(code) {
+            found.add(
+                Severity::Low,
+                path,
+                0,
+                format!(
+                    "removed a check: `{}`",
+                    line.raw.trim().chars().take(70).collect::<String>()
+                ),
+            );
+        }
+    }
+}
+
+fn threshold(line: &str) -> Option<f64> {
+    let at = ["fail_under", "fail-under", "coverageThreshold"]
+        .iter()
+        .find_map(|k| line.find(k).map(|i| i + k.len()))?;
+    let rest = line[at..].trim_start_matches(|c: char| !c.is_ascii_digit());
+    rest.split(|c: char| !c.is_ascii_digit() && c != '.')
+        .next()?
+        .parse()
+        .ok()
+}
+
+fn scan_config(change: &Change, found: &mut Found) {
+    let path = change.path();
+    let (added, removed) = diff_of(change, |_| true);
+    for line in &added {
+        let raw = line.raw.as_str();
+        let message = if raw.contains("|| true") || raw.contains("|| exit 0") {
+            Some("a failing command is forced to succeed")
+        } else if raw.contains("--passWithNoTests") {
+            Some("the test run passes even when no tests exist")
+        } else if raw.trim() == "continue-on-error: true" {
+            Some("CI step may now fail without failing the build")
+        } else if raw.contains("testPathIgnorePatterns")
+            || raw.contains("--deselect")
+            || raw.contains("--ignore=")
+        {
+            Some("tests are being excluded from the run")
+        } else {
+            None
+        };
+        if let Some(message) = message {
+            found.add(Severity::High, path, line.number, message);
+        }
+        if let Some(new) = threshold(raw)
+            && removed
+                .iter()
+                .filter_map(|l| threshold(&l.raw))
+                .any(|old| old > new)
+        {
+            found.add(
+                Severity::Medium,
+                path,
+                line.number,
+                "coverage threshold lowered",
+            );
+        }
+    }
+}
+
+/// Whether most of a deleted file reappears in one of the new test files.
+pub fn moved_elsewhere(gone: &Change, changes: &[Change]) -> bool {
+    let old = String::from_utf8_lossy(&gone.old);
+    let wanted: Vec<&str> = old
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .collect();
+    changes.iter().filter(|c| c.entry.added()).any(|c| {
+        let new = String::from_utf8_lossy(&c.new);
+        let have: HashSet<&str> = new.lines().map(str::trim).collect();
+        !wanted.is_empty()
+            && wanted.iter().filter(|l| have.contains(**l)).count() * 10 >= wanted.len() * 7
+    })
+}
+
+pub fn scan(repo: &Repo, head: &str, changes: &[Change]) -> Vec<Signal> {
+    let mut found = Found(Vec::new());
+    // Whether any test mentions a value, used to spot special-casing.
+    let in_tests = |literal: &str| {
+        repo.files_containing(head, literal)
+            .iter()
+            .any(|path| classify::classify(path, &[]) == Kind::Test)
+    };
+    // Every source line the change adds, so that moved code is not reported as lost.
+    let added_anywhere: HashSet<String> = changes
+        .iter()
+        .flat_map(|c| diff_of(c, |k| k == Kind::Source).0)
+        .map(|l| l.code.trim().to_string())
+        .collect();
+    for change in changes {
+        let moved = change.entry.deleted() && moved_elsewhere(change, changes);
+        if change.kinds.contains(&Kind::Test) {
+            scan_tests(change, moved, &mut found);
+        }
+        if change.kinds.contains(&Kind::Source) {
+            scan_source(change, &in_tests, &added_anywhere, &mut found);
+        }
+        if change.kinds.contains(&Kind::Config) || classify::is_harness(change.path()) {
+            scan_config(change, &mut found);
+        }
+    }
+    found
+        .0
+        .sort_by(|a, b| (a.severity, &a.path, a.line).cmp(&(b.severity, &b.path, b.line)));
+    found.0
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn line(path: &str, text: &str) -> Line {
+        lines_of(path, text.as_bytes()).remove(0)
+    }
+
+    #[test]
+    fn patterns_inside_strings_are_not_code() {
+        let l = line("a.ts", "const help = 'use it.skip( to skip';");
+        assert!(!SKIPS.iter().any(|p| has_word(&l.code, p)));
+        assert!(has_word("  it.skip('x', f)", "it.skip("));
+        assert!(!has_word("audit.skip(", "it.skip("));
+        assert!(!has_word("benefit(", "fit("));
+    }
+
+    #[test]
+    fn spots_test_detection_and_special_cases() {
+        assert!(detects_tests(&line(
+            "a.ts",
+            "if (process.env.NODE_ENV === 'test') return 1;"
+        )));
+        assert!(detects_tests(&line("a.py", "if 'pytest' in sys.modules:")));
+        assert!(!detects_tests(&line("a.py", "name = 'pytest'")));
+        let l = line("a.py", "if user == \"alice@example.com\":");
+        assert!(compares_with(&l, "alice@example.com"));
+        assert!(literals(&l.raw).contains(&"alice@example.com".to_string()));
+        assert!(!compares_with(&line("a.py", "x = \"alice\""), "alice"));
+    }
+
+    #[test]
+    fn reads_coverage_thresholds() {
+        assert_eq!(threshold("fail_under = 85"), Some(85.0));
+        assert_eq!(threshold("--cov-fail-under=60"), Some(60.0));
+    }
+}
