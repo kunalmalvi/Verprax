@@ -1,18 +1,22 @@
 # Changelog
 
-## [0.4.0] - unreleased
+## [0.4.0] — 2026-12-30
 
-Verprax is now one tool with one job: showing which parts of a change the tests depend on.
+Verprax is now one tool with one job: showing what the tests would not notice about a change,
+and saying what to do about it.
 
 ### Added
-- Control experiment: destroy each changed file and require a failure, with a second check
-  that the test command is running the scratch copy at all.
-- Old code with new tests, and new code with old tests.
-- Block-by-block revert, then planted bugs in the changed lines.
-- Diff rules for skipped, deleted, focused and hollow tests, loosened assertions,
-  test-run detection, special-cased values, swallowed errors and weakened CI.
-- `--slim` patch, HTML proof map, Markdown and JSON reports, `--hook` for agent stop hooks,
-  and a GitHub Action.
+- Six experiments: baseline, control, old code with new tests, new code with old tests,
+  block-by-block removal and planted bugs.
+- A task list for every finding, in the terminal, JSON, Markdown, stop hook and proof map.
+- `UNCHECKED` status for code that runs but whose behaviour nothing verifies.
+- Test command detection, automatic parallel runs, copies of needed ignored files, relevant
+  tests first and a time budget.
+- Diff rules for skipped, deleted, focused and hollow tests, loosened assertions, test-run
+  detection, faked answers, swallowed errors and weakened CI.
+- Interactive proof map, `--hook` for agent stop hooks and a GitHub Action.
+- Release builds for Linux (x86_64, arm64), macOS (Apple silicon, Intel) and Windows, with
+  checksums and a one-command installer.
 
 ### Removed
 - The MCP server and its 31 tools, OTLP ingestion, the HTTP recorder, Reality Contracts,

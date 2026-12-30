@@ -49,6 +49,39 @@ pub struct Sandbox {
     _temp: TempDir,
 }
 
+/// Total bytes, not following symlinks. `None` if it cannot be read.
+fn size_of(path: &Path) -> Option<u64> {
+    let meta = fs::symlink_metadata(path).ok()?;
+    if meta.is_file() {
+        return Some(meta.len());
+    }
+    if !meta.is_dir() {
+        return None;
+    }
+    let mut total = 0;
+    for entry in fs::read_dir(path).ok()? {
+        total += size_of(&entry.ok()?.path()).unwrap_or(0);
+    }
+    Some(total)
+}
+
+fn copy_into(from: &Path, to: &Path) -> std::io::Result<()> {
+    if let Some(parent) = to.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    let meta = fs::symlink_metadata(from)?;
+    if meta.is_dir() {
+        fs::create_dir_all(to)?;
+        for entry in fs::read_dir(from)? {
+            let entry = entry?;
+            copy_into(&entry.path(), &to.join(entry.file_name()))?;
+        }
+    } else if meta.is_file() {
+        fs::copy(from, to)?;
+    }
+    Ok(())
+}
+
 fn link_dir(from: &Path, to: &Path) -> std::io::Result<()> {
     #[cfg(unix)]
     return std::os::unix::fs::symlink(from, to);
@@ -134,6 +167,43 @@ impl Sandbox {
         fs::create_dir_all(&info).map_err(|e| e.to_string())?;
         fs::write(info.join("exclude"), excluded).map_err(|e| e.to_string())?;
         Ok(sandbox)
+    }
+
+    /// Keeps what `--setup` produced when the scratch copy is reset.
+    pub fn commit_all(&self) -> Result<(), String> {
+        self.git(&["add", "-A"])?;
+        self.git(&[
+            "-c",
+            "user.name=verprax",
+            "-c",
+            "user.email=verprax@localhost",
+            "-c",
+            "commit.gpgsign=false",
+            "commit",
+            "-q",
+            "--allow-empty",
+            "--no-verify",
+            "-m",
+            "setup",
+        ])?;
+        Ok(())
+    }
+
+    /// Copies small git-ignored files and folders from the project. Copies, not
+    /// links, so that tests cannot change the originals. Returns what was copied.
+    pub fn adopt(&self, root: &Path, entries: &[String]) -> Result<Vec<String>, String> {
+        let mut left = 20 * 1024 * 1024u64;
+        let mut copied = Vec::new();
+        for entry in entries {
+            let (from, to) = (root.join(entry), self.dir.join(entry));
+            if fs::symlink_metadata(&to).is_ok() || size_of(&from).is_none_or(|n| n > left) {
+                continue;
+            }
+            left -= size_of(&from).unwrap_or(0);
+            copy_into(&from, &to).map_err(|e| format!("cannot copy {entry}: {e}"))?;
+            copied.push(entry.clone());
+        }
+        Ok(copied)
     }
 
     /// Git pinned to the scratch repository, so it cannot discover any other one.

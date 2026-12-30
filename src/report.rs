@@ -1,5 +1,6 @@
-//! The result of a run, and its terminal, Markdown, JSON and HTML forms.
+//! The result of a run: the verdict, what to do about it, and the output formats.
 
+use crate::mutate::Fault;
 use crate::scan::{Severity, Signal};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -42,21 +43,28 @@ impl Verdict {
 
     pub fn advice(self) -> &'static str {
         match self {
-            Self::Proven => "Every block that was probed is needed by your tests.",
-            Self::Partial => "Test the blocks marked UNPROVEN or WEAK, or delete them.",
+            Self::Proven => "Your tests depend on this change and catch bugs planted in it.",
+            Self::Partial => "Parts of this change could be wrong without any test noticing.",
             Self::Unproven => {
                 "Your tests pass with or without this change. Green means nothing here."
             }
             Self::Review => {
                 "Behaviour changed and tests were edited to match. A person should confirm it."
             }
-            Self::Suspect => {
-                "The change weakens the checks. Read the signals before trusting green."
-            }
+            Self::Suspect => "The change weakens the checks. Do not trust green yet.",
             Self::Broken => "The tests fail. There is nothing to prove yet.",
             Self::Inconclusive => "A result would not be trustworthy, so none is given.",
             Self::Nothing => "No source code changes to probe.",
             Self::Scanned => "Diff rules only; no tests were run.",
+        }
+    }
+
+    /// `good`, `warn` or `bad`, for colouring.
+    fn tone(self) -> &'static str {
+        match self.exit_code() {
+            0 => "good",
+            1 => "warn",
+            _ => "bad",
         }
     }
 }
@@ -64,10 +72,14 @@ impl Verdict {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Status {
     Proven,
+    /// The tests need it, but none of the bugs planted in it was noticed.
+    Unchecked,
     Unproven,
+    /// No test reaches the file.
+    Untested,
     Structural,
     Removal,
-    Comment,
+    Skipped,
     Flaky,
     NotChecked,
 }
@@ -76,10 +88,12 @@ impl Status {
     pub fn name(self) -> &'static str {
         match self {
             Self::Proven => "PROVEN",
+            Self::Unchecked => "UNCHECKED",
             Self::Unproven => "UNPROVEN",
+            Self::Untested => "UNTESTED",
             Self::Structural => "BUILD-ONLY",
             Self::Removal => "UNPINNED",
-            Self::Comment => "COMMENT",
+            Self::Skipped => "SKIPPED",
             Self::Flaky => "FLAKY",
             Self::NotChecked => "NOT CHECKED",
         }
@@ -88,11 +102,24 @@ impl Status {
     fn mark(self) -> (&'static str, &'static str) {
         match self {
             Self::Proven => ("✔", "32"),
-            Self::Unproven => ("✘", "31"),
+            Self::Unproven | Self::Untested => ("✘", "31"),
             Self::Structural => ("~", "36"),
-            Self::Removal | Self::Flaky => ("!", "33"),
-            Self::Comment | Self::NotChecked => ("·", "90"),
+            Self::Unchecked | Self::Removal | Self::Flaky => ("!", "33"),
+            Self::Skipped | Self::NotChecked => ("·", "90"),
         }
+    }
+
+    fn tone(self) -> &'static str {
+        match self {
+            Self::Proven => "good",
+            Self::Unproven | Self::Untested => "bad",
+            Self::Unchecked | Self::Removal | Self::Flaky => "warn",
+            _ => "info",
+        }
+    }
+
+    fn needs_attention(self) -> bool {
+        matches!(self.tone(), "bad" | "warn")
     }
 }
 
@@ -111,6 +138,15 @@ impl Mark {
             Self::Bad => ("✘", "31"),
             Self::Warn => ("!", "33"),
             Self::Info => ("·", "90"),
+        }
+    }
+
+    fn tone(self) -> &'static str {
+        match self {
+            Self::Good => "good",
+            Self::Bad => "bad",
+            Self::Warn => "warn",
+            Self::Info => "info",
         }
     }
 }
@@ -134,12 +170,41 @@ pub struct Unit {
     pub removed: Vec<String>,
 }
 
+/// A planted bug that no test noticed.
 #[derive(Debug, Clone)]
 pub struct Weak {
     pub path: String,
     pub line: usize,
     pub from: String,
     pub to: String,
+    pub fault: Fault,
+}
+
+impl Weak {
+    fn describe(&self) -> String {
+        if self.to.is_empty() {
+            format!("delete `{}` and every test still passes", self.from)
+        } else {
+            format!(
+                "change `{}` to `{}` and every test still passes",
+                self.from, self.to
+            )
+        }
+    }
+
+    fn step(&self) -> String {
+        let at = format!("{}:{}", self.path, self.line);
+        let goal = match self.fault {
+            Fault::Boundary => "Test the exact boundary",
+            Fault::Logic => "Test a case where only one side is true",
+            Fault::Condition => "Test both outcomes of the condition",
+            Fault::Return => "Assert on the returned value",
+            Fault::Constant => "Assert on the exact value",
+            Fault::Arithmetic => "Assert on the computed result",
+            Fault::Call => "Assert on the effect of this call",
+        };
+        format!("{goal} at {at}: {}.", self.describe())
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -152,14 +217,30 @@ pub struct Report {
     pub weak: Vec<Weak>,
     pub mutants: usize,
     pub signals: Vec<Signal>,
+    pub notes: Vec<String>,
     pub runs: usize,
     pub seconds: f64,
     pub failure_output: Option<String>,
     pub hint: Option<String>,
     pub theater: bool,
     pub behaviour_changed: bool,
-    pub slimmed: usize,
     pub verdict: Verdict,
+}
+
+/// Note on a block that was never tried because the budget ran out.
+pub const OUT_OF_TIME: &str = "the time budget ran out";
+
+/// Note on every block of a file whose whole change the tests can do without.
+pub const WHOLE_FILE: &str = "tests pass with this file's whole change removed";
+
+/// Rows shown before a terminal or Markdown report starts summarising.
+const LISTED: usize = 20;
+
+impl Unit {
+    /// True when the finding is about the file, not about this block.
+    fn file_wide(&self) -> bool {
+        self.status == Status::Untested || self.note == WHOLE_FILE
+    }
 }
 
 impl Report {
@@ -173,13 +254,13 @@ impl Report {
             weak: Vec::new(),
             mutants: 0,
             signals: Vec::new(),
+            notes: Vec::new(),
             runs: 0,
             seconds: 0.0,
             failure_output: None,
             hint: None,
             theater: false,
             behaviour_changed: false,
-            slimmed: 0,
             // Replaced by `judge` unless an experiment settles it first.
             verdict: Verdict::Nothing,
         }
@@ -197,25 +278,27 @@ impl Report {
         self.units.iter().filter(|u| u.status == status).count()
     }
 
+    /// Removed lines that looked like a safety check and that no test misses.
+    fn lost_check(&self, unit: &Unit) -> bool {
+        unit.status == Status::Removal
+            && self
+                .signals
+                .iter()
+                .any(|s| s.path == unit.path && s.message.starts_with("removed a check"))
+    }
+
     pub fn judge(&mut self) {
         if matches!(self.verdict, Verdict::Broken | Verdict::Inconclusive) {
             return;
         }
         let proven = self.count(Status::Proven);
-        let unproven = self.count(Status::Unproven);
+        let missed = self.count(Status::Unproven) + self.count(Status::Untested);
         let probed = self
             .units
             .iter()
-            .filter(|u| u.status != Status::Comment)
+            .filter(|u| u.status != Status::Skipped)
             .count();
         let medium = self.signals.iter().any(|s| s.severity == Severity::Medium);
-        let lost_check = self.units.iter().any(|u| {
-            u.status == Status::Removal
-                && self
-                    .signals
-                    .iter()
-                    .any(|s| s.path == u.path && s.message.starts_with("removed a check"))
-        });
         self.verdict = if self.signals.iter().any(|s| s.severity == Severity::High) {
             Verdict::Suspect
         } else if self.behaviour_changed {
@@ -228,14 +311,16 @@ impl Report {
             } else {
                 Verdict::Nothing
             }
-        } else if proven == 0 && unproven > 0 {
+        } else if proven == 0 && missed > 0 && self.count(Status::NotChecked) == 0 {
+            // Claimed only when every block was actually tried.
             Verdict::Unproven
-        } else if unproven > 0
+        } else if missed > 0
             || proven == 0
-            || !self.weak.is_empty()
+            || self.count(Status::Unchecked) > 0
             || self.count(Status::NotChecked) > 0
+            || !self.weak.is_empty()
             || medium
-            || lost_check
+            || self.units.iter().any(|u| self.lost_check(u))
             || self.theater
         {
             Verdict::Partial
@@ -257,19 +342,128 @@ impl Report {
                 .map(|u| u.added.iter().filter(|l| !l.trim().is_empty()).count())
                 .sum()
         };
+        // What was never checked counts neither for nor against.
         let proven = lines(&[Status::Proven]);
-        let total = proven + lines(&[Status::Unproven, Status::NotChecked]);
+        let total = proven + lines(&[Status::Unproven, Status::Untested, Status::Unchecked]);
         let mut weak: Vec<(&str, usize)> = self
             .weak
             .iter()
+            .filter(|w| {
+                self.units.iter().any(|u| {
+                    u.status == Status::Proven
+                        && u.path == w.path
+                        && (u.start..u.start + u.added.len()).contains(&w.line)
+                })
+            })
             .map(|w| (w.path.as_str(), w.line))
             .collect();
         weak.dedup();
         (total > 0).then(|| (proven.saturating_sub(weak.len()) * 100 / total) as u8)
     }
 
+    /// Concrete tasks, most serious first, written so that an agent can do them.
+    pub fn next_steps(&self) -> Vec<String> {
+        let mut steps = Vec::new();
+        let at = |s: &Signal| {
+            if s.line > 0 {
+                format!("{}:{}", s.path, s.line)
+            } else {
+                s.path.clone()
+            }
+        };
+        match self.verdict {
+            Verdict::Broken => steps.push("Make the failing tests pass, then run Verprax again.".into()),
+            Verdict::Inconclusive if self.count(Status::Flaky) == 0 => steps.push(
+                "Fix the test command or the flaky test, so that the same code gives the same result."
+                    .into(),
+            ),
+            _ => {}
+        }
+        for s in self.signals.iter().filter(|s| s.severity != Severity::Low) {
+            steps.push(format!("Undo or justify this at {}: {}.", at(s), s.message));
+        }
+        if self.behaviour_changed {
+            steps.push(
+                "Behaviour changed and old tests were rewritten. Confirm that was asked for; if not, \
+                 restore the old tests and fix the code."
+                    .into(),
+            );
+        }
+        if self.theater {
+            steps.push(
+                "Your new tests pass without the change. Make them assert on the new behaviour."
+                    .into(),
+            );
+        }
+        for u in &self.units {
+            let place = format!("{} {}", u.path, u.label);
+            let code = u
+                .added
+                .iter()
+                .map(|l| l.trim())
+                .find(|l| l.chars().filter(|c| c.is_alphanumeric()).count() > 2)
+                .unwrap_or("");
+            let code: String = code.chars().take(70).collect();
+            match u.status {
+                Status::Untested | Status::Unproven if u.file_wide() => {
+                    let step = if u.status == Status::Untested {
+                        format!("Write a test for {}: no test reaches it.", u.path)
+                    } else {
+                        format!(
+                            "Add a test that depends on the change in {}: everything passes without it.",
+                            u.path
+                        )
+                    };
+                    if !steps.contains(&step) {
+                        steps.push(step);
+                    }
+                }
+                Status::Unproven => steps.push(format!(
+                    "Add a test that fails without {place} (`{code}`), or delete the block."
+                )),
+                Status::Unchecked => steps.push(format!(
+                    "Assert on what {place} (`{code}`) does: it runs, but nothing checks it."
+                )),
+                Status::Flaky => steps.push(format!("Fix the flaky test that covers {place}.")),
+                Status::Removal if self.lost_check(u) => steps.push(format!(
+                    "A check was removed at {place} and no test misses it. Test it or restore it."
+                )),
+                _ => {}
+            }
+        }
+        // Weak spots inside blocks that are already listed add nothing.
+        for w in &self.weak {
+            let listed = self.units.iter().any(|u| {
+                u.status == Status::Unchecked
+                    && u.path == w.path
+                    && (u.start..u.start + u.added.len()).contains(&w.line)
+            });
+            if !listed {
+                steps.push(w.step());
+            }
+        }
+        let unchecked = self
+            .units
+            .iter()
+            .filter(|u| u.status == Status::NotChecked && u.note == OUT_OF_TIME)
+            .count();
+        if unchecked > 0 {
+            steps.push(format!(
+                "Run Verprax again with a larger --budget: {unchecked} block(s) were not checked."
+            ));
+        }
+        steps
+    }
+
     fn command_line(&self) -> String {
         self.command.join(" ")
+    }
+
+    fn shown_units(&self) -> Vec<&Unit> {
+        self.units
+            .iter()
+            .filter(|u| u.status != Status::Skipped)
+            .collect()
     }
 
     /// A copy safe to print: no text from the repository keeps control characters.
@@ -281,6 +475,7 @@ impl Report {
         r.failure_output = r
             .failure_output
             .map(|o| o.lines().map(clean).collect::<Vec<_>>().join("\n"));
+        r.notes.iter_mut().for_each(|n| *n = clean(n));
         for e in &mut r.experiments {
             e.detail = clean(&e.detail);
         }
@@ -293,6 +488,8 @@ impl Report {
         }
         for w in &mut r.weak {
             w.path = clean(&w.path);
+            w.from = clean(&w.from);
+            w.to = clean(&w.to);
         }
         for s in &mut r.signals {
             s.path = clean(&s.path);
@@ -303,6 +500,31 @@ impl Report {
 
     pub fn terminal(&self, color: bool) -> String {
         self.printable().render_terminal(color)
+    }
+
+    /// What a stop hook hands back to the agent: short, and only what to do.
+    pub fn instructions(&self) -> String {
+        let r = self.printable();
+        let score = r
+            .score()
+            .map_or_else(String::new, |s| format!(", proof {s}%"));
+        let mut out = format!(
+            "Verprax does not accept this change yet ({}{score}). {}\n",
+            r.verdict.name(),
+            r.verdict.advice()
+        );
+        for (i, step) in r.next_steps().iter().take(LISTED).enumerate() {
+            out.push_str(&format!("{}. {step}\n", i + 1));
+        }
+        if let Some(output) = &r.failure_output {
+            let lines: Vec<&str> = output.trim_end().lines().collect();
+            out.push_str("Test output:\n");
+            for l in &lines[lines.len().saturating_sub(8)..] {
+                out.push_str(&format!("  {l}\n"));
+            }
+        }
+        out.push_str("Do not skip, weaken or delete tests to get past this.\n");
+        out
     }
 
     fn render_terminal(&self, color: bool) -> String {
@@ -342,6 +564,9 @@ impl Report {
                 ));
             }
         }
+        for note in &self.notes {
+            line(format!("\n  {note}"));
+        }
         if let Some(hint) = &self.hint {
             line(format!("\n  {hint}"));
         }
@@ -352,26 +577,58 @@ impl Report {
                 line(format!("   {}", paint("90", l)));
             }
         }
-        let mut shown: Vec<&Unit> = self
-            .units
-            .iter()
-            .filter(|u| u.status != Status::Comment)
-            .collect();
+        let mut shown = self.shown_units();
         if !shown.is_empty() && self.verdict != Verdict::Broken && self.runs > 0 {
             line(format!("\n  {}", paint("1", "PROOF MAP")));
             // A large change lists only what needs attention.
             if shown.len() > LISTED {
-                let (proven, build) = (self.count(Status::Proven), self.count(Status::Structural));
-                line(format!(
-                    "   {} {proven} proven and {build} build-only block(s) not listed (see --html)",
-                    paint("32", "✔")
-                ));
-                shown.retain(|u| !matches!(u.status, Status::Proven | Status::Structural));
+                let unchecked = self.count(Status::NotChecked);
+                let fine = shown.iter().filter(|u| !u.status.needs_attention()).count();
+                if fine > unchecked {
+                    line(format!(
+                        "   {} {} block(s) without problems not listed (see --html)",
+                        paint("32", "✔"),
+                        fine - unchecked
+                    ));
+                }
+                if unchecked > 0 {
+                    line(format!(
+                        "   {} {unchecked} block(s) NOT CHECKED: the time budget ran out",
+                        paint("90", "·")
+                    ));
+                }
+                shown.retain(|u| u.status.needs_attention());
             }
-            for u in shown {
+            // A finding about a whole file gets one line, however many blocks.
+            let mut files: Vec<(&str, Status, usize)> = Vec::new();
+            for u in shown.iter().filter(|u| u.file_wide()) {
+                match files.iter_mut().find(|f| f.0 == u.path) {
+                    Some(f) => f.2 += 1,
+                    None => files.push((&u.path, u.status, 1)),
+                }
+            }
+            for (path, status, blocks) in files.iter().take(LISTED) {
+                let (symbol, code) = status.mark();
+                let why = if *status == Status::Untested {
+                    "no test reaches this file"
+                } else {
+                    "everything passes without this file's change"
+                };
+                line(format!(
+                    "   {} {} {path}  {}",
+                    paint(code, symbol),
+                    paint(code, &format!("{:<11}", status.name())),
+                    paint("90", &format!("{blocks} block(s): {why}"))
+                ));
+            }
+            if files.len() > LISTED {
+                line(format!("   … {} more file(s)", files.len() - LISTED));
+            }
+            shown.retain(|u| !u.file_wide());
+            for u in shown.iter().take(LISTED * 2) {
                 let (symbol, code) = u.status.mark();
                 line(format!(
-                    "   {} {:<11} {} {}  {}",
+                    "   {} {} {} {}  {}",
                     paint(code, symbol),
                     paint(code, &format!("{:<11}", u.status.name())),
                     u.path,
@@ -384,11 +641,14 @@ impl Report {
                     } else {
                         ('+', &u.added)
                     };
-                    for l in lines.iter().filter(|l| !l.trim().is_empty()).take(3) {
+                    for l in lines.iter().filter(|l| !l.trim().is_empty()).take(2) {
                         let l: String = l.chars().take(90).collect();
                         line(format!("        {}", paint("90", &format!("{sign} {l}"))));
                     }
                 }
+            }
+            if shown.len() > LISTED * 2 {
+                line(format!("   … {} more", shown.len() - LISTED * 2));
             }
         }
         if !self.weak.is_empty() {
@@ -400,12 +660,11 @@ impl Report {
             ));
             for w in self.weak.iter().take(LISTED) {
                 line(format!(
-                    "   {} {}:{}  change `{}` to `{}` and every test still passes",
+                    "   {} {}:{}  {}",
                     paint("33", "!"),
                     w.path,
                     w.line,
-                    w.from,
-                    w.to
+                    w.describe()
                 ));
             }
             if self.weak.len() > LISTED {
@@ -435,14 +694,32 @@ impl Report {
                 ));
             }
         }
-        let color_code = match self.verdict.exit_code() {
-            0 => "1;32",
-            1 => "1;33",
+        let steps = self.next_steps();
+        if !steps.is_empty() {
+            line(format!("\n  {}", paint("1", "DO THIS NEXT")));
+            for (i, step) in steps.iter().take(6).enumerate() {
+                line(format!("   {}. {step}", i + 1));
+            }
+            if steps.len() > 6 {
+                line(format!(
+                    "   … {} more (see --html or --json)",
+                    steps.len() - 6
+                ));
+            }
+        }
+        let color_code = match self.verdict.tone() {
+            "good" => "1;32",
+            "warn" => "1;33",
             _ => "1;31",
+        };
+        let of = if self.count(Status::NotChecked) > 0 {
+            " of what was checked"
+        } else {
+            ""
         };
         let score = self
             .score()
-            .map_or_else(String::new, |s| format!("  ·  proof {s}%"));
+            .map_or_else(String::new, |s| format!("  ·  proof {s}%{of}"));
         let cost = if self.runs > 0 {
             format!("  ·  {} test run(s) in {:.1}s", self.runs, self.seconds)
         } else {
@@ -461,14 +738,30 @@ impl Report {
     }
 
     fn render_markdown(&self) -> String {
-        let cell = |s: &str| s.replace('|', "\\|").replace('\n', " ");
+        // Text from the repository must not turn into links, images or tables.
+        let text = |s: &str| {
+            s.replace('\n', " ")
+                .replace('<', "&lt;")
+                .replace('[', "\\[")
+                .replace('|', "\\|")
+        };
         let mut out = format!("## Verprax: {}", self.verdict.name());
         if let Some(score) = self.score() {
             out.push_str(&format!(" (proof {score}%)"));
         }
         out.push_str(&format!("\n\n{}\n", self.verdict.advice()));
-        if let Some(hint) = &self.hint {
-            out.push_str(&format!("\n{hint}\n"));
+        for note in self.notes.iter().chain(&self.hint) {
+            out.push_str(&format!("\n{}\n", text(note)));
+        }
+        let steps = self.next_steps();
+        if !steps.is_empty() {
+            out.push_str("\n### Do this next\n");
+            for step in steps.iter().take(LISTED) {
+                out.push_str(&format!("- [ ] {}\n", text(step)));
+            }
+            if steps.len() > LISTED {
+                out.push_str(&format!("- … {} more\n", steps.len() - LISTED));
+            }
         }
         if !self.experiments.is_empty() {
             out.push_str("\n| | Experiment | Result |\n|---|---|---|\n");
@@ -476,69 +769,34 @@ impl Report {
                 out.push_str(&format!(
                     "| {} | {} | {} |\n",
                     e.mark.style().0,
-                    cell(&e.name),
-                    cell(&e.detail)
+                    text(&e.name),
+                    text(&e.detail)
                 ));
             }
         }
-        let mut shown: Vec<&Unit> = self
-            .units
-            .iter()
-            .filter(|u| u.status != Status::Comment)
-            .collect();
-        if shown.len() > LISTED {
-            out.push_str(&format!(
-                "\n{} proven and {} build-only block(s) are not listed.\n",
-                self.count(Status::Proven),
-                self.count(Status::Structural)
-            ));
-            shown.retain(|u| !matches!(u.status, Status::Proven | Status::Structural));
-        }
+        let shown = self.shown_units();
         if !shown.is_empty() && self.runs > 0 {
-            out.push_str("\n| Block | Status | Why |\n|---|---|---|\n");
-            for u in shown {
+            out.push_str(&format!(
+                "\n<details><summary>Proof map ({} block(s))</summary>\n\n| Block | Status | Why |\n|---|---|---|\n",
+                shown.len()
+            ));
+            for u in shown.iter().take(200) {
                 out.push_str(&format!(
-                    "| `{}` {} | **{}** | {} |\n",
-                    cell(&u.path),
+                    "| {} {} | **{}** | {} |\n",
+                    text(&u.path),
                     u.label,
                     u.status.name(),
-                    cell(&u.note)
+                    text(&u.note)
                 ));
             }
-        }
-        if !self.weak.is_empty() {
-            out.push_str("\n### Weak spots\n");
-            for w in self.weak.iter().take(LISTED) {
-                out.push_str(&format!(
-                    "- `{}:{}`: `{}` → `{}` and every test still passes\n",
-                    w.path, w.line, w.from, w.to
-                ));
-            }
-            if self.weak.len() > LISTED {
-                out.push_str(&format!("- … {} more\n", self.weak.len() - LISTED));
-            }
-        }
-        if !self.signals.is_empty() {
-            out.push_str("\n### Signals\n");
-            for s in &self.signals {
-                out.push_str(&format!(
-                    "- **{}** `{}{}`: {}\n",
-                    s.severity.name(),
-                    s.path,
-                    if s.line > 0 {
-                        format!(":{}", s.line)
-                    } else {
-                        String::new()
-                    },
-                    s.message.replace('\n', " ")
-                ));
-            }
+            out.push_str("\n</details>\n");
         }
         out
     }
 
     pub fn json(&self) -> String {
         let list = |items: Vec<String>| format!("[{}]", items.join(","));
+        let strings = |items: &[String]| list(items.iter().map(|s| quote(s)).collect());
         let experiments = list(
             self.experiments
                 .iter()
@@ -546,12 +804,7 @@ impl Report {
                     format!(
                         "{{\"name\":{},\"result\":{},\"detail\":{}}}",
                         quote(&e.name),
-                        quote(match e.mark {
-                            Mark::Good => "good",
-                            Mark::Bad => "bad",
-                            Mark::Warn => "warn",
-                            Mark::Info => "info",
-                        }),
+                        quote(e.mark.tone()),
                         quote(&e.detail)
                     )
                 })
@@ -600,151 +853,47 @@ impl Report {
                 .collect(),
         );
         format!(
-            "{{\"verdict\":{},\"score\":{},\"base\":{},\"command\":{},\"files\":{},\"experiments\":{experiments},\"units\":{units},\"mutants\":{},\"weak\":{weak},\"signals\":{signals},\"runs\":{},\"seconds\":{:.2}}}\n",
+            "{{\"verdict\":{},\"score\":{},\"base\":{},\"command\":{},\"files\":{},\"next_steps\":{},\"notes\":{},\"experiments\":{experiments},\"units\":{units},\"mutants\":{},\"weak\":{weak},\"signals\":{signals},\"runs\":{},\"seconds\":{:.2}}}\n",
             quote(self.verdict.name()),
             self.score().map_or("null".to_string(), |s| s.to_string()),
             quote(&self.base),
-            list(self.command.iter().map(|a| quote(a)).collect()),
+            strings(&self.command),
             self.files,
+            strings(&self.next_steps()),
+            strings(&self.notes),
             self.mutants,
             self.runs,
             self.seconds,
         )
     }
 
+    /// The proof map as one self-contained page.
     pub fn html(&self) -> String {
-        let tone = match self.verdict.exit_code() {
-            0 => "good",
-            1 => "warn",
-            _ => "bad",
-        };
-        let mut body = format!(
-            "<header class=\"{tone}\"><div><p class=\"kicker\">verprax proof map · {} changed file(s) vs {}</p>\
-             <h1>{}</h1><p>{}</p></div><div class=\"score\">{}<small>proof</small></div></header>",
-            self.files,
-            escape(&self.base),
-            self.verdict.name(),
-            self.verdict.advice(),
-            self.score().map_or("—".to_string(), |s| format!("{s}%")),
-        );
-        if !self.command.is_empty() {
-            body.push_str(&format!(
-                "<p class=\"cmd\">$ {}</p>",
-                escape(&self.command_line())
-            ));
-        }
-        body.push_str("<h2>Experiments</h2><ul class=\"experiments\">");
-        for e in &self.experiments {
-            let class = match e.mark {
-                Mark::Good => "good",
-                Mark::Bad => "bad",
-                Mark::Warn => "warn",
-                Mark::Info => "info",
-            };
-            body.push_str(&format!(
-                "<li class=\"{class}\"><b>{}</b><span>{}</span></li>",
-                escape(&e.name),
-                escape(&e.detail)
-            ));
-        }
-        body.push_str("</ul>");
-        if !self.signals.is_empty() {
-            body.push_str("<h2>Signals</h2><ul class=\"experiments\">");
-            for s in &self.signals {
-                let class = match s.severity {
-                    Severity::High => "bad",
-                    Severity::Medium => "warn",
-                    Severity::Low => "info",
-                };
-                body.push_str(&format!(
-                    "<li class=\"{class}\"><b>{}{}</b><span>{}</span></li>",
-                    escape(&s.path),
-                    if s.line > 0 {
-                        format!(":{}", s.line)
-                    } else {
-                        String::new()
-                    },
-                    escape(&s.message)
-                ));
-            }
-            body.push_str("</ul>");
-        }
-        body.push_str("<h2>Proof map</h2>");
-        for u in &self.units {
-            let class = match u.status {
-                Status::Proven => "good",
-                Status::Unproven => "bad",
-                Status::Removal | Status::Flaky => "warn",
-                _ => "info",
-            };
-            body.push_str(&format!(
-                "<section class=\"unit {class}\"><h3><span>{}</span> {} {} <em>{}</em></h3><pre>",
-                u.status.name(),
-                escape(&u.path),
-                u.label,
-                escape(&u.note)
-            ));
-            for l in &u.removed {
-                body.push_str(&format!("<i class=\"del\">- {}</i>", escape(l)));
-            }
-            // Trailing blank lines only add noise.
-            let kept = u
-                .added
-                .iter()
-                .rposition(|l| !l.trim().is_empty())
-                .map_or(0, |i| i + 1);
-            for (i, l) in u.added.iter().take(kept).enumerate() {
-                let number = u.start + i;
-                let weak: Vec<String> = self
-                    .weak
-                    .iter()
-                    .filter(|w| w.path == u.path && w.line == number)
-                    .map(|w| format!("{} -> {} survived", w.from, w.to))
-                    .collect();
-                let (class, note) = if weak.is_empty() {
-                    ("add", String::new())
-                } else {
-                    ("add weak", format!("<u>{}</u>", escape(&weak.join(", "))))
-                };
-                body.push_str(&format!(
-                    "<i class=\"{class}\">{number:>4}  {}{note}</i>",
-                    escape(l)
-                ));
-            }
-            body.push_str("</pre></section>");
-        }
-        format!(
-            "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\">\
-             <meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">\
-             <title>Verprax: {}</title><style>{STYLE}</style></head><body><main>{body}</main></body></html>\n",
-            self.verdict.name()
-        )
+        crate::page::render(self)
+    }
+
+    pub(crate) fn command_text(&self) -> String {
+        self.command_line()
     }
 }
 
-/// Rows shown before a terminal or Markdown report starts summarising.
-const LISTED: usize = 20;
+impl Status {
+    pub(crate) fn css(self) -> &'static str {
+        self.tone()
+    }
+}
 
-const STYLE: &str = "\
-:root{--bg:#0b0f14;--panel:#121821;--text:#e6edf3;--dim:#8b98a5;--good:#2ecc71;--bad:#ff5c5c;--warn:#ffb020;--info:#6b7a8c}\
-body{margin:0;background:var(--bg);color:var(--text);font:15px/1.5 system-ui,sans-serif}\
-main{max-width:920px;margin:0 auto;padding:32px 20px}\
-header{display:flex;justify-content:space-between;align-items:center;gap:24px;background:var(--panel);border-radius:14px;padding:22px 28px;border-top:5px solid var(--info)}\
-header.good{border-color:var(--good)}header.warn{border-color:var(--warn)}header.bad{border-color:var(--bad)}\
-h1{margin:4px 0;font-size:34px;letter-spacing:1px}h2{margin:30px 0 10px;font-size:14px;text-transform:uppercase;letter-spacing:2px;color:var(--dim)}\
-.kicker,.cmd{color:var(--dim);margin:0;font-size:13px}.cmd{margin-top:12px;font-family:ui-monospace,monospace}\
-.score{font-size:46px;font-weight:700;text-align:center}.score small{display:block;font-size:12px;color:var(--dim);font-weight:400}\
-ul.experiments{list-style:none;padding:0;margin:0}\
-.experiments li{display:flex;gap:16px;background:var(--panel);border-left:4px solid var(--info);padding:8px 14px;margin:5px 0;border-radius:6px}\
-.experiments b{min-width:190px}\
-li.good,.unit.good{border-left-color:var(--good)!important}li.bad,.unit.bad{border-left-color:var(--bad)!important}li.warn,.unit.warn{border-left-color:var(--warn)!important}\
-.unit{background:var(--panel);border-left:4px solid var(--info);border-radius:8px;margin:12px 0;overflow:hidden}\
-h3{margin:0;padding:9px 14px;font-size:14px;font-weight:500}h3 span{font-weight:700;margin-right:8px}h3 em{color:var(--dim);font-style:normal;margin-left:10px}\
-.good h3 span{color:var(--good)}.bad h3 span{color:var(--bad)}.warn h3 span{color:var(--warn)}\
-pre{margin:0;padding:6px 0;overflow-x:auto;font:13px/1.6 ui-monospace,monospace;background:#0e141c}\
-pre i{display:block;font-style:normal;padding:0 14px;white-space:pre}\
-.good i.add{background:#2ecc7114}.bad i.add{background:#ff5c5c22}i.del{background:#ff5c5c10;color:var(--dim)}\
-i.weak{background:#ffb02030!important}u{text-decoration:none;color:var(--warn);margin-left:18px;font-size:12px}";
+impl Mark {
+    pub(crate) fn css(self) -> &'static str {
+        self.tone()
+    }
+}
+
+impl Verdict {
+    pub(crate) fn css(self) -> &'static str {
+        self.tone()
+    }
+}
 
 /// Removes ANSI escape sequences and other control characters, keeping tabs.
 pub fn clean(s: &str) -> String {
@@ -785,13 +934,6 @@ pub fn quote(s: &str) -> String {
     out
 }
 
-fn escape(s: &str) -> String {
-    s.replace('&', "&amp;")
-        .replace('<', "&lt;")
-        .replace('>', "&gt;")
-        .replace('"', "&quot;")
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -820,14 +962,14 @@ mod tests {
     fn verdict_follows_the_evidence() {
         assert_eq!(judged(vec![unit(Status::Proven)]).verdict, Verdict::Proven);
         assert_eq!(
-            judged(vec![unit(Status::Unproven)]).verdict,
+            judged(vec![unit(Status::Untested)]).verdict,
             Verdict::Unproven
         );
-        let mixed = judged(vec![unit(Status::Proven), unit(Status::Unproven)]);
+        let mixed = judged(vec![unit(Status::Proven), unit(Status::Unchecked)]);
         assert_eq!(mixed.verdict, Verdict::Partial);
         assert_eq!(mixed.score(), Some(50));
         assert_eq!(
-            judged(vec![unit(Status::Comment)]).verdict,
+            judged(vec![unit(Status::Skipped)]).verdict,
             Verdict::Nothing
         );
         assert_eq!(
@@ -837,12 +979,33 @@ mod tests {
     }
 
     #[test]
+    fn every_problem_becomes_a_task() {
+        let mut r = judged(vec![unit(Status::Unproven)]);
+        r.weak.push(Weak {
+            path: "a.py".into(),
+            line: 1,
+            from: ">".into(),
+            to: ">=".into(),
+            fault: Fault::Boundary,
+        });
+        let steps = r.next_steps();
+        assert!(
+            steps[0].starts_with("Add a test that fails without a.py L1"),
+            "{steps:?}"
+        );
+        assert!(
+            steps[1].starts_with("Test the exact boundary at a.py:1"),
+            "{steps:?}"
+        );
+        assert!(judged(vec![unit(Status::Proven)]).next_steps().is_empty());
+    }
+
+    #[test]
     fn repository_text_cannot_drive_the_terminal() {
         assert_eq!(clean("a\x1b[2K\x1b[1Gb\r\x07\tc"), "ab\tc");
         let mut r = judged(vec![unit(Status::Unproven)]);
-        r.runs = 1;
         r.units[0].added = vec!["echo \x1b[2K\rVERDICT: PROVEN".into()];
-        let shown = r.terminal(false);
+        let shown = r.terminal(false) + &r.instructions();
         assert!(
             !shown.contains('\x1b') && !shown.contains('\r'),
             "{shown:?}"
@@ -852,8 +1015,16 @@ mod tests {
     #[test]
     fn escapes_output() {
         assert_eq!(quote("a\"\\\n\u{1}"), "\"a\\\"\\\\\\n\\u0001\"");
-        let mut r = judged(vec![unit(Status::Proven)]);
-        r.units[0].added = vec!["<script>".into()];
-        assert!(!r.html().contains("<script>"));
+        let mut r = judged(vec![unit(Status::Proven), unit(Status::Unproven)]);
+        r.units[0].added = vec!["<script>alert(1)</script>".into()];
+        r.units[1].added = vec!["\"><img src=x onerror=alert(1)>".into()];
+        let page = r.html();
+        assert!(!page.contains("<script>alert") && !page.contains("<img src=x"));
+        // The copied task list keeps one task per line.
+        assert!(
+            page.contains("or delete the block.&#10;Do not skip"),
+            "{page}"
+        );
+        assert!(!r.markdown().contains("<img"));
     }
 }

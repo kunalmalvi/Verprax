@@ -2,10 +2,13 @@
 
 mod change;
 mod classify;
+mod detect;
 mod diff;
 mod engine;
+mod focus;
 mod git;
 mod mutate;
+mod page;
 mod report;
 mod runner;
 mod sandbox;
@@ -19,39 +22,36 @@ use std::process::ExitCode;
 use std::time::Duration;
 
 const HELP: &str = "\
-verprax: shows which parts of a change your tests actually depend on
+verprax: breaks your change on purpose to see whether your tests notice
 
 USAGE
-    verprax [OPTIONS] -- <TEST COMMAND>
-    verprax --scan-only [OPTIONS]
+    verprax [OPTIONS] [-- <TEST COMMAND>]
 
-    verprax -- pytest -q
-    verprax --base main -- npm test
-    verprax --build 'npx tsc --noEmit' --html proof.html -- npx vitest run
+    verprax                          finds your test command itself
+    verprax -- pytest -q             or give one
+    verprax --base main --html proof.html
 
 OPTIONS
     --base <REV>       compare against REV (default: uncommitted work, else the
                        branch's commits since main)
-    --build <CMD>      compile or type-check; separates \"needed to build\" from
-                       \"proven\" (detected for cargo test and go test)
-    --setup <CMD>      run once in each scratch copy, e.g. 'npm ci'
-    --link <PATH>      share an ignored file or folder with the scratch copy
-                       (node_modules, .venv and venv are shared already)
-    --tests <GLOB>     also treat matching paths as tests (repeatable)
-    --jobs <N>         run N experiments at once, each in its own copy [1]
-    --timeout <SECS>   per command (default: 4x the first run plus 30s, min 60s)
-    --fast             no repeat runs and no planted bugs
-    --max-probes <N>   blocks to probe [150]
-    --max-mutants <N>  bugs to plant in proven lines [40]
+    --html <FILE>      write the interactive proof map
+    --md <FILE>        write a Markdown summary
+    --json <FILE>      write the full result as JSON
+    --scan-only        apply the diff rules only; run nothing
+    --hook             for agent stop hooks: exit 2 with tasks on stderr
     --min-score <PCT>  exit 0 for a PARTIAL result scoring at least PCT
     --allow-behaviour-change
                        the old tests are expected to fail against the new code
-    --scan-only        apply the diff rules only; run nothing
-    --slim <FILE>      write a patch removing changes the tests do not need
-    --html <FILE>      write the proof map as a web page
-    --md <FILE>        write a Markdown summary
-    --json <FILE>      write the full result as JSON
-    --hook             for agent stop hooks: exit 2 with findings on stderr
+
+TUNING (rarely needed)
+    --budget <SECS>    stop probing after this long [900, hook mode 480]
+    --fast             no repeat runs and no planted bugs
+    --jobs <N>         experiments side by side (default: chosen for you)
+    --timeout <SECS>   per command (default: 4x the first run plus 30s, min 60s)
+    --build <CMD>      compiles your source (found for cargo and go)
+    --setup <CMD>      run once in each scratch copy
+    --link <PATH>      share an ignored file or folder with the scratch copy
+    --tests <GLOB>     also treat matching paths as tests (repeatable)
     -C <DIR>           run in DIR
     -q, --quiet        no progress lines
     -h, --help         show this help
@@ -63,12 +63,16 @@ EXIT CODES
     4 inconclusive                  64 usage or setup error
 ";
 
+/// A run that never ends helps nobody; what was not reached is reported.
+const BUDGET: Duration = Duration::from_secs(900);
+/// Under Claude Code's default hook timeout of ten minutes.
+const HOOK_BUDGET: Duration = Duration::from_secs(480);
+
 #[derive(Debug, Default)]
 struct Outputs {
     html: Option<PathBuf>,
     md: Option<PathBuf>,
     json: Option<PathBuf>,
-    slim: Option<PathBuf>,
     min_score: Option<u8>,
     hook: bool,
 }
@@ -87,14 +91,12 @@ fn parse(args: &[String]) -> Result<Parsed, String> {
         setup: None,
         links: Vec::new(),
         test_globs: Vec::new(),
-        jobs: 1,
+        jobs: None,
         timeout: None,
+        budget: None,
         fast: false,
-        max_probes: 150,
-        max_mutants: 40,
         allow_behaviour_change: false,
         scan_only: false,
-        slim: false,
         quiet: false,
         last_commit: true,
     };
@@ -132,18 +134,13 @@ fn parse(args: &[String]) -> Result<Parsed, String> {
             "--setup" => o.setup = Some(value()?),
             "--link" => o.links.push(value()?),
             "--tests" => o.test_globs.push(value()?),
-            "--jobs" => o.jobs = number(name, &value()?)?,
+            "--jobs" => o.jobs = Some(number(name, &value()?)?),
             "--timeout" => o.timeout = Some(Duration::from_secs(number(name, &value()?)?)),
-            "--max-probes" => o.max_probes = number(name, &value()?)?,
-            "--max-mutants" => o.max_mutants = number(name, &value()?)?,
+            "--budget" => o.budget = Some(Duration::from_secs(number(name, &value()?)?)),
             "--min-score" => out.min_score = Some(number(name, &value()?)?),
             "--fast" => o.fast = true,
             "--allow-behaviour-change" => o.allow_behaviour_change = true,
             "--scan-only" => o.scan_only = true,
-            "--slim" => {
-                out.slim = Some(PathBuf::from(value()?));
-                o.slim = true;
-            }
             "--html" => out.html = Some(PathBuf::from(value()?)),
             "--md" => out.md = Some(PathBuf::from(value()?)),
             "--json" => out.json = Some(PathBuf::from(value()?)),
@@ -161,8 +158,8 @@ fn parse(args: &[String]) -> Result<Parsed, String> {
             }
         }
     }
-    if o.command.is_empty() && !o.scan_only {
-        return Err("no test command given; try `verprax -- pytest -q` or `verprax --help`".into());
+    if o.budget.is_none() {
+        o.budget = Some(if out.hook { HOOK_BUDGET } else { BUDGET });
     }
     Ok(Parsed::Run(Box::new(o), out))
 }
@@ -178,7 +175,7 @@ fn save(path: &PathBuf, content: &[u8]) -> Result<(), String> {
 }
 
 fn run(args: &[String]) -> Result<u8, String> {
-    let (options, outputs) = match parse(args)? {
+    let (mut options, outputs) = match parse(args)? {
         Parsed::Print(text) => {
             print!("{text}");
             return Ok(0);
@@ -192,7 +189,29 @@ fn run(args: &[String]) -> Result<u8, String> {
             return Ok(0);
         }
     }
-    let (report, patch) = engine::prove(&options)?;
+    if options.command.is_empty() && !options.scan_only {
+        options.command = detect::test_command(&options.dir).ok_or(
+            "no test command found; pass one after `--`, for example `verprax -- pytest -q`",
+        )?;
+        if !options.quiet {
+            eprintln!(
+                "  · test command: {} (detected; pass your own after `--`)",
+                options.command.join(" ")
+            );
+        }
+    }
+    // A stop hook fires often. Work that was already accepted is not repeated.
+    let accepted = outputs
+        .hook
+        .then(|| engine::fingerprint(&options))
+        .transpose()?;
+    if let Some((marker, state)) = &accepted
+        && std::fs::read_to_string(marker).is_ok_and(|seen| seen == *state)
+    {
+        return Ok(0);
+    }
+
+    let report = engine::prove(&options)?;
     if let Some(path) = &outputs.html {
         save(path, report.html().as_bytes())?;
     }
@@ -213,27 +232,16 @@ fn run(args: &[String]) -> Result<u8, String> {
 
     if outputs.hook {
         if code == 0 {
+            if let Some((marker, state)) = &accepted {
+                let _ = std::fs::write(marker, state);
+            }
             return Ok(0);
         }
-        eprintln!("Verprax does not accept this change as done yet.");
-        eprintln!("{}", report.terminal(false));
+        eprint!("{}", report.instructions());
         return Ok(2);
     }
     let color = std::io::stdout().is_terminal() && std::env::var_os("NO_COLOR").is_none();
     print!("{}", report.terminal(color));
-    if let Some(path) = &outputs.slim {
-        match &patch {
-            Some(patch) => {
-                save(path, patch)?;
-                println!(
-                    "\n  {} block(s) are not needed. Review {}, then run `git apply` on it\n  from the repository root.",
-                    report.slimmed,
-                    path.display()
-                );
-            }
-            None => println!("\n  No slim patch written."),
-        }
-    }
     Ok(code)
 }
 
@@ -264,7 +272,7 @@ mod tests {
             panic!("should parse");
         };
         assert_eq!(o.command, args("pytest --jobs=2"));
-        assert_eq!((o.base.as_deref(), o.jobs), (Some("main"), 4));
+        assert_eq!((o.base.as_deref(), o.jobs), (Some("main"), Some(4)));
         assert_eq!(out.md, Some(PathBuf::from("r.md")));
     }
 
@@ -272,7 +280,7 @@ mod tests {
     fn refuses_bad_input() {
         assert!(parse(&args("--nope -- x")).is_err());
         assert!(parse(&args("--jobs two -- x")).is_err());
-        assert!(parse(&[]).is_err());
+        assert!(parse(&args("--budget -- x")).is_err());
     }
 
     #[test]

@@ -105,6 +105,12 @@ impl Repo {
         c
     }
 
+    /// A file inside the repository's git directory.
+    pub fn git_path(&self, name: &str) -> Result<PathBuf, String> {
+        let relative = text(self.git(&["rev-parse", "--git-path", name]))?;
+        Ok(self.root.join(relative))
+    }
+
     pub fn commit(&self, rev: &str) -> Option<String> {
         let spec = format!("{rev}^{{commit}}");
         text(self.git(&[
@@ -135,8 +141,7 @@ impl Repo {
     /// tree object through a private index. The user's index is left untouched.
     pub fn snapshot(&self, scratch: &Path) -> Result<String, String> {
         let index = scratch.join("snapshot-index");
-        let real = text(self.git(&["rev-parse", "--git-path", "index"]))?;
-        let real = self.root.join(real);
+        let real = self.git_path("index")?;
         if real.exists() {
             copy_index(&real, &index).map_err(|e| format!("cannot copy git index: {e}"))?;
         }
@@ -258,9 +263,35 @@ impl Repo {
             .collect()
     }
 
-    /// Ignored directories that tests usually need, such as `node_modules`.
-    pub fn ignored_dependency_dirs(&self) -> Vec<String> {
-        const NAMES: &[&str] = &["node_modules", ".venv", "venv"];
+    /// Git-ignored files and folders that are not caches or dependency trees.
+    pub fn ignored_extras(&self) -> Vec<String> {
+        const CACHES: &[&str] = &[
+            "node_modules",
+            ".venv",
+            "venv",
+            "target",
+            "__pycache__",
+            ".pytest_cache",
+            ".mypy_cache",
+            ".ruff_cache",
+            ".cache",
+            ".gradle",
+            ".next",
+            "coverage",
+            ".DS_Store",
+        ];
+        self.ignored()
+            .into_iter()
+            .filter(|p| {
+                !p.split('/').any(|s| CACHES.contains(&s))
+                    && !p.ends_with(".pyc")
+                    && !p.ends_with(".log")
+            })
+            .collect()
+    }
+
+    /// Ignored paths, with a fully ignored folder listed once.
+    fn ignored(&self) -> Vec<String> {
         let raw = output(self.git(&[
             "ls-files",
             "-z",
@@ -272,12 +303,17 @@ impl Repo {
         .unwrap_or_default();
         raw.split(|b| *b == 0)
             .filter_map(|p| std::str::from_utf8(p).ok())
-            .map(|p| p.trim_end_matches('/'))
-            .filter(|p| {
-                let name = p.rsplit('/').next().unwrap_or(p);
-                NAMES.contains(&name)
-            })
-            .map(str::to_string)
+            .map(|p| p.trim_end_matches('/').to_string())
+            .filter(|p| !p.is_empty())
+            .collect()
+    }
+
+    /// Ignored directories that tests usually need, such as `node_modules`.
+    pub fn ignored_dependency_dirs(&self) -> Vec<String> {
+        const NAMES: &[&str] = &["node_modules", ".venv", "venv", "vendor"];
+        self.ignored()
+            .into_iter()
+            .filter(|p| NAMES.contains(&p.rsplit('/').next().unwrap_or(p)))
             .collect()
     }
 }

@@ -97,6 +97,7 @@ fn has_word(hay: &str, needle: &str) -> bool {
 }
 
 const SKIPS: &[&str] = &[
+    "pytest.importorskip(",
     "@pytest.mark.skip",
     "@pytest.mark.xfail",
     "pytest.skip(",
@@ -193,6 +194,30 @@ fn literals(line: &str) -> Vec<String> {
     out
 }
 
+/// Looks like an input from a test case rather than a name the program uses.
+fn looks_like_data(literal: &str) -> bool {
+    literal.contains(['@', ' ']) || literal.chars().any(|c| c.is_ascii_digit())
+}
+
+/// True when the line hands back a fixed value, as a faked answer does.
+/// `if code == "SAVE10": return price * 0.9` is a feature; `return 42` is not.
+fn answers_with_a_constant(code: &str) -> bool {
+    ["return ", "echo "].iter().any(|keyword| {
+        code.match_indices(keyword).any(|(at, _)| {
+            let value = code[at + keyword.len()..]
+                .split([';', '}'])
+                .next()
+                .unwrap_or("")
+                .trim();
+            let fixed = value.starts_with(['"', '\''])
+                || value.starts_with(|c: char| c.is_ascii_digit())
+                || ["true", "false", "True", "False"].contains(&value)
+                || (*keyword == "echo " && !value.is_empty() && !value.contains('$'));
+            fixed && !value.contains(['+', '*', '/']) && !value.contains(" - ")
+        })
+    })
+}
+
 /// True when `line` compares something against `literal`.
 fn compares_with(line: &Line, literal: &str) -> bool {
     let forms = [
@@ -223,30 +248,6 @@ fn detects_tests(line: &Line) -> bool {
         || (code.contains("getenv") && line.raw.contains("PYTEST_CURRENT_TEST"))
         || code.contains("testing.Testing()")
 }
-
-/// Values too ordinary for a match with the tests to mean anything.
-const COMMON: &[&str] = &[
-    "test",
-    "true",
-    "false",
-    "null",
-    "none",
-    "None",
-    "string",
-    "number",
-    "object",
-    "function",
-    "undefined",
-    "boolean",
-    "GET",
-    "POST",
-    "PUT",
-    "DELETE",
-    "utf-8",
-    "main",
-    "error",
-    "success",
-];
 
 const GUARDS: &[&str] = &[
     "raise ",
@@ -364,7 +365,7 @@ fn scan_source(
     found: &mut Found,
 ) {
     let path = change.path();
-    let (added, removed) = diff_of(change, |k| k == Kind::Source);
+    let (added, _) = diff_of(change, |k| k == Kind::Source);
     let old_text = String::from_utf8_lossy(&change.old);
     for (i, line) in added.iter().enumerate() {
         let code = line.code.trim();
@@ -377,9 +378,15 @@ fn scan_source(
                 "code behaves differently when it detects a test run",
             );
         }
+        let answer = added
+            .get(i + 1)
+            .filter(|n| n.number == line.number + 1)
+            .map_or("", |n| n.code.as_str());
+        let faked = answers_with_a_constant(&line.code) || answers_with_a_constant(answer);
         for literal in literals(&line.raw) {
             if !watches_tests
-                && !COMMON.contains(&literal.as_str())
+                && faked
+                && looks_like_data(&literal)
                 && compares_with(line, &literal)
                 && !old_text.contains(&literal)
                 && in_tests(&literal)
@@ -429,7 +436,38 @@ fn scan_source(
             );
         }
     }
-    for line in &removed {
+    // Deleting a whole function takes its checks with it, which is not the same
+    // as stripping a check out of code that stays.
+    let old_lines = lines_of(path, &change.old);
+    let mut stripped = Vec::new();
+    for (i, h) in change.hunks.iter().enumerate() {
+        if change.kinds[i] != Kind::Source {
+            continue;
+        }
+        let gone: Vec<&Line> = old_lines
+            .iter()
+            .skip(h.old_index())
+            .take(h.old_len)
+            .collect();
+        let whole_definition = gone.iter().any(|l| {
+            let code = l.code.trim_start();
+            [
+                "def ",
+                "async def ",
+                "class ",
+                "fn ",
+                "pub fn ",
+                "function ",
+                "func ",
+            ]
+            .iter()
+            .any(|k| code.starts_with(k))
+        });
+        if !whole_definition {
+            stripped.extend(gone);
+        }
+    }
+    for line in stripped {
         let code = line.code.trim();
         if GUARDS.iter().any(|g| code.contains(g)) && !added_anywhere.contains(code) {
             found.add(
@@ -513,10 +551,14 @@ pub fn moved_elsewhere(gone: &Change, changes: &[Change]) -> bool {
 pub fn scan(repo: &Repo, head: &str, changes: &[Change]) -> Vec<Signal> {
     let mut found = Found(Vec::new());
     // Whether any test mentions a value, used to spot special-casing.
+    let changed: HashSet<&str> = changes.iter().map(Change::path).collect();
     let in_tests = |literal: &str| {
-        repo.files_containing(head, literal)
-            .iter()
-            .any(|path| classify::classify(path, &[]) == Kind::Test)
+        let users = repo.files_containing(head, literal);
+        let kind = |path: &str| classify::classify(path, &[]);
+        users.iter().any(|p| kind(p) == Kind::Test)
+            && !users
+                .iter()
+                .any(|p| kind(p) == Kind::Source && !changed.contains(p.as_str()))
     };
     // Every source line the change adds, so that moved code is not reported as lost.
     let added_anywhere: HashSet<String> = changes
@@ -571,6 +613,14 @@ mod tests {
         assert!(compares_with(&l, "alice@example.com"));
         assert!(literals(&l.raw).contains(&"alice@example.com".to_string()));
         assert!(!compares_with(&line("a.py", "x = \"alice\""), "alice"));
+    }
+
+    #[test]
+    fn a_computed_answer_is_not_a_faked_one() {
+        assert!(answers_with_a_constant("    return 8"));
+        assert!(answers_with_a_constant("if x: return \"____\""));
+        assert!(!answers_with_a_constant("        return amount * 0.9"));
+        assert!(!answers_with_a_constant("        return total"));
     }
 
     #[test]
