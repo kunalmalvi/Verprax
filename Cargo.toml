@@ -1,46 +1,25 @@
-[workspace]
-resolver = "3"
-members = [
-    "crates/core",
-    "crates/domain",
-    "crates/security",
-    "crates/workspace",
-    "crates/store",
-    "crates/telemetry",
-    "crates/intelligence",
-    "crates/installation",
-    "apps/mcp-server",
-    "tests/fixtures/order-service",
-]
-
-[workspace.package]
-version = "0.3.0"
+[package]
+name = "verprax"
+version = "0.4.0"
 edition = "2024"
-rust-version = "1.94"
+rust-version = "1.88"
 license = "Apache-2.0"
 repository = "https://github.com/kunalmalvi/Verprax"
+description = "Break it to believe it: shows which parts of a code change your tests actually depend on"
+keywords = ["testing", "verification", "mutation-testing", "ai", "cli"]
+categories = ["command-line-utilities", "development-tools::testing"]
 
-[workspace.dependencies]
-# Zero external dependencies — 100% pure Rust standard library.
-verprax-core = { path = "crates/core" }
-verprax-domain = { path = "crates/domain" }
-verprax-security = { path = "crates/security" }
-verprax-workspace = { path = "crates/workspace" }
-verprax-store = { path = "crates/store" }
-verprax-telemetry = { path = "crates/telemetry" }
-verprax-intelligence = { path = "crates/intelligence" }
-verprax-installation = { path = "crates/installation" }
+# No third-party dependencies: std and the `git` executable only.
+[dependencies]
 
-[workspace.lints.rust]
+[lints.rust]
 unsafe_code = "forbid"
-missing_debug_implementations = "warn"
 
-[workspace.lints.clippy]
-all = "warn"
+[lints.clippy]
+all = { level = "warn", priority = -1 }
 
 [profile.release]
 opt-level = 3
 lto = "thin"
 codegen-units = 1
 strip = "symbols"
-panic = "abort"

@@ -1,7 +1,5 @@
 /target/
 .DS_Store
 *.log
-.env*
-!.env.example
-.verprax/
-data/
+.env
+__pycache__/

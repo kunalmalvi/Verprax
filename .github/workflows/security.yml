@@ -13,19 +13,19 @@ permissions:
 
 jobs:
   zero-supply-chain:
-    name: Zero External Dependencies & Unsafe Check
+    name: No third-party crates, no unsafe
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - name: Verify zero third-party crates and zero unsafe code
+      - name: Check Cargo.lock and sources
         run: |
-          if [ -f Cargo.lock ] && grep -q 'source = ' Cargo.lock; then
-            echo "ERROR: unexpected external source found in Cargo.lock"
-            grep 'source = ' Cargo.lock
+          if grep -q '^source = ' Cargo.lock; then
+            echo "ERROR: third-party dependency in Cargo.lock"
+            grep '^source = ' Cargo.lock
             exit 1
           fi
-          if grep -rnE '\bunsafe\s*(\{|fn\b|impl\b|trait\b|extern\b)' crates apps tests/fixtures --include='*.rs'; then
-            echo "ERROR: unsafe Rust code detected"
+          if grep -rnE '\bunsafe[[:space:]]*(\{|fn\b|impl\b|trait\b|extern\b)' src tests; then
+            echo "ERROR: unsafe Rust found"
             exit 1
           fi
-          echo "PASS: 0 external crates, 0 unsafe Rust items, 0 supply-chain CVEs possible"
+          grep -q 'unsafe_code = "forbid"' Cargo.toml
