@@ -4,6 +4,7 @@
 
 <p align="center">
   <a href="https://github.com/kunalmalvi/Verprax/actions/workflows/ci.yml"><img src="https://github.com/kunalmalvi/Verprax/actions/workflows/ci.yml/badge.svg?branch=main" alt="CI status" /></a>
+  <a href="https://github.com/kunalmalvi/Verprax/releases/latest"><img src="https://img.shields.io/github/v/release/kunalmalvi/Verprax?color=D97706" alt="Latest release" /></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-Apache--2.0-D97706" alt="License: Apache 2.0" /></a>
   <img src="https://img.shields.io/badge/built%20with-Rust-334155" alt="Built with Rust" />
   <img src="https://img.shields.io/badge/dependencies-0-16A34A" alt="No dependencies" />
@@ -38,7 +39,7 @@
     <td align="center" width="20%"><h2>6</h2><sub>experiments on<br/>your change</sub></td>
     <td align="center" width="20%"><h2>8</h2><sub>languages checked<br/>on every commit</sub></td>
     <td align="center" width="20%"><h2>0</h2><sub>AI models, network<br/>calls or dependencies</sub></td>
-    <td align="center" width="20%"><h2>1&nbsp;MB</h2><sub>one binary,<br/>that is all</sub></td>
+    <td align="center" width="20%"><h2>~1&nbsp;MB</h2><sub>one binary,<br/>that is all</sub></td>
   </tr>
 </table>
 
@@ -211,7 +212,16 @@ the code, press <kbd>J</kbd> and <kbd>K</kbd> to jump between them, and use
 
 ## 🚀 Quick start
 
-**1. Install.** You need `git` and Rust 1.88 or newer.
+**1. Install** with one command on Linux or macOS. It downloads the latest release, checks its
+SHA-256 and installs it to `~/.local/bin`, without `sudo`.
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/kunalmalvi/Verprax/main/get.sh | sh
+```
+
+On Windows, download the `.zip` from the
+[latest release](https://github.com/kunalmalvi/Verprax/releases/latest) and put `verprax.exe` on
+your `PATH`. You need `git`. To build it yourself instead (Rust 1.88 or newer):
 
 ```bash
 cargo install --git https://github.com/kunalmalvi/Verprax --locked
@@ -306,7 +316,7 @@ steps:
     with:
       fetch-depth: 0          # Verprax needs the base branch
   # ...install your dependencies as usual...
-  - uses: kunalmalvi/Verprax@main
+  - uses: kunalmalvi/Verprax@v0.4.0
 ```
 
 The verdict and task list appear in the job summary, and the job fails when the change is
@@ -417,7 +427,7 @@ build and test.
 
 Good places to help:
 
-- 📦 Release binaries and a one-command installer
+- 🪟 A one-command installer for Windows
 - 🎯 "Relevant tests first" for more test runners
 - 🐛 More kinds of planted bugs
 - 🧭 Trying it on your codebase and [reporting what it got wrong](https://github.com/kunalmalvi/Verprax/issues/new)

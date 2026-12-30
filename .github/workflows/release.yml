@@ -1,68 +1,133 @@
 name: Release
 
+# A version tag builds and publishes. A pull request that touches this file or
+# the installer builds everything without publishing, so a release cannot be the
+# first time any of it runs.
 on:
   push:
-    tags:
-      - "v*"
+    tags: ["v*"]
+  pull_request:
+    paths: [".github/workflows/release.yml", "get.sh", "Cargo.toml"]
 
 permissions:
-  contents: write
+  contents: read
 
 jobs:
-  build-release:
+  build:
     name: Build (${{ matrix.target }})
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
       matrix:
         include:
-          - os: ubuntu-latest
-            target: x86_64-unknown-linux-gnu
-            ext: ""
-          - os: macos-latest
-            target: x86_64-apple-darwin
-            ext: ""
-          - os: macos-latest
-            target: aarch64-apple-darwin
-            ext: ""
-          - os: windows-latest
-            target: x86_64-pc-windows-msvc
-            ext: ".exe"
+          # musl builds are static, so they run on any Linux distribution.
+          - { os: ubuntu-latest, target: x86_64-unknown-linux-musl }
+          - { os: ubuntu-24.04-arm, target: aarch64-unknown-linux-musl }
+          - { os: macos-latest, target: aarch64-apple-darwin }
+          - { os: macos-latest, target: x86_64-apple-darwin }
+          - { os: windows-latest, target: x86_64-pc-windows-msvc }
     steps:
       - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: ${{ matrix.target }}
-      - uses: Swatinem/rust-cache@v2
-      - name: Build release binary
-        run: cargo build --release --locked --target ${{ matrix.target }}
-      - name: Package archive & SHA-256 checksum
-        shell: bash
+      - run: cargo build --release --locked --target ${{ matrix.target }}
+      - name: The built binary must catch the demo agent
+        if: runner.os == 'Linux'
         run: |
-          mkdir -p release-artifacts
-          BIN="target/${{ matrix.target }}/release/verprax${{ matrix.ext }}"
-          OUT="release-artifacts/verprax-${GITHUB_REF_NAME}-${{ matrix.target }}${{ matrix.ext }}"
-          cp "$BIN" "$OUT"
-          if command -v sha256sum >/dev/null 2>&1; then
-            sha256sum "$OUT" > "$OUT.sha256"
+          bin="$PWD/target/${{ matrix.target }}/release/verprax"
+          "$bin" --version
+          status=0
+          VERPRAX_BIN="$bin" sh demo/demo.sh > demo.txt || status=$?
+          cat demo.txt
+          test "$status" = 2
+          VERPRAX_BIN="$bin" sh demo/demo.sh fixed
+      - name: Package with a checksum
+        shell: bash
+        env:
+          TARGET: ${{ matrix.target }}
+        run: |
+          mkdir out
+          if [ "$RUNNER_OS" = Windows ]; then
+            archive="verprax-$TARGET.zip"
+            7z a "out/$archive" "./target/$TARGET/release/verprax.exe"
           else
-            shasum -a 256 "$OUT" > "$OUT.sha256"
+            archive="verprax-$TARGET.tar.gz"
+            tar -czf "out/$archive" -C "target/$TARGET/release" verprax
+          fi
+          cd out
+          # The checksum names the file alone, so `sha256sum -c` works for users.
+          if command -v sha256sum >/dev/null 2>&1; then
+            sha256sum "$archive" > "$archive.sha256"
+          else
+            shasum -a 256 "$archive" > "$archive.sha256"
           fi
       - uses: actions/upload-artifact@v7
         with:
           name: verprax-${{ matrix.target }}
-          path: release-artifacts/*
+          path: out/*
+          if-no-files-found: error
 
   publish:
-    name: Publish GitHub Release
-    needs: build-release
+    name: Publish
+    needs: build
     runs-on: ubuntu-latest
+    permissions:
+      contents: write
     steps:
+      - uses: actions/checkout@v7
       - uses: actions/download-artifact@v8
         with:
-          path: artifacts
+          path: assets
           merge-multiple: true
+      - name: Every platform is present and intact
+        run: |
+          cd assets
+          ls -l
+          test "$(ls *.tar.gz *.zip | wc -l)" = 5
+          for sum in *.sha256; do sha256sum -c "$sum"; done
+      - name: The installer works with these files
+        run: |
+          VERPRAX_BASE_URL="file://$PWD/assets" VERPRAX_INSTALL_DIR="$PWD/installed" sh get.sh
+          installed/verprax --version
+      - name: Write the release notes
+        run: |
+          {
+            echo '```bash'
+            echo '# Linux and macOS'
+            echo 'curl -fsSL https://raw.githubusercontent.com/kunalmalvi/Verprax/main/get.sh | sh'
+            echo '```'
+            echo
+            echo 'Windows: download the `.zip` below and put `verprax.exe` on your `PATH`. You need `git`.'
+            echo
+            version="$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)"
+            awk -v start="## [$version]" 'index($0, start) == 1 {on = 1; next} on && /^## \[/ {exit} on' CHANGELOG.md
+          } > notes.md
+          cat notes.md
+      - name: The tag must match the version
+        if: startsWith(github.ref, 'refs/tags/')
+        run: test "$GITHUB_REF_NAME" = "v$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)"
       - uses: softprops/action-gh-release@v3
+        if: startsWith(github.ref, 'refs/tags/')
         with:
-          files: artifacts/*
-          generate_release_notes: true
+          files: assets/*
+          body_path: notes.md
+          fail_on_unmatched_files: true
+
+  install:
+    name: Install the published release (${{ matrix.os }})
+    needs: publish
+    if: startsWith(github.ref, 'refs/tags/')
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    steps:
+      - uses: actions/checkout@v7
+      - run: |
+          VERPRAX_INSTALL_DIR="$PWD/installed" sh get.sh
+          installed/verprax --version
+          status=0
+          VERPRAX_BIN="$PWD/installed/verprax" sh demo/demo.sh || status=$?
+          test "$status" = 2

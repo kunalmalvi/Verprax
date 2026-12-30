@@ -1,6 +1,6 @@
 # Changelog
 
-## [0.4.0] - unreleased
+## [0.4.0] — 2026-12-30
 
 Verprax is now one tool with one job: showing what the tests would not notice about a change,
 and saying what to do about it.
@@ -15,6 +15,8 @@ and saying what to do about it.
 - Diff rules for skipped, deleted, focused and hollow tests, loosened assertions, test-run
   detection, faked answers, swallowed errors and weakened CI.
 - Interactive proof map, `--hook` for agent stop hooks and a GitHub Action.
+- Release builds for Linux (x86_64, arm64), macOS (Apple silicon, Intel) and Windows, with
+  checksums and a one-command installer.
 
 ### Removed
 - The MCP server and its 31 tools, OTLP ingestion, the HTTP recorder, Reality Contracts,
