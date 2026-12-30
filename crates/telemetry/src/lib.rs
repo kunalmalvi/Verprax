@@ -145,16 +145,6 @@ pub fn parse_otlp_json_payload(payload: &Value) -> Result<Vec<RawOtlpSpan>, Stri
                         (now_rfc3339(), now_unix_ms())
                     };
 
-                    let status_code = sp
-                        .get("status")
-                        .and_then(|st| st.get_i64("code"))
-                        .unwrap_or(1);
-                    let status = if status_code == 2 {
-                        EventStatus::Error
-                    } else {
-                        EventStatus::Success
-                    };
-
                     let mut attributes = resource_attrs.clone();
                     if let Some(span_attrs) = sp.get_array("attributes") {
                         for (k, v) in extract_otlp_attrs(span_attrs) {
@@ -166,7 +156,8 @@ pub fn parse_otlp_json_payload(payload: &Value) -> Result<Vec<RawOtlpSpan>, Stri
                     {
                         attributes.insert("otel.status_description".into(), Value::from(msg));
                     }
-                    // Capture exception/event messages attached to the span
+                    // Capture exception/event messages and types attached to the span
+                    let mut saw_exception_event = false;
                     if let Some(events) = sp.get_array("events") {
                         let mut exc_messages = Vec::new();
                         for ev in events.iter().take(5) {
@@ -175,17 +166,49 @@ pub fn parse_otlp_json_payload(payload: &Value) -> Result<Vec<RawOtlpSpan>, Stri
                                 extract_otlp_attrs(ev.get_array("attributes").unwrap_or(&[]));
                             if ev_name == "exception" || ev_attrs.contains_key("exception.message")
                             {
+                                saw_exception_event = true;
+                                let exc_type = ev_attrs
+                                    .get("exception.type")
+                                    .and_then(Value::as_str)
+                                    .unwrap_or("");
                                 let msg = ev_attrs
                                     .get("exception.message")
                                     .and_then(Value::as_str)
                                     .unwrap_or(ev_name);
-                                exc_messages.push(Value::from(msg));
+                                if !exc_type.is_empty() {
+                                    attributes
+                                        .entry("exception.type".into())
+                                        .or_insert_with(|| Value::from(exc_type));
+                                    exc_messages.push(Value::from(format!("{exc_type}: {msg}")));
+                                } else {
+                                    exc_messages.push(Value::from(msg));
+                                }
                             }
                         }
                         if !exc_messages.is_empty() {
                             attributes.insert("otel.exceptions".into(), Value::Array(exc_messages));
                         }
                     }
+
+                    // Enrich generic span names like "HTTP" or "POST" with route/path semantics
+                    let operation_name = enrich_operation_name(&operation_name, &attributes);
+
+                    let status_code = sp
+                        .get("status")
+                        .and_then(|st| st.get_i64("code"))
+                        .unwrap_or(0);
+                    let http_status = attributes
+                        .get("http.response.status_code")
+                        .or_else(|| attributes.get("http.status_code"))
+                        .and_then(Value::as_i64)
+                        .unwrap_or(0);
+                    let status = if status_code == 2
+                        || (status_code == 0 && (http_status >= 500 || saw_exception_event))
+                    {
+                        EventStatus::Error
+                    } else {
+                        EventStatus::Success
+                    };
 
                     let event_type = if attributes.contains_key("http.method")
                         || attributes.contains_key("http.request.method")
@@ -384,6 +407,33 @@ pub fn parse_otlp_logs_payload(payload: &Value) -> Result<Vec<RawOtlpSpan>, Stri
         }
     }
     Ok(out)
+}
+
+fn enrich_operation_name(raw_name: &str, attrs: &BTreeMap<String, Value>) -> String {
+    let trimmed = raw_name.trim();
+    let generic = trimmed.is_empty()
+        || matches!(
+            trimmed.to_ascii_uppercase().as_str(),
+            "HTTP" | "GET" | "POST" | "PUT" | "PATCH" | "DELETE" | "HEAD" | "OPTIONS" | "REQUEST"
+        );
+    if !generic {
+        return trimmed.to_string();
+    }
+    let method = attrs
+        .get("http.request.method")
+        .or_else(|| attrs.get("http.method"))
+        .and_then(Value::as_str);
+    let route = attrs
+        .get("http.route")
+        .or_else(|| attrs.get("url.path"))
+        .or_else(|| attrs.get("http.target"))
+        .and_then(Value::as_str);
+    match (method, route) {
+        (Some(m), Some(r)) if !r.trim().is_empty() => format!("{} {}", m.to_ascii_uppercase(), r),
+        (Some(m), None) if trimmed.is_empty() => m.to_ascii_uppercase(),
+        (None, Some(r)) if !r.trim().is_empty() => r.to_string(),
+        _ => trimmed.to_string(),
+    }
 }
 
 fn parse_u128_field(val: Option<&Value>) -> Option<u128> {
@@ -747,5 +797,52 @@ mod tests {
         let local_addr: SocketAddr = "127.0.0.1:4318".parse().unwrap();
         assert!(ensure_loopback_bind(&public_addr, false).is_err());
         assert!(ensure_loopback_bind(&local_addr, false).is_ok());
+    }
+
+    #[test]
+    fn infers_error_from_http_5xx_and_exceptions_and_enriches_generic_names() {
+        let payload = vjson!({
+            "resourceSpans": [{
+                "resource": { "attributes": [{ "key": "service.name", "value": { "stringValue": "checkout" } }] },
+                "scopeSpans": [{
+                    "spans": [
+                        {
+                            "traceId": "tr-503",
+                            "spanId": "sp-503",
+                            "name": "POST",
+                            "attributes": [
+                                { "key": "http.request.method", "value": { "stringValue": "POST" } },
+                                { "key": "http.route", "value": { "stringValue": "/orders/99" } },
+                                { "key": "http.response.status_code", "value": { "intValue": 503 } }
+                            ]
+                        },
+                        {
+                            "traceId": "tr-exc",
+                            "spanId": "sp-exc",
+                            "name": "db.insert",
+                            "events": [{
+                                "name": "exception",
+                                "attributes": [
+                                    { "key": "exception.type", "value": { "stringValue": "UniqueViolation" } },
+                                    { "key": "exception.message", "value": { "stringValue": "duplicate key" } }
+                                ]
+                            }]
+                        }
+                    ]
+                }]
+            }]
+        });
+        let raw = parse_otlp_json_payload(&payload).unwrap();
+        assert_eq!(raw.len(), 2);
+        assert_eq!(raw[0].operation_name, "POST /orders/99");
+        assert_eq!(raw[0].status, Some(EventStatus::Error));
+        assert_eq!(raw[1].status, Some(EventStatus::Error));
+        assert_eq!(
+            raw[1]
+                .attributes
+                .get("exception.type")
+                .and_then(Value::as_str),
+            Some("UniqueViolation")
+        );
     }
 }

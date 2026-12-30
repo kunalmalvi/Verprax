@@ -10,10 +10,11 @@ use verprax_domain::{
     VerificationRecord, WorkspaceRecord,
 };
 use verprax_intelligence::{
-    assess_change_impact, build_behaviour_graph, build_trace_timeline,
-    compare_chronological_events, compute_change_risk, compute_service_health,
-    correlate_failure_evidence, detect_dependency_cycles, detect_runtime_anomalies,
-    discover_workflows, evaluate_contract_against_runtime, generate_contract_scenarios,
+    analyze_verification_stability, assess_change_impact, build_behaviour_graph,
+    build_trace_timeline, cluster_error_signatures, compare_chronological_events,
+    compute_change_risk, compute_service_health, correlate_failure_evidence,
+    detect_dependency_cycles, detect_runtime_anomalies, discover_workflows,
+    evaluate_contract_against_runtime, evaluate_ship_readiness, generate_contract_scenarios,
     generate_deterministic_scenarios, generate_failure_reproduction_scenarios,
     parse_and_validate_contract, prepare_scenario_for_harness, query_project_intelligence,
     rank_root_cause_hypotheses, synthesize_contract_yaml,
@@ -974,6 +975,10 @@ impl AppContext {
         let (ws_id, _) = self.resolve_active_profile()?;
         let events = self.store.list_events(&ws_id, 500);
         let vers = self.store.list_verification_results(&ws_id, 50);
+        let error_clusters: Vec<Value> = cluster_error_signatures(&events, &vers)
+            .iter()
+            .map(|c| c.to_json())
+            .collect();
         let (err_evs, failed_vers) = correlate_failure_evidence(q, &events, &vers);
         let err_json: Vec<Value> = err_evs
             .into_iter()
@@ -989,6 +994,7 @@ impl AppContext {
             false,
             vjson!({
                 "status": "success",
+                "error_clusters": error_clusters,
                 "runtime_errors": (UntrustedEvidenceEnvelope::wrap(EvidenceClass::RuntimeObserved, Value::Array(err_json), vec![]).to_json()),
                 "failed_verifications": (UntrustedEvidenceEnvelope::wrap(EvidenceClass::HarnessReported, Value::Array(ver_json), vec![]).to_json())
             }),
@@ -1160,6 +1166,11 @@ impl AppContext {
             .collect();
         let modified_symbols_raw = modified_symbols_from_diff(root, &profile.changed_files);
         let sym_report = find_symbol_references(root, &modified_symbols_raw, 25);
+        let flaky_tests: Vec<Value> = analyze_verification_stability(&vers)
+            .into_iter()
+            .filter(|s| s.classification == "flaky")
+            .map(|s| s.to_json())
+            .collect();
         let mut cmds =
             infer_targeted_test_commands(root, &profile.changed_files, &profile.test_commands);
         if cmds.is_empty() {
@@ -1177,6 +1188,7 @@ impl AppContext {
                 "recommended_commands": cmds,
                 "discovered_tests": discovered_tests,
                 "untested_modified_symbols": (sym_report.untested_symbols),
+                "flaky_tests_to_stabilize": flaky_tests,
                 "historical_failures_to_retest": failed,
                 "unverified_contracts": unverified,
                 "post_execution_instruction": "Run tests via native harness tools (or `verprax verify -- <cmd>` locally), then call verprax_record_verification_result with real exit_code, summary, and any workspace JUnit XML/TAP/JSON artifact path for independent corroboration."
@@ -1462,6 +1474,10 @@ impl AppContext {
             .iter()
             .map(|a| a.to_json())
             .collect();
+        let error_clusters: Vec<Value> = cluster_error_signatures(&events, &vers)
+            .iter()
+            .map(|c| c.to_json())
+            .collect();
         let recent_commits: Vec<Value> = recent_commits_for_files(root, &top_files, 6)
             .iter()
             .map(|c| c.to_json())
@@ -1490,6 +1506,7 @@ impl AppContext {
                 "status": "success",
                 "query": q,
                 "root_cause_hypotheses": (UntrustedEvidenceEnvelope::wrap(EvidenceClass::Inferred, Value::Array(hyps), vec![]).to_json()),
+                "error_clusters": error_clusters,
                 "runtime_anomalies": anomalies,
                 "recent_commits_for_candidates": recent_commits,
                 "code_hits": (UntrustedEvidenceEnvelope::wrap(EvidenceClass::Inferred, Value::Array(hits_json), vec![]).to_json()),
@@ -1554,10 +1571,19 @@ impl AppContext {
         let (ws_id, _) = self.resolve_active_profile()?;
         let events = self.store.list_events(&ws_id, 1000);
         let findings = compare_chronological_events(&ws_id, &events);
-        let vers = self.store.list_verification_results(&ws_id, 30);
+        let vers = self.store.list_verification_results(&ws_id, 50);
         let passed = vers.iter().filter(|v| v.status == "passed").count();
         let failed = vers.iter().filter(|v| v.status == "failed").count();
         let findings_json: Vec<Value> = findings.iter().map(|f| f.to_json()).collect();
+        let new_clusters: Vec<Value> = cluster_error_signatures(&events, &vers)
+            .into_iter()
+            .filter(|c| c.classification == "new_regression")
+            .map(|c| c.to_json())
+            .collect();
+        let stability: Vec<Value> = analyze_verification_stability(&vers)
+            .iter()
+            .map(|s| s.to_json())
+            .collect();
 
         if regressions_only {
             let failing_vers: Vec<Value> = vers
@@ -1570,8 +1596,10 @@ impl AppContext {
                 false,
                 vjson!({
                     "status": "success",
-                    "regression_count": (findings_json.len()),
+                    "regression_count": (findings_json.len() + new_clusters.len()),
                     "findings": findings_json,
+                    "new_error_clusters": new_clusters,
+                    "verification_stability": stability,
                     "recent_failed_verifications": failing_vers
                 }),
             ));
@@ -1583,6 +1611,8 @@ impl AppContext {
                 "status": "success",
                 "window_strategy": "chronological_whole_traces",
                 "workflow_drift_findings": findings_json,
+                "new_error_clusters": new_clusters,
+                "verification_stability": stability,
                 "verification_comparison": {
                     "total_recorded": (vers.len()),
                     "passed": passed,
@@ -1905,8 +1935,10 @@ impl AppContext {
 
     fn tool_completion_evidence(&self) -> Result<(bool, Value), String> {
         let (ws_id, profile) = self.resolve_active_profile()?;
-        let vers = self.store.list_verification_results(&ws_id, 40);
+        let root = Path::new(&profile.root_path);
+        let vers = self.store.list_verification_results(&ws_id, 50);
         let contracts = self.store.list_contracts(&ws_id);
+        let event_list = self.store.list_events(&ws_id, 1000);
         let events = self.store.count_workspace_events(&ws_id);
 
         let mut cur_passed = Vec::new();
@@ -1928,6 +1960,27 @@ impl AppContext {
             .cloned()
             .collect();
 
+        let failed_refs: Vec<&VerificationRecord> =
+            vers.iter().filter(|v| v.status == "failed").collect();
+        let anomalies = detect_runtime_anomalies(&ws_id, &event_list);
+        let stability = analyze_verification_stability(&vers);
+        let error_clusters = cluster_error_signatures(&event_list, &vers);
+        let modified_symbols_raw = modified_symbols_from_diff(root, &profile.changed_files);
+        let sym_report = find_symbol_references(root, &modified_symbols_raw, 25);
+        let ship_readiness = evaluate_ship_readiness(
+            &profile.changed_files,
+            &uncovered,
+            &sym_report.untested_symbols,
+            &cur_passed,
+            stale_passed.len(),
+            &failed_refs,
+            &contracts,
+            &anomalies,
+            &stability,
+            &error_clusters,
+            events,
+        );
+
         let corr: Vec<Value> = cur_passed
             .iter()
             .filter(|v| v.evidence_class.is_independently_verified())
@@ -1939,10 +1992,12 @@ impl AppContext {
             .map(|v| v.to_json())
             .collect();
         let stale_json: Vec<Value> = stale_passed.iter().map(|v| v.to_json()).collect();
-        let failed: Vec<Value> = vers
+        let failed: Vec<Value> = failed_refs.iter().map(|v| v.to_json()).collect();
+        let stability_json: Vec<Value> = stability.iter().map(|s| s.to_json()).collect();
+        let new_clusters_json: Vec<Value> = error_clusters
             .iter()
-            .filter(|v| v.status == "failed")
-            .map(VerificationRecord::to_json)
+            .filter(|c| c.classification == "new_regression")
+            .map(|c| c.to_json())
             .collect();
         let unverified_contracts: Vec<String> = contracts
             .iter()
@@ -1953,7 +2008,7 @@ impl AppContext {
         let coverage_complete = failed.is_empty() && !cur_passed.is_empty() && uncovered.is_empty();
         let mut limits = Vec::new();
         if corr.is_empty() && events == 0 {
-            limits.push("Passing checks are harness_reported only; attach JUnit/TAP/JSON artifact files or OTLP traces for independent corroboration.".into());
+            limits.push("Passing checks are harness_reported only; run `verprax verify -- <cmd>`, attach JUnit/TAP/JSON artifact files, or ingest OTLP traces for independent corroboration.".into());
         }
         if !stale_passed.is_empty() {
             limits.push(format!(
@@ -1986,6 +2041,9 @@ impl AppContext {
                     "git_branch": (profile.git_branch.clone()), "git_commit": (profile.git_commit.clone()),
                     "changed_files": (&profile.changed_files)
                 },
+                "ship_readiness": (ship_readiness.to_json()),
+                "verification_stability": stability_json,
+                "new_error_clusters": new_clusters_json,
                 "provenance": {
                     "runtime_observed_events": events,
                     "artifact_correlated_passed": corr,

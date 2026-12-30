@@ -469,11 +469,25 @@ verification:
         Some("recorded_as_failed_exit_code_mismatch")
     );
 
+    // 13d. Completion evidence exposes ship_readiness gate, proof_checklist, and stability matrix
+    let (comp_err, comp_out) = call_tool(
+        &mut stdin,
+        &mut stdout,
+        17,
+        "verprax_get_completion_evidence",
+        vjson!({}),
+    );
+    assert!(!comp_err);
+    let sr = comp_out.get("ship_readiness").unwrap();
+    assert_eq!(sr.get_str("verdict"), Some("blocked"));
+    assert!(!sr.get_array("proof_checklist").unwrap().is_empty());
+    assert!(comp_out.get_array("verification_stability").is_some());
+
     // 14. Server status confirms 0 external deps & integrity_ok
     let (_, status) = call_tool(
         &mut stdin,
         &mut stdout,
-        17,
+        18,
         "verprax_get_server_status",
         vjson!({}),
     );
@@ -552,8 +566,15 @@ fn http_mcp_enforces_origin_dns_rebinding_guard_and_bearer_auth() {
     wait_for_port(port);
 
     let ping = vjson!({ "jsonrpc": "2.0", "id": 1, "method": "ping" }).to_json_string();
-    let (s_origin, _) = http_post(port, "/mcp", &ping, &[("Origin", "https://evil.example")]);
-    assert_eq!(s_origin, 403);
+    for evil in [
+        "https://evil.example",
+        "http://localhost.evil.com",
+        "http://127.0.0.1.nip.io",
+        "http://[::1]evil.com",
+    ] {
+        let (s_origin, _) = http_post(port, "/mcp", &ping, &[("Origin", evil)]);
+        assert_eq!(s_origin, 403, "expected 403 for Origin={evil}");
+    }
 
     let (s_noauth, _) = http_post(port, "/mcp", &ping, &[]);
     assert_eq!(s_noauth, 401);
@@ -562,7 +583,10 @@ fn http_mcp_enforces_origin_dns_rebinding_guard_and_bearer_auth() {
         port,
         "/mcp",
         &ping,
-        &[("Authorization", "Bearer tok-test-secret")],
+        &[
+            ("Origin", "http://localhost:3000"),
+            ("Authorization", "Bearer tok-test-secret"),
+        ],
     );
     assert_eq!(s_ok, 200);
     assert!(Value::parse(&body).unwrap().get("result").is_some());

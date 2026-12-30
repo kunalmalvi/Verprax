@@ -463,7 +463,12 @@ pub fn synthesize_contract_yaml(
                 .map(|s| format!("    - \"{s}\""))
                 .collect::<Vec<_>>()
                 .join("\n");
-            let p95_budget = wf.p95_duration_ms.max(250).saturating_mul(2);
+            let p95_budget = if wf.p95_duration_ms > 0 {
+                let scaled = (wf.p95_duration_ms as f64 * 1.5).ceil() as u64;
+                scaled.max(50).div_ceil(10) * 10
+            } else {
+                250
+            };
             let op = wf
                 .entry_operation
                 .split_once(':')
@@ -475,7 +480,7 @@ contract:\n\
   id: \"{contract_id}\"\n\
   name: \"Observed contract for {}\"\n\
   version: 1\n\
-  description: \"Synthesized draft from {} observed trace(s); review before enforcing.\"\n\
+  description: \"Synthesized draft from {} observed trace(s); calibrated p95×1.5 SLA — review before enforcing.\"\n\
 scope:\n\
   services:\n\
 {services}\n\
@@ -488,16 +493,17 @@ requirements:\n\
       - operation: \"{op}\"\n\
     expected:\n\
       - \"Completes with status=success\"\n\
-      - \"p95 latency remains <= {p95_budget}ms (observed p95: {}ms)\"\n\
+      - \"p95 latency remains <= {p95_budget}ms (calibrated from {} observed trace(s), observed p95: {}ms)\"\n\
     prohibited:\n\
       - \"Unredacted secrets, tokens, or credentials emitted in telemetry\"\n\
       - \"Duplicate side effects on retry\"\n\
+      - \"N+1 duplicate operation bursts (>= 4x within a single trace)\"\n\
     severity: \"high\"\n\
 verification:\n\
   methods:\n\
     - \"api\"\n\
     - \"state_assertion\"\n",
-                wf.name, wf.observation_count, wf.p95_duration_ms
+                wf.name, wf.observation_count, wf.observation_count, wf.p95_duration_ms
             )
         }
         None => {
@@ -555,8 +561,14 @@ fn span_has_unredacted_secret(ev: &CanonicalEvent) -> bool {
             || sl.contains("bearer ")
             || s.contains("-----BEGIN ")
             || s.starts_with("sk-")
+            || s.starts_with("sk_live_")
             || s.starts_with("ghp_")
+            || s.starts_with("github_pat_")
+            || s.starts_with("glpat-")
+            || s.starts_with("xoxb-")
             || s.starts_with("AKIA")
+            || s.starts_with("AIza")
+            || (s.starts_with("eyJ") && s.matches('.').count() == 2)
         {
             return true;
         }
@@ -564,8 +576,8 @@ fn span_has_unredacted_secret(ev: &CanonicalEvent) -> bool {
     false
 }
 
-/// Parses an explicit millisecond SLA threshold from contract expectation prose
-/// (e.g., `"p95 latency remains <= 500ms"`, `"responds under 250 ms"`).
+/// Parses an explicit latency SLA threshold from contract expectation prose
+/// (e.g., `"p95 latency remains <= 500ms"`, `"responds under 250 ms"`, `"within 2s"`).
 fn extract_latency_budget_ms(expectation: &str) -> Option<u64> {
     let lower = expectation.to_ascii_lowercase();
     if !(lower.contains("<=") || lower.contains("under ") || lower.contains("within ")) {
@@ -584,8 +596,15 @@ fn extract_latency_budget_ms(expectation: &str) -> Option<u64> {
             while j < bytes.len() && bytes[j] == b' ' {
                 j += 1;
             }
-            if lower[j..].starts_with("ms") && num > 0 {
+            let tail = &lower[j..];
+            if tail.starts_with("ms") && num > 0 {
                 return Some(num);
+            }
+            if let Some(after_s) = tail.strip_prefix('s')
+                && (after_s.is_empty() || !after_s.as_bytes()[0].is_ascii_alphabetic())
+                && num > 0
+            {
+                return Some(num.saturating_mul(1000));
             }
         }
         i += 1;

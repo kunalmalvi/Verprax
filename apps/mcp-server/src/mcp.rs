@@ -168,13 +168,36 @@ pub fn start_http_mcp_server(
 }
 
 fn is_loopback_origin(origin: &str) -> bool {
-    let lower = origin.to_ascii_lowercase();
-    lower.starts_with("http://localhost")
-        || lower.starts_with("https://localhost")
-        || lower.starts_with("http://127.0.0.1")
-        || lower.starts_with("https://127.0.0.1")
-        || lower.starts_with("http://[::1]")
-        || lower.starts_with("https://[::1]")
+    let lower = origin.trim().to_ascii_lowercase();
+    let Some((scheme, rest)) = lower.split_once("://") else {
+        return false;
+    };
+    if scheme != "http" && scheme != "https" {
+        return false;
+    }
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    if authority.is_empty() || authority.contains('@') {
+        return false;
+    }
+    if let Some(after_bracket) = authority.strip_prefix('[') {
+        let Some((host, tail)) = after_bracket.split_once(']') else {
+            return false;
+        };
+        return host == "::1" && (tail.is_empty() || is_valid_port_suffix(tail));
+    }
+    let (host, port_tail) = match authority.split_once(':') {
+        Some((h, p)) => (h, Some(p)),
+        None => (authority, None),
+    };
+    if !matches!(host, "localhost" | "127.0.0.1") {
+        return false;
+    }
+    port_tail.is_none_or(|p| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()))
+}
+
+fn is_valid_port_suffix(tail: &str) -> bool {
+    tail.strip_prefix(':')
+        .is_some_and(|p| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()))
 }
 
 pub fn handle_raw_json_rpc(ctx: &AppContext, raw: &str) -> Option<Value> {
@@ -346,7 +369,7 @@ fn read_workspace_resource(ctx: &AppContext, uri: &str) -> Result<Value, (i64, S
     let (ws_id, profile) = ctx.resolve_active_profile().map_err(|e| (-32603, e))?;
     let events = ctx.store.list_events(&ws_id, 500);
     let contracts = ctx.store.list_contracts(&ws_id);
-    let vers = ctx.store.list_verification_results(&ws_id, 30);
+    let vers = ctx.store.list_verification_results(&ws_id, 50);
     let memory = ctx.store.search_behaviour_memory(&ws_id, None, 30);
 
     let body = match uri {
@@ -359,10 +382,20 @@ fn read_workspace_resource(ctx: &AppContext, uri: &str) -> Result<Value, (i64, S
         "verprax://workspace/behaviour" => vjson!({
             "workspace_id": (&ws_id),
             "workflows": (discover_workflows(&ws_id, &events).iter().map(|w| w.to_json()).collect::<Vec<_>>()),
+            "service_health": (verprax_intelligence::compute_service_health(&ws_id, &events).iter().map(|h| h.to_json()).collect::<Vec<_>>()),
+            "anomalies": (verprax_intelligence::detect_runtime_anomalies(&ws_id, &events).iter().map(|a| a.to_json()).collect::<Vec<_>>()),
             "memory": (memory.iter().map(|m| m.to_json()).collect::<Vec<_>>())
         }),
-        "verprax://workspace/dependencies" => build_behaviour_graph(&ws_id, &events).to_json(),
+        "verprax://workspace/dependencies" => {
+            let graph = build_behaviour_graph(&ws_id, &events);
+            let cycles = verprax_intelligence::detect_dependency_cycles(&graph);
+            vjson!({
+                "graph": (graph.to_json()),
+                "dependency_cycles": cycles
+            })
+        }
         "verprax://workspace/failures" => vjson!({
+            "error_clusters": (verprax_intelligence::cluster_error_signatures(&events, &vers).iter().map(|c| c.to_json()).collect::<Vec<_>>()),
             "runtime_errors": (events.iter().filter(|e| e.status != EventStatus::Success).take(25).map(|e| e.to_json()).collect::<Vec<_>>()),
             "failed_verifications": (vers.iter().filter(|v| v.status == "failed").map(|v| v.to_json()).collect::<Vec<_>>())
         }),
@@ -370,9 +403,12 @@ fn read_workspace_resource(ctx: &AppContext, uri: &str) -> Result<Value, (i64, S
             "contracts": (contracts.iter().map(|c| c.to_json()).collect::<Vec<_>>())
         }),
         "verprax://workspace/regressions" => vjson!({
-            "findings": (compare_chronological_events(&ws_id, &events).iter().map(|f| f.to_json()).collect::<Vec<_>>())
+            "findings": (compare_chronological_events(&ws_id, &events).iter().map(|f| f.to_json()).collect::<Vec<_>>()),
+            "error_clusters": (verprax_intelligence::cluster_error_signatures(&events, &vers).iter().filter(|c| c.classification == "new_regression").map(|c| c.to_json()).collect::<Vec<_>>()),
+            "verification_stability": (verprax_intelligence::analyze_verification_stability(&vers).iter().map(|s| s.to_json()).collect::<Vec<_>>())
         }),
         "verprax://workspace/verification" => vjson!({
+            "verification_stability": (verprax_intelligence::analyze_verification_stability(&vers).iter().map(|s| s.to_json()).collect::<Vec<_>>()),
             "verifications": (vers.iter().map(|v| v.to_json()).collect::<Vec<_>>())
         }),
         _ => return Err((-32002, format!("Unknown Verprax resource URI: {uri}"))),

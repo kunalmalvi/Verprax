@@ -145,6 +145,39 @@ impl StoreState {
                     self.retention_runs.push(data.clone());
                 }
             }
+            "trim_events" => {
+                if let (Some(ws_id), Some(max_keep)) =
+                    (data.get_str("workspace_id"), data.get_u64("max_keep"))
+                {
+                    let max_keep = max_keep as usize;
+                    let mut ws_indices: Vec<(i64, usize)> = self
+                        .events
+                        .iter()
+                        .enumerate()
+                        .filter(|(_, e)| e.workspace_id == ws_id)
+                        .map(|(i, e)| (e.timestamp_unix_ms, i))
+                        .collect();
+                    if ws_indices.len() > max_keep {
+                        ws_indices.sort_by_key(|&(ts, idx)| (ts, idx));
+                        let drop_count = ws_indices.len() - max_keep;
+                        let drop_set: BTreeSet<usize> = ws_indices
+                            .into_iter()
+                            .take(drop_count)
+                            .map(|(_, i)| i)
+                            .collect();
+                        let mut kept = Vec::with_capacity(self.events.len() - drop_set.len());
+                        for (i, ev) in self.events.drain(..).enumerate() {
+                            if drop_set.contains(&i) {
+                                self.event_fingerprints
+                                    .remove(&format!("{}::{}", ev.workspace_id, ev.fingerprint));
+                            } else {
+                                kept.push(ev);
+                            }
+                        }
+                        self.events = kept;
+                    }
+                }
+            }
             _ => {}
         }
     }
@@ -282,7 +315,7 @@ struct InnerStore {
     wal_records: usize,
     wal_bytes: u64,
     corrupted_wal_records_skipped: usize,
-    last_disk_signature: (u64, u64), // (snapshot_gen_len, wal_len)
+    last_disk_signature: (u64, u128, u64, u128), // (snap_len, snap_mtime_ns, wal_len, wal_mtime_ns)
 }
 
 /// Thread-safe, cross-process-locked, crash-safe embedded store backed by atomic snapshots + CRC32 WAL.
@@ -321,7 +354,7 @@ impl LocalStore {
                 wal_records: 0,
                 wal_bytes: 0,
                 corrupted_wal_records_skipped: 0,
-                last_disk_signature: (0, 0),
+                last_disk_signature: (0, 0, 0, 0),
             })),
         }
     }
@@ -350,7 +383,10 @@ impl LocalStore {
             .unwrap_or_else(|e| e.into_inner())
             .last_disk_signature
             != sig;
-        if needs_reload && let Ok(reloaded) = load_from_dir(dir) {
+        if needs_reload
+            && let Ok(_lock) = FileLockGuard::acquire(&dir.join("verprax.lock"), 2_000)
+            && let Ok(reloaded) = load_from_dir(dir)
+        {
             *self.inner.lock().unwrap_or_else(|e| e.into_inner()) = reloaded;
         }
     }
@@ -458,10 +494,21 @@ impl LocalStore {
         let count = ops.len();
         self.commit_ops(&ops)?;
 
-        // Bound retained events per workspace by keeping the newest MAX_EVENTS_PER_WORKSPACE.
+        // Bound retained events per workspace by pruning expired telemetry first,
+        // then deterministically trimming oldest events if bursts exceed MAX_EVENTS_PER_WORKSPACE.
         let total = self.count_workspace_events(workspace_id);
         if total > MAX_EVENTS_PER_WORKSPACE {
             let _ = self.prune_expired_telemetry(workspace_id, 30);
+            if self.count_workspace_events(workspace_id) > MAX_EVENTS_PER_WORKSPACE {
+                let trim_op = vjson!({
+                    "op": "trim_events",
+                    "data": {
+                        "workspace_id": workspace_id,
+                        "max_keep": (MAX_EVENTS_PER_WORKSPACE as u64)
+                    }
+                });
+                let _ = self.commit_ops(&[trim_op]);
+            }
         }
         Ok(count)
     }
@@ -821,14 +868,25 @@ fn decode_wal_frame(line: &str) -> Option<Value> {
     Value::parse(json_str).ok()
 }
 
-fn disk_signature(dir: &Path) -> (u64, u64) {
-    let snap_len = fs::metadata(dir.join("snapshot.json"))
-        .map(|m| m.len())
-        .unwrap_or(0);
-    let wal_len = fs::metadata(dir.join("wal.log"))
-        .map(|m| m.len())
-        .unwrap_or(0);
-    (snap_len, wal_len)
+fn file_sig(path: &Path) -> (u64, u128) {
+    match fs::metadata(path) {
+        Ok(m) => {
+            let nanos = m
+                .modified()
+                .ok()
+                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                .map(|d| d.as_nanos())
+                .unwrap_or(0);
+            (m.len(), nanos)
+        }
+        Err(_) => (0, 0),
+    }
+}
+
+fn disk_signature(dir: &Path) -> (u64, u128, u64, u128) {
+    let (sl, sm) = file_sig(&dir.join("snapshot.json"));
+    let (wl, wm) = file_sig(&dir.join("wal.log"));
+    (sl, sm, wl, wm)
 }
 
 fn load_from_dir(dir: &Path) -> io::Result<InnerStore> {
