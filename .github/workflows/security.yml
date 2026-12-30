@@ -16,7 +16,7 @@ jobs:
     name: Zero External Dependencies & Unsafe Check
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - name: Verify zero third-party crates and zero unsafe code
         run: |
           if [ -f Cargo.lock ] && grep -q 'source = ' Cargo.lock; then
