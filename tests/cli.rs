@@ -194,7 +194,7 @@ fn a_command_that_runs_some_other_copy_is_caught() {
     );
     let elsewhere = format!("cd '{}' && sh tests/check.sh", p.0.display());
     let result = p.run(&["--", "sh", "-c", &elsewhere]);
-    assert_result(result, 4, "not running this code");
+    assert_result(result, 4, "does not use this code");
 }
 
 #[test]
@@ -392,4 +392,60 @@ fn a_hard_coded_test_value_is_reported() {
     );
     let result = p.run(&["--scan-only"]);
     assert_result(result, 0, "special case for `alice@example.com`");
+}
+
+#[test]
+fn a_file_can_become_a_folder() {
+    let p = Project::new();
+    p.write("mod.sh", "x=1\n");
+    p.commit("a file");
+    fs::remove_file(p.0.join("mod.sh")).unwrap();
+    fs::create_dir(p.0.join("mod.sh")).unwrap();
+    p.write("mod.sh/inner.sh", "x=2\n");
+    p.write(
+        "tests/check.sh",
+        &format!("{CHECK}. ./mod.sh/inner.sh\n[ \"$x\" = 2 ]\n"),
+    );
+    assert_result(p.check(&[]), 0, "VERDICT: PROVEN");
+}
+
+#[test]
+fn a_runner_script_named_in_the_command_counts_as_a_test() {
+    use std::os::unix::fs::PermissionsExt;
+    let p = Project::new();
+    let script = "#!/bin/sh\n. ./lib.sh\n[ \"$(double 4)\" = 8 ]\n";
+    p.write("run.sh", script);
+    fs::set_permissions(p.0.join("run.sh"), fs::Permissions::from_mode(0o755)).unwrap();
+    p.commit("runner");
+    p.write(
+        "lib.sh",
+        &format!("{LIB}\ntriple() {{ echo $(($1 * 3)); }}\n"),
+    );
+    p.write("run.sh", &format!("{script}[ \"$(triple 2)\" = 6 ]\n"));
+    let result = p.run(&["--", "./run.sh"]);
+    assert_result(result.clone(), 0, "VERDICT: PROVEN");
+    assert!(!result.1.contains("run.sh L"), "{}", result.1);
+}
+
+#[test]
+fn a_missing_ignored_file_is_explained() {
+    let p = Project::new();
+    p.write(".gitignore", "local.cfg\n");
+    p.write("local.cfg", "ok\n");
+    p.write("tests/check.sh", &format!("{CHECK}[ -f local.cfg ]\n"));
+    p.write("lib.sh", &format!("{LIB}# note\n"));
+    assert_result(p.check(&[]), 3, "Share it with --link");
+}
+
+#[test]
+fn moved_code_is_not_reported_as_removed() {
+    let p = Project::new();
+    p.write("old.sh", "check() { [ -n \"$1\" ] || return 1; }\n");
+    p.write("tests/check.sh", &format!("{CHECK}. ./old.sh\ncheck a\n"));
+    p.commit("base with a check");
+    p.git(&["mv", "old.sh", "new.sh"]);
+    p.write("tests/check.sh", &format!("{CHECK}. ./new.sh\ncheck a\n"));
+    let result = p.check(&[]);
+    assert!(!result.1.contains("UNPINNED"), "{}", result.1);
+    assert!(!result.1.contains("removed a check"), "{}", result.1);
 }

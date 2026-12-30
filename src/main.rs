@@ -35,7 +35,7 @@ OPTIONS
     --build <CMD>      compile or type-check; separates \"needed to build\" from
                        \"proven\" (detected for cargo test and go test)
     --setup <CMD>      run once in each scratch copy, e.g. 'npm ci'
-    --link <DIR>       share an ignored directory with the scratch copy
+    --link <PATH>      share an ignored file or folder with the scratch copy
                        (node_modules, .venv and venv are shared already)
     --tests <GLOB>     also treat matching paths as tests (repeatable)
     --jobs <N>         run N experiments at once, each in its own copy [1]

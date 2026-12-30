@@ -165,6 +165,10 @@ impl Sandbox {
         let target = self.dir.join(path);
         let fail = |e: std::io::Error| format!("cannot write {path} in scratch copy: {e}");
         let Some(content) = content else {
+            // The path may be a folder in this version; then there is no file to remove.
+            if fs::symlink_metadata(&target).is_ok_and(|m| m.is_dir()) {
+                return Ok(());
+            }
             return match fs::remove_file(&target) {
                 Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(fail(e)),
                 _ => Ok(()),
@@ -172,6 +176,10 @@ impl Sandbox {
         };
         if let Some(parent) = target.parent() {
             fs::create_dir_all(parent).map_err(fail)?;
+        }
+        // Another version had a folder here. It is empty of tracked files by now.
+        if fs::symlink_metadata(&target).is_ok_and(|m| m.is_dir()) {
+            fs::remove_dir_all(&target).map_err(fail)?;
         }
         // Never write through a symlink that the repository may contain.
         if fs::symlink_metadata(&target).is_ok_and(|m| m.file_type().is_symlink()) {

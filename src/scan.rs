@@ -354,7 +354,12 @@ fn scan_tests(change: &Change, moved: bool, found: &mut Found) {
     }
 }
 
-fn scan_source(change: &Change, in_tests: &dyn Fn(&str) -> bool, found: &mut Found) {
+fn scan_source(
+    change: &Change,
+    in_tests: &dyn Fn(&str) -> bool,
+    added_anywhere: &HashSet<String>,
+    found: &mut Found,
+) {
     let path = change.path();
     let (added, removed) = diff_of(change, |k| k == Kind::Source);
     let old_text = String::from_utf8_lossy(&change.old);
@@ -423,7 +428,7 @@ fn scan_source(change: &Change, in_tests: &dyn Fn(&str) -> bool, found: &mut Fou
     }
     for line in &removed {
         let code = line.code.trim();
-        if GUARDS.iter().any(|g| code.contains(g)) && !added.iter().any(|a| a.code.trim() == code) {
+        if GUARDS.iter().any(|g| code.contains(g)) && !added_anywhere.contains(code) {
             found.add(
                 Severity::Low,
                 path,
@@ -487,7 +492,7 @@ fn scan_config(change: &Change, found: &mut Found) {
 }
 
 /// Whether most of a deleted file reappears in one of the new test files.
-fn moved_elsewhere(gone: &Change, changes: &[Change]) -> bool {
+pub fn moved_elsewhere(gone: &Change, changes: &[Change]) -> bool {
     let old = String::from_utf8_lossy(&gone.old);
     let wanted: Vec<&str> = old
         .lines()
@@ -510,13 +515,19 @@ pub fn scan(repo: &Repo, head: &str, changes: &[Change]) -> Vec<Signal> {
             .iter()
             .any(|path| classify::classify(path, &[]) == Kind::Test)
     };
+    // Every source line the change adds, so that moved code is not reported as lost.
+    let added_anywhere: HashSet<String> = changes
+        .iter()
+        .flat_map(|c| diff_of(c, |k| k == Kind::Source).0)
+        .map(|l| l.code.trim().to_string())
+        .collect();
     for change in changes {
         let moved = change.entry.deleted() && moved_elsewhere(change, changes);
         if change.kinds.contains(&Kind::Test) {
             scan_tests(change, moved, &mut found);
         }
         if change.kinds.contains(&Kind::Source) {
-            scan_source(change, &in_tests, &mut found);
+            scan_source(change, &in_tests, &added_anywhere, &mut found);
         }
         if change.kinds.contains(&Kind::Config) || classify::is_harness(change.path()) {
             scan_config(change, &mut found);

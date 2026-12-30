@@ -79,7 +79,7 @@ fn is_test(path: &str) -> bool {
     }
     let stem = name.rsplit_once('.').map_or(name, |(s, _)| s);
     match ext.as_str() {
-        "py" => stem.starts_with("test_") || stem.ends_with("_test"),
+        "py" | "sh" | "bash" => stem.starts_with("test_") || stem.ends_with("_test"),
         "go" | "exs" | "dart" | "c" | "cc" | "cpp" => stem.ends_with("_test"),
         "rb" => stem.ends_with("_spec") || stem.ends_with("_test"),
         "java" | "kt" | "cs" | "swift" | "php" | "scala" => {

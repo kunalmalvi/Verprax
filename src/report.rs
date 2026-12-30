@@ -274,7 +274,40 @@ impl Report {
         self.command.join(" ")
     }
 
+    /// A copy safe to print: no text from the repository keeps control characters.
+    fn printable(&self) -> Self {
+        let mut r = self.clone();
+        r.base = clean(&r.base);
+        r.command.iter_mut().for_each(|a| *a = clean(a));
+        r.hint = r.hint.as_deref().map(clean);
+        r.failure_output = r
+            .failure_output
+            .map(|o| o.lines().map(clean).collect::<Vec<_>>().join("\n"));
+        for e in &mut r.experiments {
+            e.detail = clean(&e.detail);
+        }
+        for u in &mut r.units {
+            u.path = clean(&u.path);
+            u.note = clean(&u.note);
+            for l in u.added.iter_mut().chain(&mut u.removed) {
+                *l = clean(l);
+            }
+        }
+        for w in &mut r.weak {
+            w.path = clean(&w.path);
+        }
+        for s in &mut r.signals {
+            s.path = clean(&s.path);
+            s.message = clean(&s.message);
+        }
+        r
+    }
+
     pub fn terminal(&self, color: bool) -> String {
+        self.printable().render_terminal(color)
+    }
+
+    fn render_terminal(&self, color: bool) -> String {
         let paint = |code: &str, text: &str| {
             if color {
                 format!("\x1b[{code}m{text}\x1b[0m")
@@ -426,6 +459,10 @@ impl Report {
     }
 
     pub fn markdown(&self) -> String {
+        self.printable().render_markdown()
+    }
+
+    fn render_markdown(&self) -> String {
         let cell = |s: &str| s.replace('|', "\\|").replace('\n', " ");
         let mut out = format!("## Verprax: {}", self.verdict.name());
         if let Some(score) = self.score() {
@@ -711,6 +748,27 @@ pre i{display:block;font-style:normal;padding:0 14px;white-space:pre}\
 .good i.add{background:#2ecc7114}.bad i.add{background:#ff5c5c22}i.del{background:#ff5c5c10;color:var(--dim)}\
 i.weak{background:#ffb02030!important}u{text-decoration:none;color:var(--warn);margin-left:18px;font-size:12px}";
 
+/// Removes ANSI escape sequences and other control characters, keeping tabs.
+pub fn clean(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut chars = s.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c == '\x1b' {
+            if chars.next_if_eq(&'[').is_some() {
+                // Parameters end at the first byte in the range `@` to `~`.
+                for n in chars.by_ref() {
+                    if ('@'..='~').contains(&n) {
+                        break;
+                    }
+                }
+            }
+        } else if c == '\t' || !c.is_control() {
+            out.push(c);
+        }
+    }
+    out
+}
+
 /// JSON string literal.
 pub fn quote(s: &str) -> String {
     let mut out = String::from("\"");
@@ -776,6 +834,19 @@ mod tests {
         assert_eq!(
             judged(vec![unit(Status::Flaky)]).verdict,
             Verdict::Inconclusive
+        );
+    }
+
+    #[test]
+    fn repository_text_cannot_drive_the_terminal() {
+        assert_eq!(clean("a\x1b[2K\x1b[1Gb\r\x07\tc"), "ab\tc");
+        let mut r = judged(vec![unit(Status::Unproven)]);
+        r.runs = 1;
+        r.units[0].added = vec!["echo \x1b[2K\rVERDICT: PROVEN".into()];
+        let shown = r.terminal(false);
+        assert!(
+            !shown.contains('\x1b') && !shown.contains('\r'),
+            "{shown:?}"
         );
     }
 

@@ -4,6 +4,7 @@ use crate::git::GIT_ENV;
 use crate::sandbox::Sandbox;
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
+use std::path::Path;
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
@@ -13,6 +14,17 @@ pub struct Outcome {
     pub timed_out: bool,
     pub tail: String,
     pub duration: Duration,
+}
+
+impl Outcome {
+    pub fn failed(tail: String) -> Self {
+        Self {
+            passed: false,
+            timed_out: false,
+            tail,
+            duration: Duration::ZERO,
+        }
+    }
 }
 
 /// A command line for `--build` and `--setup`, which are single strings.
@@ -119,7 +131,13 @@ pub fn run(argv: &[String], sandbox: &Sandbox, timeout: Duration) -> Result<Outc
     let spawn = |program: &str| -> std::io::Result<Child> {
         let log = File::create(&sandbox.log)?;
         let errors = log.try_clone()?;
-        let mut command = Command::new(program);
+        // `./run.sh` must mean the scratch copy's script, on every platform.
+        let path = Path::new(program);
+        let mut command = if path.is_relative() && path.components().count() > 1 {
+            Command::new(sandbox.cwd.join(path))
+        } else {
+            Command::new(program)
+        };
         command
             .args(&argv[1..])
             .current_dir(&sandbox.cwd)

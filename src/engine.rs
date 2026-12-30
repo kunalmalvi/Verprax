@@ -6,10 +6,11 @@ use crate::classify::{self, Kind};
 use crate::diff;
 use crate::git::Repo;
 use crate::mutate;
-use crate::report::{Mark, Report, Status, Unit, Verdict, Weak};
+use crate::report::{self, Mark, Report, Status, Unit, Verdict, Weak};
 use crate::runner::{self, Outcome};
 use crate::sandbox::{Sandbox, TempDir};
 use crate::scan::{self, Severity};
+use std::collections::HashSet;
 use std::path::PathBuf;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -71,7 +72,9 @@ struct Lab<'a> {
 }
 
 impl Lab<'_> {
-    fn materialize(&self, sandbox: &Sandbox, v: &Variant) -> Result<(), String> {
+    /// Builds a variant. Returns `false` when it cannot exist on disk, such as a
+    /// file together with a folder of the same name.
+    fn materialize(&self, sandbox: &Sandbox, v: &Variant) -> Result<bool, String> {
         sandbox.reset()?;
         let mut files = Vec::new();
         for (c, change) in self.changes.iter().enumerate() {
@@ -83,12 +86,23 @@ impl Lab<'_> {
             };
             files.push((change.path(), content, mode));
         }
+        let present: HashSet<&str> = files
+            .iter()
+            .filter(|(_, content, _)| content.is_some())
+            .map(|(path, _, _)| *path)
+            .collect();
+        let clash = present
+            .iter()
+            .any(|p| p.match_indices('/').any(|(i, _)| present.contains(&p[..i])));
+        if clash {
+            return Ok(false);
+        }
         // Removals first, so that a path can change between file and directory.
         files.sort_by_key(|(_, content, _)| content.is_some());
         for (path, content, mode) in files {
             sandbox.write(path, content.as_deref(), mode)?;
         }
-        Ok(())
+        Ok(true)
     }
 
     fn execute(&self, sandbox: &Sandbox, argv: &[String]) -> Result<Outcome, String> {
@@ -104,13 +118,20 @@ impl Lab<'_> {
                 return Ok((Run::BuildFail, built));
             }
         }
-        let outcome = self.execute(sandbox, &self.command)?;
+        let outcome = match self.execute(sandbox, &self.command) {
+            // A runner script inside the project can stop being runnable in a
+            // variant. That is a failing run, not an error.
+            Err(e) if self.command[0].contains('/') => Outcome::failed(e),
+            other => other?,
+        };
         let run = if outcome.passed { Run::Pass } else { Run::Fail };
         Ok((run, outcome))
     }
 
     fn probe(&self, sandbox: &Sandbox, v: &Variant) -> Result<(Run, Outcome), String> {
-        self.materialize(sandbox, v)?;
+        if !self.materialize(sandbox, v)? {
+            return Ok((Run::BuildFail, Outcome::failed(String::new())));
+        }
         self.test(sandbox)
     }
 }
@@ -227,6 +248,22 @@ fn detect_build(command: &[String]) -> Option<Vec<String>> {
     }
 }
 
+/// The script that runs the tests, when the command names one inside the
+/// repository. It belongs to the tests, not to the code they check.
+fn runner_script(repo: &Repo, command: &[String]) -> Option<String> {
+    let program = command.first()?;
+    let script = if program.contains('/') {
+        program
+    } else if ["sh", "bash", "zsh"].contains(&program.as_str()) {
+        command.get(1).filter(|a| !a.starts_with('-'))?
+    } else {
+        return None;
+    };
+    let relative = repo.prefix.join(script.trim_start_matches("./"));
+    let relative = relative.to_str()?.replace('\\', "/");
+    repo.root.join(&relative).is_file().then_some(relative)
+}
+
 fn source_units(changes: &[Change]) -> Vec<(usize, usize)> {
     changes
         .iter()
@@ -295,7 +332,7 @@ fn describe(change: &Change, u: usize) -> Unit {
 
 fn say(quiet: bool, message: &str) {
     if !quiet {
-        eprintln!("  · {message}");
+        eprintln!("  · {}", report::clean(message));
     }
 }
 
@@ -306,7 +343,9 @@ pub fn prove(options: &Options) -> Result<(Report, Option<Vec<u8>>), String> {
     let head = repo.snapshot(&scratch.0)?;
     let (base, base_label) =
         resolve_base(&repo, options.base.as_deref(), &head, options.last_commit)?;
-    let changes = change::load(&repo, &base, &head, &options.test_globs)?;
+    let mut test_globs = options.test_globs.clone();
+    test_globs.extend(runner_script(&repo, &options.command));
+    let changes = change::load(&repo, &base, &head, &test_globs)?;
 
     let mut report = Report::new(base_label, options.command.clone());
     report.files = changes.len();
@@ -316,7 +355,14 @@ pub fn prove(options: &Options) -> Result<(Report, Option<Vec<u8>>), String> {
     let has_tests = changes.iter().any(|c| c.kinds.contains(&Kind::Test));
     report.units = sources
         .iter()
-        .map(|&(c, u)| describe(&changes[c], u))
+        .map(|&(c, u)| {
+            let mut unit = describe(&changes[c], u);
+            if changes[c].entry.deleted() && scan::moved_elsewhere(&changes[c], &changes) {
+                unit.status = Status::Comment;
+                unit.note = "moved to another file".into();
+            }
+            unit
+        })
         .collect();
     let needs_runs = has_tests || report.units.iter().any(|u| u.status != Status::Comment);
 
@@ -397,6 +443,11 @@ pub fn prove(options: &Options) -> Result<(Report, Option<Vec<u8>>), String> {
             },
         );
         report.failure_output = Some(baseline.tail);
+        report.hint = Some(
+            "If they pass in your own checkout, the scratch copy lacks something git ignores. \
+             Share it with --link, or create it with --setup."
+                .into(),
+        );
         report.verdict = Verdict::Broken;
         return finish(report, &lab, started, None);
     }
@@ -476,9 +527,7 @@ pub fn prove(options: &Options) -> Result<(Report, Option<Vec<u8>>), String> {
         // Are the files untested, or is the command not running this copy at all?
         lab.materialize(first, &Variant::of(&all))?;
         for (mode, _, path) in repo.tree_entries(&head)? {
-            if mode.starts_with("100")
-                && classify::classify(&path, &options.test_globs) == Kind::Source
-            {
+            if mode.starts_with("100") && classify::classify(&path, &test_globs) == Kind::Source {
                 first.write(&path, Some(CANARY), &mode)?;
             }
         }
@@ -486,7 +535,7 @@ pub fn prove(options: &Options) -> Result<(Report, Option<Vec<u8>>), String> {
             report.experiment(
                 "control",
                 Mark::Bad,
-                "the tests still pass with EVERY source file destroyed: the command is not running this code",
+                "the tests still pass with EVERY source file destroyed: the command does not use this code",
             );
             report.hint = Some(
                 "Check that the command tests this repository, not an installed copy, a cached \
