@@ -5,6 +5,7 @@ All notable changes to Verprax are documented in this file.
 ## [Unreleased]
 
 ### Added
+- **Plain-English `verprax check` CLI command**: Prints an instant human-readable safety verdict (`SAFE TO SHIP` / `MOSTLY READY` / `WAIT — NOT SAFE TO SHIP`), score, receipt integrity status, blockers, warnings, and suggested next commands (supports `--json` for CI/scripts).
 - **Zero-SDK loopback HTTP/1.1 flight recorder (`verprax record` / `crates/telemetry/src/recorder.rs`)**: Transparently proxies loopback traffic (production blocked unconditionally), extracts **zero-PII JSON structural DNA** (`{id:int,total:num}` + SHA-256, discarding all raw values), flags silent breaking `api_shape_drift` (`2xx -> 2xx`) and `non_idempotent_burst` (duplicate mutating payload within 5s) anomalies, and records real wire latency/status into `LocalStore`.
 - **Tamper-evident hash-chained execution receipts (`verprax receipt verify` / `crates/store/src/lib.rs`)**: Seals every `VerificationRecord` into an append-only SHA-256 chain (`prev_receipt_sha256` -> `receipt_sha256`). Editing or injecting a record breaks `verprax receipt verify` (`EXIT=1`), flags `diagnostics().integrity_ok = false`, and forces `ship_readiness` to `blocked` (`0/100`).
 - **Deterministic proof engine (`crates/intelligence/src/proof.rs`)**:

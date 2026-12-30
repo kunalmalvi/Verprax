@@ -679,6 +679,22 @@ fn cli_verify_records_corroborated_pass_fail_and_redacts_secrets() {
     assert_eq!(rc_json.get_bool("ok"), Some(true));
     assert_eq!(rc_json.get_u64("receipt_count"), Some(2));
 
+    // 4. Plain-English `verprax check` reports blocked cleanly when a test failed
+    let chk_out = Command::new(verprax_bin())
+        .args([
+            "check",
+            "--workspace",
+            ws.to_str().unwrap(),
+            "--data-dir",
+            data.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(!chk_out.status.success());
+    let chk_text = String::from_utf8_lossy(&chk_out.stdout);
+    assert!(chk_text.contains("WAIT — NOT SAFE TO SHIP"));
+    assert!(chk_text.contains("Must fix first:"));
+
     let _ = fs::remove_dir_all(&ws);
     let _ = fs::remove_dir_all(&data);
 }

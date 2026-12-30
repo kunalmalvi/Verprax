@@ -38,6 +38,10 @@ USAGE:
     verprax [COMMAND] [OPTIONS]
 
 COMMANDS:
+    check       Plain-English safety & readiness report (safe to ship or not?)
+                  --workspace <PATH>
+                  --data-dir <PATH>
+                  --json                     (optional raw JSON output for scripts/CI)
     serve       Start headless MCP server (default: STDIO transport)
                   --transport <stdio|http>
                   --bind <ADDR>              (default: 127.0.0.1:8090)
@@ -142,6 +146,7 @@ fn dispatch(args: &[String]) -> Result<ExitCode, String> {
     let rest = &args[1..];
 
     match cmd {
+        "check" => cmd_check(rest),
         "serve" => cmd_serve(rest).map(|()| ExitCode::SUCCESS),
         "record" => cmd_record(rest).map(|()| ExitCode::SUCCESS),
         "receipt" => cmd_receipt(rest),
@@ -830,5 +835,105 @@ fn cmd_receipt(args: &[String]) -> Result<ExitCode, String> {
         Ok(ExitCode::SUCCESS)
     } else {
         Ok(ExitCode::FAILURE)
+    }
+}
+
+fn cmd_check(args: &[String]) -> Result<ExitCode, String> {
+    let mut workspace: Option<PathBuf> = None;
+    let mut data_dir: Option<PathBuf> = None;
+    let mut as_json = false;
+
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--workspace" => {
+                workspace = Some(PathBuf::from(take_opt_value(args, &mut i, "--workspace")?))
+            }
+            "--data-dir" => {
+                data_dir = Some(PathBuf::from(take_opt_value(args, &mut i, "--data-dir")?))
+            }
+            "--json" => as_json = true,
+            other => return Err(format!("unknown flag for check: '{other}'")),
+        }
+        i += 1;
+    }
+
+    let store = LocalStore::open_local(data_dir).map_err(|e| e.to_string())?;
+    let ctx = AppContext {
+        store,
+        workspace_hint: workspace,
+    };
+    let (_, evidence) = ctx.dispatch_tool("verprax_get_completion_evidence", &Value::object());
+    let sr = evidence.get("ship_readiness");
+    let verdict = sr.and_then(|s| s.get_str("verdict")).unwrap_or("blocked");
+    let score = sr.and_then(|s| s.get_u64("readiness_score")).unwrap_or(0);
+    let rc_ok = evidence
+        .get("receipt_chain")
+        .and_then(|r| r.get_bool("ok"))
+        .unwrap_or(false);
+    let rc_count = evidence
+        .get("receipt_chain")
+        .and_then(|r| r.get_u64("receipt_count"))
+        .unwrap_or(0);
+    let live_events = evidence
+        .get("provenance")
+        .and_then(|p| p.get_u64("runtime_observed_events"))
+        .unwrap_or(0);
+    let ws_slug = evidence
+        .get("workspace")
+        .and_then(|w| w.get_str("slug"))
+        .unwrap_or("workspace");
+
+    if as_json {
+        println!("{}", evidence.to_json_pretty());
+    } else {
+        let headline = match verdict {
+            "ready" => "SAFE TO SHIP",
+            "ready_with_warnings" => "MOSTLY READY (CHECK WARNINGS)",
+            _ => "WAIT — NOT SAFE TO SHIP",
+        };
+        println!("Verprax Check — {ws_slug}");
+        println!("Verdict:  {headline}  ({score}/100)");
+        println!(
+            "Proof:    {rc_count} tamper-checked test receipt(s) ({}), {live_events} live app event(s)",
+            if rc_ok { "intact" } else { "TAMPERED" }
+        );
+
+        if let Some(blockers) = sr.and_then(|s| s.get_array("blockers"))
+            && !blockers.is_empty()
+        {
+            println!("\nMust fix first:");
+            for b in blockers {
+                if let Some(msg) = b.as_str() {
+                    println!("  [X] {msg}");
+                }
+            }
+        }
+        if let Some(warnings) = sr.and_then(|s| s.get_array("warnings"))
+            && !warnings.is_empty()
+        {
+            println!("\nHeads up:");
+            for w in warnings {
+                if let Some(msg) = w.as_str() {
+                    println!("  [!] {msg}");
+                }
+            }
+        }
+        if verdict == "blocked" {
+            println!("\nTry next:");
+            println!("  verprax verify -- <your test command>   # run tests & save real proof");
+            println!("  verprax record --upstream 127.0.0.1:3000 # watch your live app");
+        } else if live_events == 0 {
+            println!("\nTip:");
+            println!(
+                "  verprax record --upstream 127.0.0.1:3000 # watch live clicks & API changes"
+            );
+        }
+    }
+
+    if verdict == "blocked" {
+        Ok(ExitCode::FAILURE)
+    } else {
+        Ok(ExitCode::SUCCESS)
     }
 }
