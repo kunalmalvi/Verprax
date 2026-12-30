@@ -305,7 +305,10 @@ fn scan_tests(change: &Change, moved: bool, found: &mut Found) {
                 Severity::High,
                 path,
                 line.number,
-                format!("focused test ({p}) silently skips the others"),
+                format!(
+                    "focused test `{}` silently skips the others",
+                    p.trim_end_matches('(')
+                ),
             );
         }
         if let Some(p) = HOLLOW.iter().find(|p| has_word(code, p)) {

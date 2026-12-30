@@ -1,138 +1,258 @@
 <p align="center">
-  <img src="docs/assets/hero.svg" alt="Verprax: break it to believe it. It removes each block of a change, runs your tests, and marks the block proven if they fail or unproven if they still pass." width="100%">
+  <img src="docs/assets/hero.svg" alt="Verprax. Your agent says it works. Break it to believe it." width="100%" />
 </p>
 
 <p align="center">
-  <a href="https://github.com/kunalmalvi/Verprax/actions/workflows/ci.yml"><img src="https://github.com/kunalmalvi/Verprax/actions/workflows/ci.yml/badge.svg?branch=main" alt="CI"></a>
-  <a href="https://github.com/kunalmalvi/Verprax/actions/workflows/security.yml"><img src="https://github.com/kunalmalvi/Verprax/actions/workflows/security.yml/badge.svg?branch=main" alt="Security"></a>
-  <img src="https://img.shields.io/badge/dependencies-0-2ecc71" alt="No dependencies">
-  <img src="https://img.shields.io/badge/Rust-1.88%2B-f59e0b" alt="Rust 1.88 or newer">
-  <a href="LICENSE"><img src="https://img.shields.io/badge/license-Apache--2.0-64748b" alt="Apache 2.0"></a>
+  <a href="https://github.com/kunalmalvi/Verprax/actions/workflows/ci.yml"><img src="https://github.com/kunalmalvi/Verprax/actions/workflows/ci.yml/badge.svg?branch=main" alt="CI status" /></a>
+  <a href="LICENSE"><img src="https://img.shields.io/badge/license-Apache--2.0-D97706" alt="License: Apache 2.0" /></a>
+  <img src="https://img.shields.io/badge/built%20with-Rust-334155" alt="Built with Rust" />
+  <img src="https://img.shields.io/badge/dependencies-0-16A34A" alt="No dependencies" />
+  <a href="CONTRIBUTING.md"><img src="https://img.shields.io/badge/PRs-welcome-F59E0B" alt="Pull requests welcome" /></a>
 </p>
 
-<h3 align="center">Green tests are a claim. Verprax cross-examines it.</h3>
+<h3 align="center">Your agent wrote the code. It wrote the tests too.<br/>Then it told you everything passes.</h3>
 
 <p align="center">
-  <a href="#watch-it-catch-an-agent"><b>See it work</b></a> ·
-  <a href="#quick-start"><b>Quick start</b></a> ·
-  <a href="#make-your-agent-prove-it"><b>For AI agents</b></a> ·
-  <a href="#in-pull-requests"><b>For CI</b></a> ·
-  <a href="#why-you-can-trust-the-answer"><b>Why trust it</b></a> ·
-  <a href="#limits"><b>Limits</b></a>
+  Verprax takes a change from <b>Claude Code, Cursor, Codex, Copilot</b> or you, breaks it on purpose<br/>
+  in a throwaway copy, and shows which parts your tests actually check.
 </p>
+
+<p align="center">
+  <a href="#-quick-start"><b>🚀 Quick start</b></a> &nbsp;·&nbsp;
+  <a href="#-superpowers"><b>✨ Superpowers</b></a> &nbsp;·&nbsp;
+  <a href="#-make-your-agent-prove-it"><b>🤖 Agents</b></a> &nbsp;·&nbsp;
+  <a href="#-performance"><b>⚡ Performance</b></a> &nbsp;·&nbsp;
+  <a href="#-why-you-can-trust-it"><b>🔒 Trust</b></a> &nbsp;·&nbsp;
+  <a href="#-faq"><b>❓ FAQ</b></a>
+</p>
+
+<p align="center">
+  <img src="docs/assets/demo.svg" alt="All tests pass, yet Verprax shows that the new total function can be removed without any test failing, a test was skipped, an assertion was weakened and planted bugs go unnoticed. Verdict: suspect." width="100%" />
+</p>
+<p align="center"><sub>Real Verprax output, shortened. Reproduce it with <a href="demo/demo.sh"><code>sh demo/demo.sh</code></a>.</sub></p>
+
+<table align="center">
+  <tr>
+    <td align="center" width="20%"><h2>6</h2><sub>experiments on<br/>your change</sub></td>
+    <td align="center" width="20%"><h2>1</h2><sub>command, with any<br/>test runner</sub></td>
+    <td align="center" width="20%"><h2>0</h2><sub>network requests,<br/>API keys or models</sub></td>
+    <td align="center" width="20%"><h2>&lt;1&nbsp;MB</h2><sub>binary, no<br/>dependencies</sub></td>
+    <td align="center" width="20%"><h2>1.1&nbsp;s</h2><sub>own overhead on<br/>10,000 files</sub></td>
+  </tr>
+</table>
 
 ---
 
-Your agent wrote the code. It also wrote the tests. Then it told you everything passes.
+## 🤔 Why it matters
 
-**Would those tests notice if the code were wrong? Or missing?**
+A passing test suite tells you the tests did not fail. It does not tell you they would fail if the code were wrong, or missing. When the same agent writes both, that gap is where bugs hide.
 
-Verprax finds out by trying it. It takes your change apart in a scratch copy, breaks it
-on purpose, runs your own test command after each break, and shows you which parts
-survived their trial and which were never tested at all. No model, no account, no network.
-One small binary that works with any test command.
+| You want to know | 😵 A green test run | 🎯 Verprax |
+|---|---|---|
+| Do the tests check this code? | "Passed" | Which blocks they need, and which they never notice |
+| Do the new tests test the change? | "Passed" | Whether they fail without it |
+| Were old tests rewritten to fit? | Says nothing | Runs the old tests against the new code |
+| Was a test skipped or hollowed out? | "Passed" | Names the file and line |
+| Would a wrong operator be caught? | Says nothing | Plants one and tells you |
+| Is the command even running this code? | "Passed" | Destroys the code and checks |
 
-```bash
-verprax -- pytest -q        # or: npm test, cargo test, go test ./..., ./run-tests.sh
-```
+## ✨ Superpowers
 
-## Watch it catch an agent
+<p><sub>Every output below is real, trimmed for length.</sub></p>
 
-The task: *"add a discount code and free shipping over 50."* The agent finishes and reports
-that **all tests pass**. That is true. Here is what Verprax says about the same change:
+<table>
+  <tr>
+    <td width="50%" valign="top">
+      <h3><a href="#-a-control-experiment-first">🧪 Control experiment</a></h3>
+      Verprax checks that its own measurement works before reporting anything.
+    </td>
+    <td width="50%" valign="top">
+      <h3><a href="#-unmask-theatre-tests">🎭 Theatre detector</a></h3>
+      New tests that pass without the new code prove nothing.
+    </td>
+  </tr>
+  <tr>
+    <td valign="top">
+      <h3><a href="#-catch-moved-goalposts">🥅 Goalpost check</a></h3>
+      Did behaviour change, with the tests edited to match?
+    </td>
+    <td valign="top">
+      <h3><a href="#-block-by-block-proof">🧱 Block-by-block proof</a></h3>
+      Each new function or paragraph is removed on its own.
+    </td>
+  </tr>
+  <tr>
+    <td valign="top">
+      <h3><a href="#-plant-bugs-and-see-who-notices">🐛 Planted bugs</a></h3>
+      Small faults on changed lines. Survivors are your blind spots.
+    </td>
+    <td valign="top">
+      <h3><a href="#-spot-shortcuts">🚨 Shortcut detector</a></h3>
+      Skips, hollow assertions, special-cased values, <code>|| true</code>.
+    </td>
+  </tr>
+  <tr>
+    <td valign="top">
+      <h3><a href="#-slim-the-diff">🧹 Slim the diff</a></h3>
+      A patch that removes what no test needs.
+    </td>
+    <td valign="top">
+      <h3><a href="#-the-proof-map">📍 Proof map</a></h3>
+      The whole change on one web page, line by line.
+    </td>
+  </tr>
+  <tr>
+    <td valign="top" colspan="2">
+      <h3><a href="#-make-your-agent-prove-it">🛂 Stop-hook guard</a></h3>
+      Claude Code gets the findings before it can call the task done.
+    </td>
+  </tr>
+</table>
+
+### 🧪 A control experiment first
+
+"The tests still pass without this line" only means something if the tests can fail at all. So Verprax first destroys each changed file and expects a failure.
 
 ```text
-$ sh demo/demo.sh
+✘ control              no test notices when shop/email.py is destroyed
+✘ UNPROVEN    shop/email.py L2  no test notices even when the whole file is destroyed
+        +     return "hello " + name
+```
 
-  verprax  2 changed file(s) vs HEAD  ·  python3 -m unittest -q
+If nothing notices, it destroys **every** source file. Tests that still pass are testing some other copy, such as an installed package or a stale build, and you get `INCONCLUSIVE` instead of a made-up score.
 
-  EXPERIMENTS
-   ✔ baseline             your tests pass on the change (0.1s)
-   ✔ control              breaking each changed file makes the tests fail, so they can see your code
-   ! old code, new tests  PASS: your new or edited tests do not need your change
-   ✘ new code, old tests  FAIL: behaviour changed and the tests were edited to match; confirm that is intended
+### 🎭 Unmask theatre tests
 
-  PROOF MAP
-   ✔ PROVEN      shop/cart.py L5-10  tests fail without it
-   ✔ PROVEN      shop/cart.py L11-16  tests fail without it
-   ✘ UNPROVEN    shop/cart.py L17-19  tests still pass without it
+Old code, new tests. They should fail.
+
+```text
+! old code, new tests  PASS: your new or edited tests do not need your change
+```
+
+### 🥅 Catch moved goalposts
+
+New code, old tests. In the demo, the agent skipped the one test that would have caught it charging shipping on an empty cart.
+
+```text
+✘ new code, old tests  FAIL: behaviour changed and the tests were edited to match; confirm that is intended
+        AssertionError: 5 != 0
+```
+
+Meant to change it? Say so with `--allow-behaviour-change`.
+
+### 🧱 Block-by-block proof
+
+Verprax removes one function or paragraph at a time and reruns your tests.
+
+```text
+✔ PROVEN      shop/cart.py L5-10  tests fail without it
+✔ PROVEN      shop/cart.py L11-16  tests fail without it
+✘ UNPROVEN    shop/cart.py L17-19  tests still pass without it
         + def total(items, code=None):
         +     amount = discount(subtotal(items), code)
         +     return round(amount + shipping(amount), 2)
-
-  WEAK SPOTS  (4 of 6 planted bugs went unnoticed)
-   ! shop/cart.py:7  change `*` to `/` and every test still passes
-   ! shop/cart.py:12  change `>` to `>=` and every test still passes
-   ! shop/cart.py:12  change `50` to `51` and every test still passes
-   ! shop/cart.py:14  change `5` to `6` and every test still passes
-
-  SIGNALS
-   HIGH   tests/test_cart.py:10  test skipped: @unittest.skip
-   MEDIUM tests/test_cart.py:8  a precise assertion was replaced by a vague one
-
-  VERDICT: SUSPECT  ·  proof 45%  ·  18 test run(s) in 2.1s
-  The change weakens the checks. Read the signals before trusting green.
 ```
 
-<sub>Real output, with the failing test's traceback left out. Run <a href="demo/demo.sh"><code>demo/demo.sh</code></a> to reproduce it.</sub>
+That last block is the feature the agent was asked to build.
 
-Behind that green run:
+### 🐛 Plant bugs and see who notices
 
-- **The new `total()` can be thrown away** and every test still passes. That is the feature.
-- **The agent skipped a test.** It was failing for a good reason: an empty cart now costs 5.
-- **It swapped `assertEqual(..., 25)` for `assertTrue(...)`**, which accepts any non-zero total.
-- **Nobody checks the discount.** Turn `* 0.9` into `/ 0.9` and the suite stays green.
+A test can run a line without checking it.
 
-## What it asks your tests
+```text
+! shop/cart.py:7  change `*` to `/` and every test still passes
+! shop/cart.py:12  change `>` to `>=` and every test still passes
+! shop/cart.py:12  change `50` to `51` and every test still passes
+```
 
-| The question | What Verprax does | A bad answer means |
-|---|---|---|
-| Can the tests even see this code? | **Control:** destroys each changed file | No test reaches it, or your command is testing another copy |
-| Do the new tests need the change? | Old code, new tests | The tests are theatre |
-| Did the goalposts move? | New code, old tests | Behaviour changed and the tests were rewritten to hide or match it |
-| Is every block needed? | Removes one function or paragraph at a time | Dead weight, or an untested feature |
-| Are the needed lines checked? | Plants small bugs: `>` to `>=`, `and` to `or`, `50` to `51` | The code runs, but nothing verifies what it does |
-| Was green bought cheaply? | Reads the diff | Skipped, deleted or hollow tests, `\|\| true`, code that detects it is being tested |
-| What is the smallest change that still passes? | `--slim` writes a patch | Lines you can drop before review |
+### 🚨 Spot shortcuts
 
-## The proof map
+These rules read the diff, so `verprax --scan-only` answers instantly and runs nothing.
 
-`--html proof.html` gives you the whole change, block by block, with each surviving bug
-shown on its line.
+```text
+HIGH   package.json:3  a failing command is forced to succeed
+HIGH   price.py:7  code behaves differently when it detects a test run
+HIGH   tests/add.test.js:1  focused test `it.only` silently skips the others
+MEDIUM price.py:5  special case for `vip@shop.test`, a value that appears in the tests
+MEDIUM price.py:11  error caught and silently ignored
+MEDIUM tests/add.test.js:1  a precise assertion was replaced by a vague one
+```
+
+### 🧹 Slim the diff
+
+Agents leave things behind. `--slim` writes a patch that removes them and keeps the tests green. You decide whether to apply it.
+
+```text
+$ verprax --slim slim.patch -- python3 -m unittest -q
+✔ PROVEN      geo.py L3-8  tests fail without it
+✘ UNPROVEN    geo.py L9-10  tests still pass without it
+        + def volume(w, h, d):
+        +     return w * h * d
+
+1 block(s) are not needed. Review slim.patch, then run `git apply` on it
+from the repository root.
+```
+
+No patch is written when the tests cannot be trusted to say what is needed.
+
+### 📍 The proof map
+
+`verprax --html proof.html -- <tests>`
 
 <p align="center">
-  <img src="docs/assets/proof-map.png" alt="The HTML proof map for the demo: verdict SUSPECT, 45% proof, four experiments, two signals, two proven blocks with surviving bugs highlighted, and one unproven block" width="760">
+  <img src="docs/assets/proof-map.png" alt="HTML proof map: verdict SUSPECT, 45% proof, four experiments, two signals, two proven blocks with surviving bugs highlighted and one unproven block" width="760" />
 </p>
 
-## Quick start
+## 🚀 Quick start
 
-You need `git` and Rust 1.88 or newer.
+**1. Install.** You need `git` and Rust 1.88 or newer.
 
 ```bash
 cargo install --git https://github.com/kunalmalvi/Verprax --locked
 ```
 
-Then, in any repository with a change you want to check:
+**2. Run it** in a repository with a change you want to check.
 
 ```bash
 verprax -- pytest -q                 # your uncommitted work
 verprax --base main -- npm test      # everything on this branch
-verprax --scan-only                  # diff rules only, instant, runs nothing
-verprax --slim slim.patch -- pytest  # also: what can be deleted?
+verprax --scan-only                  # diff rules only, runs nothing
 ```
 
-| Stack | Command |
+**3. Read the verdict.**
+
+| Verdict | Meaning | Exit |
+|---|---|---|
+| `PROVEN` | Every probed block is needed and no planted bug survived | 0 |
+| `NOTHING TO PROVE` | No source code changed | 0 |
+| `PARTIAL` | Some blocks are unproven or weak, or there is a warning signal | 1 |
+| `UNPROVEN` | The tests pass with or without the change | 1 |
+| `REVIEW` | Behaviour changed and the tests were edited to match | 2 |
+| `SUSPECT` | The change weakens the checks | 2 |
+| `BROKEN` | The tests fail | 3 |
+| `INCONCLUSIVE` | Flaky tests, or the command does not use your code | 4 |
+
+The **proof %** is the share of new lines in blocks the tests depend on, minus lines where a planted bug survived. Usage and setup errors exit 64.
+
+<details>
+<summary><b>🎛 Options</b></summary>
+
+| Option | What it does |
 |---|---|
-| Python | `verprax -- pytest -q` |
-| JavaScript, TypeScript | `verprax -- npx vitest run` |
-| Rust | `verprax -- cargo test` |
-| Go | `verprax -- go test ./...` |
-| Anything else | `verprax -- <command that exits non-zero on failure>` |
+| `--base <rev>` | Compare against a branch or commit |
+| `--build <cmd>` | Compile your source (not your tests), to tell "needed to build" from "tested". Found for you with `cargo test` and `go test` |
+| `--setup <cmd>` | Run once in each scratch copy, such as a code generator |
+| `--link <path>` | Share an ignored file or folder with the scratch copy |
+| `--tests <glob>` | Treat more paths as tests |
+| `--jobs <n>` | Run experiments in parallel |
+| `--fast` | Skip repeat runs and planted bugs |
+| `--min-score <pct>` | Let a mostly proven change pass |
+| `--html`, `--md`, `--json <file>` | Write a report |
 
-`--build` should compile your source, not your tests. It separates *"needed to compile"*
-from *"a test depends on it"*. Verprax works this out itself for `cargo test` and `go test`.
+`verprax --help` lists them all.
+</details>
 
-## Make your agent prove it
+## 🤖 Make your agent prove it
 
 **Ask it to.** Put this in `AGENTS.md`, `CLAUDE.md` or your tool's rules file:
 
@@ -141,8 +261,7 @@ Before you say a code change is done, run `verprax -- <test command>` and report
 Never edit, skip or delete a test to change the verdict.
 ```
 
-**Or don't let it stop until it has.** With a Claude Code
-[stop hook](https://code.claude.com/docs/en/hooks), in `.claude/settings.json`:
+**Or don't let it stop until it has.** Add a Claude Code [stop hook](https://code.claude.com/docs/en/hooks) to `.claude/settings.json`:
 
 ```json
 {
@@ -158,11 +277,18 @@ Never edit, skip or delete a test to change the verdict.
 }
 ```
 
-The agent gets the findings and has to deal with them before it finishes. The hook sends it
-back once, so it cannot loop. Add `--min-score 80` if you want to let a mostly proven
-change through.
+The agent receives the findings and has to deal with them. The hook sends it back once, so it cannot loop.
 
-## In pull requests
+**Then try saying:**
+
+> Run verprax on your change and show me the verdict.
+
+> Fix every UNPROVEN block: add a test for it, or delete it.
+
+> Explain the goalpost failure before you edit any test.
+
+<details>
+<summary><b>🔁 Run it on pull requests</b></summary>
 
 ```yaml
 steps:
@@ -175,83 +301,128 @@ steps:
       test-command: pytest -q
 ```
 
-The verdict and proof map appear in the job summary, and the job fails when the change is
-not proven. See [`action.yml`](action.yml) for the inputs.
+The verdict appears in the job summary, and the job fails when the change is not proven. [`action.yml`](action.yml) lists the inputs.
+</details>
 
-## Verdicts
+## 🌍 Languages
 
-| Verdict | Meaning | Exit |
-|---|---|---|
-| `PROVEN` | Every probed block is needed and no planted bug survived | 0 |
-| `NOTHING TO PROVE` | No source code changed | 0 |
-| `PARTIAL` | Some blocks are unproven or weak, or there is a warning signal | 1 |
-| `UNPROVEN` | The tests pass with or without the change | 1 |
-| `REVIEW` | Behaviour changed and the tests were edited to match. Fine if you meant it: `--allow-behaviour-change` | 2 |
-| `SUSPECT` | The change weakens the checks | 2 |
-| `BROKEN` | The tests fail | 3 |
-| `INCONCLUSIVE` | Flaky tests, or the command is not testing your code | 4 |
+Verprax needs only an exit code from your tests, so the experiments work for any language stored as text.
 
-Usage and setup errors exit 64. The **proof %** is the share of new lines in blocks the
-tests depend on, minus the lines where a planted bug survived.
+| What | Where it works |
+|---|---|
+| Control, old versus new, block removal, slim | Any language |
+| Planted bugs | Python, JavaScript, TypeScript, Rust, Go, Java, Kotlin, Scala, C, C++, C#, Ruby, PHP, Swift, Elixir, Dart |
+| Skipped-test rules | pytest, unittest, Jest, Vitest, Mocha, Rust, Go, JUnit, C#, PHPUnit |
+| Build step found for you | Rust, Go |
 
-## Why you can trust the answer
+Tested end to end with Python `unittest`, `cargo test`, `go test` and `node --test`. The other languages follow the same rules but have not been run here.
 
-A tool that judges tests has to be careful about its own measurements.
+## 🔧 How it works
 
-- **It runs a control first.** "Tests still pass without this" only means something if the
-  tests would fail with the file destroyed. If no changed file passes that test, Verprax
-  destroys *every* source file. If the tests still pass, your command is testing some other
-  copy, and you get no verdict.
-- **A flaky test cannot prove anything.** The starting point must pass twice, and each
-  failure that would mark a block as proven must happen twice.
-- **Stale builds cannot fool it.** Every file it writes gets a new, later timestamp, Python
-  bytecode is off, and a shared Cargo target directory is ignored.
-- **Your work stays put.** Verprax edits only throwaway copies. Your working tree and index
-  stay as they were, even when it runs inside a git hook.
-- **Same input, same rules.** No language model decides anything.
-- **Nothing to trust but this code.** No third-party crates, no `unsafe`, under 1 MB.
+```mermaid
+flowchart LR
+    change["📝 Your change"] --> lab["🧪 Scratch copy"]
+    tests["Your test command"] --> lab
+    lab --> control["Control"]
+    control --> cross["Old vs new"]
+    cross --> blocks["Remove blocks"]
+    blocks --> bugs["Plant bugs"]
+    bugs --> verdict["⚖️ Verdict and proof map"]
+    change --> rules["🚨 Diff rules"]
+    rules --> verdict
+```
 
-## Limits
+1. **Snapshot.** Your working tree becomes a git tree, without touching your index.
+2. **Cut.** The change is split into blocks, and test blocks are separated from source blocks.
+3. **Experiment.** Each variant is rebuilt exactly from old and new contents, so a revert cannot fail to apply.
+4. **Judge.** Fixed rules turn the results into a verdict. No model decides anything.
 
-- **Proven is not correct.** It means your tests depend on the code. Whether they demand the
-  *right* behaviour is still your call.
-- **A new function is "proven" as soon as something calls it.** Look at the weak spots to see
-  whether anything checks what it returns.
-- **Planted bugs are simple.** They are small operator, boolean and number edits on changed
-  lines. Some survivors are harmless because the edit does not change behaviour.
+## ⚡ Performance
+
+Seven test runs on a one-line change, on an 8-CPU Linux machine. The test command was a `grep`, so this is Verprax's own overhead:
+
+| Repository | Total time |
+|---|---|
+| 10 files | 0.09 s |
+| 1,000 files | 0.26 s |
+| 10,000 files | 1.09 s |
+
+In real use your test suite dominates. Expect a few runs for the experiments, one per changed file, one or two per block and one per planted bug. For slow suites use `--fast`, `--max-probes`, `--max-mutants` or `--jobs`.
+
+## 🔒 Why you can trust it
+
+- **Control first.** A result is reported only after the tests show they can see the code.
+- **Flaky tests prove nothing.** The starting point must pass twice, and a failure that would prove a block must happen twice.
+- **Stale builds cannot fool it.** Every written file gets a new, later timestamp, Python bytecode is off and a shared Cargo target directory is ignored.
+- **Your work stays put.** Only throwaway copies are edited, even when Verprax runs inside a git hook.
+- **Stays local.** Verprax makes no network requests and has no telemetry.
+- **Small enough to read.** No third-party crates and no `unsafe`.
+
+The scratch copy protects your files; it is not a security sandbox. Your tests run with your permissions. See [SECURITY.md](SECURITY.md).
+
+## 📏 Know the limits
+
+- **Proven is not correct.** It means your tests depend on the code. Whether they demand the right behaviour is still your call.
+- **A new function counts as proven once something calls it.** The weak spots show whether anything checks its result.
+- **Planted bugs are simple.** They are operator, boolean and number edits. Some survivors are harmless.
 - **Diff rules are heuristics.** They can miss tricks and can flag legitimate code.
-- **It costs test runs:** a few for the experiments, plus one per changed file, one or two
-  per block and one per planted bug. For slow suites use `--fast`, `--max-probes`,
-  `--max-mutants`, or `--jobs` (only if your tests do not share ports or databases).
 - **HTML and CSS are not probed.**
-- **The scratch copy holds what git tracks**, plus untracked files that are not ignored.
-  `node_modules`, `.venv` and `venv` are shared automatically. Use `--link` for other
-  ignored folders and `--setup` for build steps.
-- **Tested mainly on Linux**, with Python `unittest`, `cargo test`, `go test` and
-  `node --test`. CI also covers macOS; on Windows only the unit tests run.
+- **The scratch copy holds what git tracks**, plus untracked files that are not ignored. `node_modules`, `.venv` and `venv` are shared automatically.
+- **Use `--jobs` only if your tests do not share ports or databases.**
+- **Tested mainly on Linux.** CI also covers macOS. On Windows only the unit tests run.
 
-## FAQ
+## ❓ FAQ
 
-**Isn't this code coverage?** Coverage tells you a line ran. Verprax tells you whether
-anything fails when the line is gone or wrong. A test that calls your code and asserts
-nothing gives full coverage and a list of surviving bugs.
+<details>
+<summary><b>Isn't this code coverage?</b></summary>
 
-**Isn't this mutation testing?** Planted bugs are mutation testing, kept to your changed
-lines and to a few edits that are valid in most languages. A dedicated mutation tool for
-your language will go deeper. Verprax adds the control, the old-versus-new experiments,
-the block-level proof and the diff rules, around whatever test command you already have.
+Coverage tells you a line ran. Verprax tells you whether anything fails when the line is gone or wrong. A test that calls your code and asserts nothing gives full coverage and a list of surviving bugs.
+</details>
 
-**Does my code go anywhere?** No. Verprax makes no network requests. Your tests do whatever
-they normally do.
+<details>
+<summary><b>Isn't this mutation testing?</b></summary>
 
-**What happened to the old Verprax MCP server?** Version 0.4 replaced it. It is in the git
-history; see the [changelog](CHANGELOG.md).
+Planted bugs are mutation testing, limited to your changed lines and a few edits that work in most languages. A dedicated mutation tool for your language goes deeper. Verprax adds the control, the old-versus-new runs, block proof and diff rules around the test command you already have.
+</details>
+
+<details>
+<summary><b>Does it use AI, or send my code anywhere?</b></summary>
+
+No. It is fixed rules and your own tests. It makes no network requests. Your tests do whatever they normally do.
+</details>
+
+<details>
+<summary><b>Will it change my code?</b></summary>
+
+No. Even `--slim` only writes a patch file for you to review.
+</details>
+
+<details>
+<summary><b>What happened to the old Verprax MCP server?</b></summary>
+
+Version 0.4 replaced it. It is in the git history; see the [changelog](CHANGELOG.md).
+</details>
+
+## 🛠 Contributing
+
+Issues and pull requests are welcome. [CONTRIBUTING.md](CONTRIBUTING.md) explains how to build and test.
+
+Good places to help:
+
+- 🐛 Planted bugs for more languages and constructs
+- 🪟 End-to-end tests on Windows
+- 📦 Release binaries and a one-command installer
+- 🎯 Running only the tests that touch a block, to cut run time
+- 🧭 Trying it on your codebase and [reporting what it got wrong](https://github.com/kunalmalvi/Verprax/issues/new)
+
+Report security problems privately, as described in [SECURITY.md](SECURITY.md). Everyone taking part is expected to follow the [code of conduct](CODE_OF_CONDUCT.md).
+
+## 📄 License
+
+[Apache 2.0](LICENSE).
 
 ---
 
 <p align="center">
-  <a href="CONTRIBUTING.md">Contributing</a> ·
-  <a href="SECURITY.md">Security</a> ·
-  <a href="CHANGELOG.md">Changelog</a> ·
-  <a href="LICENSE">Apache 2.0</a>
+  <b>If Verprax catches your agent once, <a href="https://github.com/kunalmalvi/Verprax">give it a ⭐</a> so others can find it.</b>
 </p>

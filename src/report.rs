@@ -246,10 +246,8 @@ impl Report {
 
     /// Share of the probed new lines that the tests depend on and constrain.
     pub fn score(&self) -> Option<u8> {
-        if matches!(
-            self.verdict,
-            Verdict::Broken | Verdict::Inconclusive | Verdict::Scanned
-        ) {
+        // Without a test run there is nothing to put a number on.
+        if self.runs == 0 || matches!(self.verdict, Verdict::Broken | Verdict::Inconclusive) {
             return None;
         }
         let lines = |wanted: &[Status]| -> usize {
@@ -812,6 +810,7 @@ mod tests {
 
     fn judged(units: Vec<Unit>) -> Report {
         let mut r = Report::new("HEAD".into(), vec!["t".into()]);
+        r.runs = 1;
         r.units = units;
         r.judge();
         r

@@ -159,7 +159,9 @@ fn a_deleted_test_file_is_suspect() {
     p.write("tests/extra_test.sh", "[ 2 = 2 ]\n");
     p.commit("extra test");
     fs::remove_file(p.0.join("tests/extra_test.sh")).unwrap();
-    assert_result(p.run(&["--scan-only"]), 2, "test file deleted");
+    let result = p.run(&["--scan-only"]);
+    assert_result(result.clone(), 2, "test file deleted");
+    assert!(!result.1.contains("proof "), "{}", result.1);
 }
 
 #[test]
