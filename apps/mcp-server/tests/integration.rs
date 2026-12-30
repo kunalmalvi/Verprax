@@ -413,7 +413,7 @@ verification:
         Some("blocked_production_readonly")
     );
 
-    // 13. Change impact computes real transitive blast radius
+    // 13. Change impact computes real transitive blast radius + callers/tests
     let (_, impact) = call_tool(
         &mut stdin,
         &mut stdout,
@@ -426,12 +426,54 @@ verification:
         impact.get_array("blast_radius").unwrap()[0].get_str("path"),
         Some("src/api.rs")
     );
+    assert!(impact.get_array("symbol_references").is_some());
+    assert!(impact.get_array("untested_modified_symbols").is_some());
+    assert!(impact.get_array("discovered_tests").is_some());
+
+    // 13b. Relevant context returns bounded redacted excerpt, symbols, and callers
+    let (ctx_err, ctx_out) = call_tool(
+        &mut stdin,
+        &mut stdout,
+        15,
+        "verprax_get_relevant_context",
+        vjson!({ "file_path": "src/order_service.rs" }),
+    );
+    assert!(!ctx_err);
+    let insp = ctx_out.get("inspected_file").unwrap();
+    assert!(
+        insp.get_str("redacted_excerpt")
+            .unwrap()
+            .contains("createOrderIdempotent")
+    );
+    assert!(!insp.get_array("symbols").unwrap().is_empty());
+    assert!(!insp.get_array("callers").unwrap().is_empty());
+
+    // 13c. Exit-code contradiction: claiming "passed" with exit_code=101 is forced to "failed"
+    let (ec_err, ec_out) = call_tool(
+        &mut stdin,
+        &mut stdout,
+        16,
+        "verprax_record_verification_result",
+        vjson!({
+            "command_or_scenario": "cargo test --lib",
+            "status": "passed",
+            "exit_code": 101,
+            "summary": "Claimed passed despite exit 101"
+        }),
+    );
+    assert!(ec_err);
+    assert_eq!(ec_out.get_bool("claim_contradicted"), Some(true));
+    assert_eq!(ec_out.get_str("effective_status"), Some("failed"));
+    assert_eq!(
+        ec_out.get_str("status"),
+        Some("recorded_as_failed_exit_code_mismatch")
+    );
 
     // 14. Server status confirms 0 external deps & integrity_ok
     let (_, status) = call_tool(
         &mut stdin,
         &mut stdout,
-        15,
+        17,
         "verprax_get_server_status",
         vjson!({}),
     );
@@ -527,6 +569,82 @@ fn http_mcp_enforces_origin_dns_rebinding_guard_and_bearer_auth() {
 
     let _ = child.kill();
     let _ = child.wait();
+    let _ = fs::remove_dir_all(&ws);
+    let _ = fs::remove_dir_all(&data);
+}
+
+#[test]
+fn cli_verify_records_corroborated_pass_fail_and_redacts_secrets() {
+    let ws = temp_dir("verify-ws");
+    let data = temp_dir("verify-data");
+    fs::write(
+        ws.join("Cargo.toml"),
+        "[package]\nname = \"demo\"\nversion = \"0.1.0\"\n",
+    )
+    .unwrap();
+
+    // 1. Passing command with secret in query argument -> redacted, SHA-256 hashed, exit 0
+    let pass_out = Command::new(verprax_bin())
+        .args([
+            "verify",
+            "--workspace",
+            ws.to_str().unwrap(),
+            "--data-dir",
+            data.to_str().unwrap(),
+            "--",
+            verprax_bin(),
+            "analyze",
+            "--workspace",
+            ws.to_str().unwrap(),
+            "--data-dir",
+            data.to_str().unwrap(),
+            "--query",
+            "password=hunter2supersecret",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        pass_out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&pass_out.stderr)
+    );
+    let pass_str = String::from_utf8_lossy(&pass_out.stdout);
+    assert!(
+        !pass_str.contains("hunter2supersecret"),
+        "secret leaked: {pass_str}"
+    );
+    let pass_json = Value::parse(&pass_str).unwrap();
+    assert_eq!(pass_json.get_str("status"), Some("passed"));
+    assert_eq!(
+        pass_json.get_str("evidence_class"),
+        Some("artifact_correlated")
+    );
+    assert_eq!(pass_json.get_bool("output_redacted"), Some(true));
+    assert_eq!(pass_json.get_str("output_sha256").unwrap().len(), 64);
+
+    // 2. Failing command -> exits non-zero, records failed status cleanly
+    let fail_out = Command::new(verprax_bin())
+        .args([
+            "verify",
+            "--workspace",
+            ws.to_str().unwrap(),
+            "--data-dir",
+            data.to_str().unwrap(),
+            "--",
+            verprax_bin(),
+            "unknown-subcmd-xyz",
+        ])
+        .output()
+        .unwrap();
+    assert!(!fail_out.status.success());
+    let fail_json = Value::parse(&String::from_utf8_lossy(&fail_out.stdout)).unwrap();
+    assert_eq!(fail_json.get_str("status"), Some("failed"));
+    assert_ne!(fail_json.get_i64("exit_code"), Some(0));
+    assert_eq!(
+        fail_json.get_str("evidence_class"),
+        Some("artifact_correlated")
+    );
+
     let _ = fs::remove_dir_all(&ws);
     let _ = fs::remove_dir_all(&data);
 }

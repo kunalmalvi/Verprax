@@ -13,7 +13,9 @@ pub use contracts::{
     parse_and_validate_contract, synthesize_contract_yaml,
 };
 pub use discovery::{
-    TraceSpanNode, TraceTimeline, build_behaviour_graph, build_trace_timeline, discover_workflows,
+    RuntimeAnomaly, ServiceHealth, TraceSpanNode, TraceTimeline, build_behaviour_graph,
+    build_trace_timeline, compute_service_health, detect_dependency_cycles,
+    detect_runtime_anomalies, discover_workflows,
 };
 pub use retrieval::{
     ChangeRiskAssessment, PreparedScenarioExecution, RankedIntelligenceItem, RootCauseHypothesis,
@@ -267,5 +269,186 @@ verification:
         assert_eq!(hyp[0].candidate_file, "src/order_service.rs");
         assert_eq!(hyp[0].confidence, "high");
         assert_eq!(hyp[0].evidence_class, EvidenceClass::RuntimeObserved);
+    }
+
+    #[test]
+    fn detects_n_plus_one_error_rate_latency_outlier_and_cycles() {
+        let mut events = vec![
+            make_ev(
+                "tn1",
+                "root",
+                None,
+                "api",
+                "GET /items",
+                1000,
+                120,
+                EventStatus::Success,
+            ),
+            make_ev(
+                "tn1",
+                "q1",
+                Some("root"),
+                "db",
+                "SELECT item",
+                1001,
+                10,
+                EventStatus::Success,
+            ),
+            make_ev(
+                "tn1",
+                "q2",
+                Some("root"),
+                "db",
+                "SELECT item",
+                1012,
+                10,
+                EventStatus::Success,
+            ),
+            make_ev(
+                "tn1",
+                "q3",
+                Some("root"),
+                "db",
+                "SELECT item",
+                1023,
+                10,
+                EventStatus::Error,
+            ),
+            make_ev(
+                "tn1",
+                "q4",
+                Some("root"),
+                "db",
+                "SELECT item",
+                1034,
+                150,
+                EventStatus::Success,
+            ),
+            make_ev(
+                "tn1",
+                "q5",
+                Some("root"),
+                "db",
+                "SELECT item",
+                1050,
+                10,
+                EventStatus::Success,
+            ),
+            // Cycle: svc-a -> svc-b -> svc-a
+            make_ev(
+                "tc1",
+                "c1",
+                None,
+                "svc-a",
+                "opA",
+                2000,
+                20,
+                EventStatus::Success,
+            ),
+            make_ev(
+                "tc1",
+                "c2",
+                Some("c1"),
+                "svc-b",
+                "opB",
+                2005,
+                15,
+                EventStatus::Success,
+            ),
+            make_ev(
+                "tc1",
+                "c3",
+                Some("c2"),
+                "svc-a",
+                "opA",
+                2010,
+                5,
+                EventStatus::Success,
+            ),
+        ];
+        // Add one more error on db so error rate >= 20%
+        events.push(make_ev(
+            "tn1",
+            "q6",
+            Some("root"),
+            "db",
+            "SELECT item",
+            1065,
+            10,
+            EventStatus::Error,
+        ));
+
+        let health = compute_service_health("ws-1", &events);
+        let db_health = health.iter().find(|h| h.service == "db").unwrap();
+        assert_eq!(db_health.call_count, 6);
+        assert_eq!(db_health.error_count, 2);
+        assert_eq!(db_health.p99_ms, 150);
+
+        let anomalies = detect_runtime_anomalies("ws-1", &events);
+        assert!(anomalies.iter().any(|a| a.kind == "n_plus_one"));
+        assert!(anomalies.iter().any(|a| a.kind == "high_error_rate"));
+        assert!(anomalies.iter().any(|a| a.kind == "latency_outlier"));
+        assert!(anomalies.iter().any(|a| a.kind == "dependency_cycle"));
+
+        let graph = build_behaviour_graph("ws-1", &events);
+        let cycles = detect_dependency_cycles(&graph);
+        assert!(!cycles.is_empty());
+    }
+
+    #[test]
+    fn enforces_contract_latency_sla_and_prohibited_secret_invariants() {
+        let yaml = r#"
+schema_version: "1.0"
+contract:
+  id: "checkout"
+  name: "Checkout SLA"
+  version: 1
+scope:
+  services: ["checkout-svc"]
+  environments: ["testing"]
+requirements:
+  - id: "req-sla"
+    actions:
+      - operation: "POST /checkout"
+    expected: ["Responds <= 50ms"]
+    prohibited: ["Must not leak authorization secret"]
+    severity: "critical"
+verification:
+  methods: ["api"]
+"#;
+        let doc = parse_and_validate_contract(yaml).parsed.unwrap();
+
+        let slow_ev = make_ev(
+            "t-slow",
+            "s1",
+            None,
+            "checkout-svc",
+            "POST /checkout",
+            1000,
+            120,
+            EventStatus::Success,
+        );
+        let (v_slow, st_slow) = evaluate_contract_against_runtime(&doc, &[slow_ev], &[]);
+        assert!(!v_slow);
+        assert_eq!(st_slow[0].status, "runtime_observed_fail");
+        assert!(st_slow[0].notes.contains("Latency SLA violated"));
+
+        let mut leak_ev = make_ev(
+            "t-leak",
+            "s2",
+            None,
+            "checkout-svc",
+            "POST /checkout",
+            2000,
+            20,
+            EventStatus::Success,
+        );
+        leak_ev.attributes.insert(
+            "debug.header".into(),
+            verprax_core::json::Value::from("Bearer raw_unredacted_token_12345"),
+        );
+        let (v_leak, st_leak) = evaluate_contract_against_runtime(&doc, &[leak_ev], &[]);
+        assert!(!v_leak);
+        assert!(st_leak[0].notes.contains("unredacted secret"));
     }
 }

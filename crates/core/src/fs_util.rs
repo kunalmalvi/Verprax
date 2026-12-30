@@ -136,12 +136,13 @@ impl FileLockGuard {
                     });
                 }
                 Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
-                    // Recover stale lock files older than 30 seconds
-                    if let Ok(meta) = fs::metadata(lock_path)
-                        && let Ok(modified) = meta.modified()
-                        && let Ok(age) = modified.elapsed()
-                        && age.as_secs() > 30
-                    {
+                    // Recover stale lock files immediately if owning PID is gone (Unix) or older than 30s
+                    let owner_dead = is_lock_owner_dead(lock_path);
+                    let aged_out = fs::metadata(lock_path)
+                        .and_then(|m| m.modified())
+                        .and_then(|t| t.elapsed().map_err(io::Error::other))
+                        .is_ok_and(|age| age.as_secs() > 30);
+                    if owner_dead || aged_out {
                         let _ = fs::remove_file(lock_path);
                         continue;
                     }
@@ -163,4 +164,19 @@ impl Drop for FileLockGuard {
     fn drop(&mut self) {
         let _ = fs::remove_file(&self.path);
     }
+}
+
+fn is_lock_owner_dead(lock_path: &Path) -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        if Path::new("/proc").is_dir()
+            && let Ok(raw) = fs::read_to_string(lock_path)
+            && let Ok(pid) = raw.trim().parse::<u32>()
+            && pid > 0
+        {
+            return !Path::new(&format!("/proc/{pid}")).exists();
+        }
+    }
+    let _ = lock_path;
+    false
 }

@@ -11,7 +11,8 @@ use verprax_domain::{
 };
 use verprax_intelligence::{
     assess_change_impact, build_behaviour_graph, build_trace_timeline,
-    compare_chronological_events, compute_change_risk, correlate_failure_evidence,
+    compare_chronological_events, compute_change_risk, compute_service_health,
+    correlate_failure_evidence, detect_dependency_cycles, detect_runtime_anomalies,
     discover_workflows, evaluate_contract_against_runtime, generate_contract_scenarios,
     generate_deterministic_scenarios, generate_failure_reproduction_scenarios,
     parse_and_validate_contract, prepare_scenario_for_harness, query_project_intelligence,
@@ -23,10 +24,12 @@ use verprax_security::{
 };
 use verprax_store::LocalStore;
 use verprax_workspace::{
-    WorkspaceProfile, compute_blast_radius, find_relevant_workspace_files, git_diff_stat,
-    infer_targeted_test_commands, mine_git_co_changes, modified_symbols_from_diff,
-    profile_workspace, read_safe_workspace_file, resolve_workspace_root,
-    search_workspace_symbols_and_content, verify_and_parse_artifact,
+    WorkspaceProfile, compute_blast_radius, discover_related_tests, extract_file_symbols,
+    find_relevant_workspace_files, find_symbol_references, git_diff_stat,
+    infer_targeted_test_commands, mine_git_co_changes, mine_git_hotspots,
+    modified_symbols_from_diff, profile_workspace, read_safe_workspace_file,
+    recent_commits_for_files, resolve_workspace_root, search_workspace_symbols_and_content,
+    verify_and_parse_artifact,
 };
 
 pub const SERVER_NAME: &str = "verprax-mcp-server";
@@ -667,11 +670,40 @@ impl AppContext {
         let inspected = if let Some(fp) = args.get_str("file_path") {
             match read_safe_workspace_file(root, Path::new(fp)) {
                 Ok(content) => {
-                    signals.extend(audit_prompt_injection_signals(&content));
+                    let norm_fp = fp.replace('\\', "/");
+                    let file_signals = audit_prompt_injection_signals(&content);
+                    signals.extend(file_signals.clone());
+                    let total_lines = content.lines().count();
+                    let raw_excerpt = content
+                        .lines()
+                        .take(120)
+                        .enumerate()
+                        .map(|(i, l)| format!("{:>4}: {}", i + 1, l))
+                        .collect::<Vec<_>>()
+                        .join("\n");
+                    let (redacted_excerpt, redacted_kinds) = redact_text(&raw_excerpt);
+                    let was_redacted = !redacted_kinds.is_empty();
+                    let syms_raw = extract_file_symbols(&norm_fp, &content);
+                    let syms_json: Vec<Value> = syms_raw.iter().map(|s| s.to_json()).collect();
+                    let sym_report = find_symbol_references(root, &syms_raw, 25);
+                    let callers_json: Vec<Value> =
+                        sym_report.references.iter().map(|r| r.to_json()).collect();
+                    let related_tests_json: Vec<Value> =
+                        discover_related_tests(root, std::slice::from_ref(&norm_fp), 15)
+                            .iter()
+                            .map(|t| t.to_json())
+                            .collect();
                     Some(vjson!({
-                        "path": fp,
+                        "path": norm_fp,
                         "bytes": (content.len()),
-                        "line_count": (content.lines().count()),
+                        "line_count": total_lines,
+                        "truncated": (total_lines > 120),
+                        "secrets_redacted": was_redacted,
+                        "redacted_excerpt": redacted_excerpt,
+                        "symbols": syms_json,
+                        "callers": callers_json,
+                        "related_tests": related_tests_json,
+                        "prompt_injection_signals": file_signals,
                         "evidence_class": (EvidenceClass::Inferred.as_str())
                     }))
                 }
@@ -751,6 +783,14 @@ impl AppContext {
             .map(|w| w.to_json())
             .collect();
         let graph = build_behaviour_graph(&ws_id, &events);
+        let anomalies: Vec<Value> = detect_runtime_anomalies(&ws_id, &events)
+            .iter()
+            .map(|a| a.to_json())
+            .collect();
+        let service_health: Vec<Value> = compute_service_health(&ws_id, &events)
+            .iter()
+            .map(|h| h.to_json())
+            .collect();
         Ok((
             false,
             vjson!({
@@ -758,6 +798,8 @@ impl AppContext {
                 "workspace": { "id": (&ws_id), "slug": (&profile.workspace_slug) },
                 "evidence_class": (if events.is_empty() { EvidenceClass::Unknown.as_str() } else { EvidenceClass::RuntimeObserved.as_str() }),
                 "workflows": workflows,
+                "anomalies": anomalies,
+                "service_health": service_health,
                 "graph_summary": { "nodes": (graph.nodes.len()), "edges": (graph.edges.len()) }
             }),
         ))
@@ -794,6 +836,11 @@ impl AppContext {
         let (ws_id, profile) = self.resolve_active_profile()?;
         let events = self.store.list_events(&ws_id, 1000);
         let graph = build_behaviour_graph(&ws_id, &events);
+        let cycles = detect_dependency_cycles(&graph);
+        let health: Vec<Value> = compute_service_health(&ws_id, &events)
+            .iter()
+            .map(|h| h.to_json())
+            .collect();
         let edges: Vec<Value> = graph
             .edges
             .iter()
@@ -811,6 +858,8 @@ impl AppContext {
                 "status": "success",
                 "workspace": { "id": (&ws_id) },
                 "observed_edges": edges,
+                "dependency_cycles": cycles,
+                "service_health": health,
                 "inferred_frameworks": (profile.frameworks),
                 "monorepo_packages": (profile.monorepo_packages)
             }),
@@ -883,13 +932,35 @@ impl AppContext {
         let (ws_id, _) = self.resolve_active_profile()?;
         let events = self.store.get_trace_events(&ws_id, trace_id);
         match build_trace_timeline(trace_id, &events) {
-            Some(tl) => Ok((
-                false,
-                vjson!({
-                    "status": "success",
-                    "timeline": (UntrustedEvidenceEnvelope::wrap(EvidenceClass::RuntimeObserved, tl.to_json(), vec![]).to_json())
-                }),
-            )),
+            Some(tl) => {
+                let mut op_counts: BTreeMap<String, usize> = BTreeMap::new();
+                for sp in &tl.spans {
+                    *op_counts
+                        .entry(format!("{}:{}", sp.service_name, sp.normalized_operation))
+                        .or_insert(0) += 1;
+                }
+                let mut repeated: Vec<(String, usize)> =
+                    op_counts.into_iter().filter(|(_, c)| *c >= 4).collect();
+                repeated.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+                let repeated_json: Vec<Value> = repeated
+                    .into_iter()
+                    .map(|(op, count)| vjson!({ "operation": op, "count": (count as i64) }))
+                    .collect();
+                let slowest_self = tl
+                    .spans
+                    .iter()
+                    .max_by_key(|s| s.self_time_ms)
+                    .map(|s| s.to_json());
+                Ok((
+                    false,
+                    vjson!({
+                        "status": "success",
+                        "repeated_operations": repeated_json,
+                        "slowest_self_time_span": slowest_self,
+                        "timeline": (UntrustedEvidenceEnvelope::wrap(EvidenceClass::RuntimeObserved, tl.to_json(), vec![]).to_json())
+                    }),
+                ))
+            }
             None => Ok((
                 false,
                 vjson!({ "status": "not_found", "trace_id": trace_id, "span_count": 0 }),
@@ -976,15 +1047,32 @@ impl AppContext {
         let root = Path::new(&profile.root_path);
 
         let diff_stat = git_diff_stat(root);
-        let modified_symbols: Vec<Value> = modified_symbols_from_diff(root, &changed)
+        let modified_symbols_raw = modified_symbols_from_diff(root, &changed);
+        let modified_symbols: Vec<Value> =
+            modified_symbols_raw.iter().map(|s| s.to_json()).collect();
+        let symbol_report = find_symbol_references(root, &modified_symbols_raw, 40);
+        let sym_refs_json: Vec<Value> = symbol_report
+            .references
             .iter()
-            .map(|s| s.to_json())
+            .map(|r| r.to_json())
             .collect();
         let blast_items = compute_blast_radius(root, &changed, 25);
         let blast_paths: Vec<String> = blast_items.iter().map(|b| b.path.clone()).collect();
         let blast_json: Vec<Value> = blast_items.iter().map(|b| b.to_json()).collect();
         let co_changes = mine_git_co_changes(root, &changed, 12);
         let co_json: Vec<Value> = co_changes.iter().map(|c| c.to_json()).collect();
+        let hotspots_json: Vec<Value> = mine_git_hotspots(root, &changed, 12)
+            .iter()
+            .map(|h| h.to_json())
+            .collect();
+        let recent_commits_json: Vec<Value> = recent_commits_for_files(root, &changed, 8)
+            .iter()
+            .map(|c| c.to_json())
+            .collect();
+        let discovered_tests_json: Vec<Value> = discover_related_tests(root, &changed, 20)
+            .iter()
+            .map(|t| t.to_json())
+            .collect();
         let targeted_cmds = infer_targeted_test_commands(root, &changed, &profile.test_commands);
 
         let assessment =
@@ -1006,6 +1094,7 @@ impl AppContext {
                     "status": "success",
                     "workspace": { "id": (&ws_id), "slug": (&profile.workspace_slug) },
                     "modified_symbols": modified_symbols,
+                    "untested_modified_symbols": (symbol_report.untested_symbols),
                     "affected_services": (&assessment.affected_services),
                     "affected_workflows": (&assessment.affected_workflows),
                     "related_contracts": (&assessment.related_contracts),
@@ -1023,8 +1112,13 @@ impl AppContext {
                 "workspace": { "id": (&ws_id), "slug": (&profile.workspace_slug) },
                 "git_diff_stat": diff_stat,
                 "modified_symbols": modified_symbols,
+                "symbol_references": sym_refs_json,
+                "untested_modified_symbols": (symbol_report.untested_symbols),
                 "blast_radius": blast_json,
                 "git_co_change_hotspots": co_json,
+                "churn_hotspots": hotspots_json,
+                "recent_commits": recent_commits_json,
+                "discovered_tests": discovered_tests_json,
                 "risk_assessment": (risk.to_json()),
                 "targeted_test_commands": targeted_cmds,
                 "assessment": (assessment.to_json()),
@@ -1036,6 +1130,7 @@ impl AppContext {
     fn tool_verification_plan(&self, args: &Value) -> Result<(bool, Value), String> {
         let query = args.get_str("query").unwrap_or("").to_ascii_lowercase();
         let (ws_id, profile) = self.resolve_active_profile()?;
+        let root = Path::new(&profile.root_path);
         let vers = self.store.list_verification_results(&ws_id, 30);
         let contracts = self.store.list_contracts(&ws_id);
         let failed: Vec<Value> = vers
@@ -1059,11 +1154,14 @@ impl AppContext {
             })
             .map(|c| vjson!({ "key": (&c.contract_key), "name": (&c.name), "schema_valid": (c.schema_valid) }))
             .collect();
-        let mut cmds = infer_targeted_test_commands(
-            Path::new(&profile.root_path),
-            &profile.changed_files,
-            &profile.test_commands,
-        );
+        let discovered_tests: Vec<Value> = discover_related_tests(root, &profile.changed_files, 20)
+            .iter()
+            .map(|t| t.to_json())
+            .collect();
+        let modified_symbols_raw = modified_symbols_from_diff(root, &profile.changed_files);
+        let sym_report = find_symbol_references(root, &modified_symbols_raw, 25);
+        let mut cmds =
+            infer_targeted_test_commands(root, &profile.changed_files, &profile.test_commands);
         if cmds.is_empty() {
             cmds.push(
                 "Run relevant unit/integration tests via your native harness shell tool".into(),
@@ -1077,9 +1175,11 @@ impl AppContext {
                 "query_focus": (if query.is_empty() { None } else { Some(query) }),
                 "preferred_execution_mode": "native_harness_tools",
                 "recommended_commands": cmds,
+                "discovered_tests": discovered_tests,
+                "untested_modified_symbols": (sym_report.untested_symbols),
                 "historical_failures_to_retest": failed,
                 "unverified_contracts": unverified,
-                "post_execution_instruction": "Run tests via native harness tools, then call verprax_record_verification_result with real exit_code, summary, and any workspace JUnit XML/TAP/JSON artifact path for independent corroboration."
+                "post_execution_instruction": "Run tests via native harness tools (or `verprax verify -- <cmd>` locally), then call verprax_record_verification_result with real exit_code, summary, and any workspace JUnit XML/TAP/JSON artifact path for independent corroboration."
             }),
         ))
     }
@@ -1350,11 +1450,22 @@ impl AppContext {
             .iter()
             .map(|h| (h.path.clone(), h.line, h.score))
             .collect();
-        let hyps: Vec<Value> =
-            rank_root_cause_hypotheses(&hit_tuples, &failed_vers, &err_evs, &profile.changed_files)
-                .iter()
-                .map(|h| h.to_json())
-                .collect();
+        let hyps_raw =
+            rank_root_cause_hypotheses(&hit_tuples, &failed_vers, &err_evs, &profile.changed_files);
+        let top_files: Vec<String> = hyps_raw
+            .iter()
+            .take(5)
+            .map(|h| h.candidate_file.clone())
+            .collect();
+        let hyps: Vec<Value> = hyps_raw.iter().map(|h| h.to_json()).collect();
+        let anomalies: Vec<Value> = detect_runtime_anomalies(&ws_id, &events)
+            .iter()
+            .map(|a| a.to_json())
+            .collect();
+        let recent_commits: Vec<Value> = recent_commits_for_files(root, &top_files, 6)
+            .iter()
+            .map(|c| c.to_json())
+            .collect();
         let memory: Vec<Value> = self
             .store
             .search_behaviour_memory(&ws_id, Some(q), 10)
@@ -1379,6 +1490,8 @@ impl AppContext {
                 "status": "success",
                 "query": q,
                 "root_cause_hypotheses": (UntrustedEvidenceEnvelope::wrap(EvidenceClass::Inferred, Value::Array(hyps), vec![]).to_json()),
+                "runtime_anomalies": anomalies,
+                "recent_commits_for_candidates": recent_commits,
                 "code_hits": (UntrustedEvidenceEnvelope::wrap(EvidenceClass::Inferred, Value::Array(hits_json), vec![]).to_json()),
                 "runtime_error_spans": (UntrustedEvidenceEnvelope::wrap(EvidenceClass::RuntimeObserved, Value::Array(err_json), vec![]).to_json()),
                 "failed_verifications": (UntrustedEvidenceEnvelope::wrap(EvidenceClass::HarnessReported, Value::Array(fver_json), vec![]).to_json()),
@@ -1604,16 +1717,32 @@ impl AppContext {
             )
         };
 
-        // Independently catch forged "passed" claims when a verified on-disk test artifact reports failures!
+        // Independently catch forged "passed" claims when a verified on-disk test artifact reports failures
+        // OR when the reported process exit_code is non-zero.
+        let exit_code_val = args.get_i64("exit_code").map(|x| x as i32);
         let mut claim_contradicted = false;
+        let mut artifact_mismatch = false;
         if status == "passed" && failed_tests.unwrap_or(0) > 0 {
             status = "failed".into();
             claim_contradicted = true;
+            artifact_mismatch = true;
             evidence_class = EvidenceClass::ArtifactCorrelated;
             warnings.push(format!(
                 "CONTRADICTION DETECTED: Caller claimed 'passed', but on-disk artifact reported {} failing test(s) ({}). Status forced to 'failed'.",
                 failed_tests.unwrap_or(0),
                 failing_names.join(", ")
+            ));
+        }
+        if let Some(code) = exit_code_val
+            && code != 0
+            && args
+                .get_str("status")
+                .is_some_and(|s| s.eq_ignore_ascii_case("passed"))
+        {
+            status = "failed".into();
+            claim_contradicted = true;
+            warnings.push(format!(
+                "CONTRADICTION DETECTED: Caller claimed 'passed', but exit_code={code} is non-zero. Status forced to 'failed'."
             ));
         }
 
@@ -1639,7 +1768,7 @@ impl AppContext {
             working_directory: Some(profile.root_path.clone()),
             test_framework: args.get_str("test_framework").map(String::from),
             status: status.clone(),
-            exit_code: args.get_i64("exit_code").map(|x| x as i32),
+            exit_code: exit_code_val,
             duration_ms: args.get_i64("duration_ms").unwrap_or(0).max(0),
             git_branch: profile.git_branch.clone(),
             git_commit: profile.git_commit.clone(),
@@ -1655,78 +1784,31 @@ impl AppContext {
             recorded_at: now_rfc3339(),
         };
 
-        let record_id = self
-            .store
-            .record_verification_result(&record)
-            .map_err(|e| e.to_string())?;
-        let cmd_hash = sha256_hex(format!("{ws_id}:{cmd}").as_bytes());
-        let fail_id = format!("mem-fail-{}", &cmd_hash[..10]);
-        let fix_id = format!("mem-fix-{}", &cmd_hash[..10]);
-        if status == "failed" {
-            let _ = self.store.upsert_behaviour_memory(&BehaviourMemoryEntry {
-                id: fail_id,
-                workspace_id: ws_id.clone(),
-                kind: "failure_pattern".into(),
-                title: format!("Verification failed: {cmd}"),
-                summary: clean_summary,
-                evidence_class,
-                evidence_refs: vec![record_id.clone()],
-                confidence: "high".into(),
-                stale: false,
-                updated_at: now_rfc3339(),
-            });
-        } else if status == "passed" {
-            let _ = self.store.upsert_behaviour_memory(&BehaviourMemoryEntry {
-                id: fail_id,
-                workspace_id: ws_id.clone(),
-                kind: "resolved_failure".into(),
-                title: format!("Resolved failure: {cmd}"),
-                summary: format!("Later verified passing in {record_id}: {clean_summary}"),
-                evidence_class,
-                evidence_refs: vec![record_id.clone()],
-                confidence: "medium".into(),
-                stale: true,
-                updated_at: now_rfc3339(),
-            });
-            let _ = self.store.upsert_behaviour_memory(&BehaviourMemoryEntry {
-                id: fix_id,
-                workspace_id: ws_id.clone(),
-                kind: "verified_fix".into(),
-                title: format!("Verified passing: {cmd}"),
-                summary: clean_summary,
-                evidence_class,
-                evidence_refs: vec![record_id.clone()],
-                confidence: if evidence_class.is_independently_verified() {
-                    "high".into()
-                } else {
-                    "medium".into()
-                },
-                stale: false,
-                updated_at: now_rfc3339(),
-            });
-        }
-
-        // Re-evaluate Reality Contracts immediately with the new evidence!
-        self.sync_and_evaluate_contracts(&ws_id, root, &profile.contract_files);
-
-        let _ = self.store.record_audit(
-            Some(&ws_id),
+        let record_id = self.record_verification_and_learn(
+            &ws_id,
+            &profile,
+            &record,
             "mcp-harness",
-            "verification:record",
-            &record_id,
-            &status,
             vjson!({
                 "evidence_class": (evidence_class.as_str()),
                 "artifact_verification_status": verification_status,
                 "claim_contradicted": claim_contradicted,
                 "redacted_fields_count": (redacted_fields.len())
             }),
-        );
+        )?;
+
+        let result_status = if artifact_mismatch {
+            "recorded_as_failed_artifact_mismatch"
+        } else if claim_contradicted {
+            "recorded_as_failed_exit_code_mismatch"
+        } else {
+            "recorded"
+        };
 
         Ok((
             claim_contradicted,
             vjson!({
-                "status": (if claim_contradicted { "recorded_as_failed_artifact_mismatch" } else { "recorded" }),
+                "status": result_status,
                 "effective_status": (&status),
                 "claim_contradicted": claim_contradicted,
                 "verification_id": record_id,
@@ -1742,6 +1824,83 @@ impl AppContext {
                 "next_recommended_action": (if status == "failed" { "verprax_investigate_failure" } else { "verprax_get_completion_evidence" })
             }),
         ))
+    }
+
+    pub fn record_verification_and_learn(
+        &self,
+        ws_id: &str,
+        profile: &WorkspaceProfile,
+        record: &VerificationRecord,
+        actor: &str,
+        audit_meta: Value,
+    ) -> Result<String, String> {
+        let record_id = self
+            .store
+            .record_verification_result(record)
+            .map_err(|e| e.to_string())?;
+        let cmd_hash = sha256_hex(format!("{ws_id}:{}", record.command_or_scenario).as_bytes());
+        let fail_id = format!("mem-fail-{}", &cmd_hash[..10]);
+        let fix_id = format!("mem-fix-{}", &cmd_hash[..10]);
+        if record.status == "failed" {
+            let _ = self.store.upsert_behaviour_memory(&BehaviourMemoryEntry {
+                id: fail_id,
+                workspace_id: ws_id.to_string(),
+                kind: "failure_pattern".into(),
+                title: format!("Verification failed: {}", record.command_or_scenario),
+                summary: record.summary.clone(),
+                evidence_class: record.evidence_class,
+                evidence_refs: vec![record_id.clone()],
+                confidence: "high".into(),
+                stale: false,
+                updated_at: now_rfc3339(),
+            });
+        } else if record.status == "passed" {
+            let _ = self.store.upsert_behaviour_memory(&BehaviourMemoryEntry {
+                id: fail_id,
+                workspace_id: ws_id.to_string(),
+                kind: "resolved_failure".into(),
+                title: format!("Resolved failure: {}", record.command_or_scenario),
+                summary: format!("Later verified passing in {record_id}: {}", record.summary),
+                evidence_class: record.evidence_class,
+                evidence_refs: vec![record_id.clone()],
+                confidence: "medium".into(),
+                stale: true,
+                updated_at: now_rfc3339(),
+            });
+            let _ = self.store.upsert_behaviour_memory(&BehaviourMemoryEntry {
+                id: fix_id,
+                workspace_id: ws_id.to_string(),
+                kind: "verified_fix".into(),
+                title: format!("Verified passing: {}", record.command_or_scenario),
+                summary: record.summary.clone(),
+                evidence_class: record.evidence_class,
+                evidence_refs: vec![record_id.clone()],
+                confidence: if record.evidence_class.is_independently_verified() {
+                    "high".into()
+                } else {
+                    "medium".into()
+                },
+                stale: false,
+                updated_at: now_rfc3339(),
+            });
+        }
+
+        // Re-evaluate Reality Contracts immediately with the new evidence!
+        self.sync_and_evaluate_contracts(
+            ws_id,
+            Path::new(&profile.root_path),
+            &profile.contract_files,
+        );
+
+        let _ = self.store.record_audit(
+            Some(ws_id),
+            actor,
+            "verification:record",
+            &record_id,
+            &record.status,
+            audit_meta,
+        );
+        Ok(record_id)
     }
 
     fn tool_completion_evidence(&self) -> Result<(bool, Value), String> {

@@ -435,3 +435,247 @@ pub fn build_behaviour_graph(workspace_id: &str, events: &[CanonicalEvent]) -> B
         edges: edges.into_values().collect(),
     }
 }
+
+/// Detected runtime anomaly such as an N+1 query burst, high error rate, or tail-latency spike.
+#[derive(Debug, Clone)]
+pub struct RuntimeAnomaly {
+    pub kind: String, // n_plus_one | high_error_rate | latency_outlier | dependency_cycle
+    pub severity: String,
+    pub service_or_workflow: String,
+    pub summary: String,
+    pub evidence_trace_ids: Vec<String>,
+}
+
+impl RuntimeAnomaly {
+    pub fn to_json(&self) -> Value {
+        vjson!({
+            "kind": (&self.kind),
+            "severity": (&self.severity),
+            "service_or_workflow": (&self.service_or_workflow),
+            "summary": (&self.summary),
+            "evidence_trace_ids": (&self.evidence_trace_ids)
+        })
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct ServiceHealth {
+    pub service: String,
+    pub call_count: u64,
+    pub error_count: u64,
+    pub error_rate: f64,
+    pub p50_ms: u64,
+    pub p95_ms: u64,
+    pub p99_ms: u64,
+}
+
+impl ServiceHealth {
+    pub fn to_json(&self) -> Value {
+        vjson!({
+            "service": (&self.service),
+            "call_count": (self.call_count),
+            "error_count": (self.error_count),
+            "error_rate": ((self.error_rate * 10000.0).round() / 10000.0),
+            "p50_ms": (self.p50_ms),
+            "p95_ms": (self.p95_ms),
+            "p99_ms": (self.p99_ms)
+        })
+    }
+}
+
+/// Computes per-service call counts, error rates, and p50/p95/p99 latencies from observed spans.
+pub fn compute_service_health(workspace_id: &str, events: &[CanonicalEvent]) -> Vec<ServiceHealth> {
+    let mut by_svc: BTreeMap<&str, (u64, u64, Vec<u64>)> = BTreeMap::new();
+    for ev in events {
+        if !workspace_id.is_empty() && ev.workspace_id != workspace_id {
+            continue;
+        }
+        let entry = by_svc
+            .entry(ev.service_name.as_str())
+            .or_insert_with(|| (0, 0, Vec::new()));
+        entry.0 += 1;
+        if ev.status != EventStatus::Success {
+            entry.1 += 1;
+        }
+        entry.2.push(ev.duration_ms);
+    }
+    by_svc
+        .into_iter()
+        .map(|(svc, (calls, errs, mut durs))| {
+            durs.sort_unstable();
+            ServiceHealth {
+                service: svc.to_string(),
+                call_count: calls,
+                error_count: errs,
+                error_rate: if calls > 0 {
+                    errs as f64 / calls as f64
+                } else {
+                    0.0
+                },
+                p50_ms: percentile(&durs, 0.50),
+                p95_ms: percentile(&durs, 0.95),
+                p99_ms: percentile(&durs, 0.99),
+            }
+        })
+        .collect()
+}
+
+/// Detects N+1 duplicate child-span bursts, high error-rate services, latency outliers, and CALLS cycles.
+pub fn detect_runtime_anomalies(
+    workspace_id: &str,
+    events: &[CanonicalEvent],
+) -> Vec<RuntimeAnomaly> {
+    let mut anomalies = Vec::new();
+    let scoped: Vec<&CanonicalEvent> = events
+        .iter()
+        .filter(|e| workspace_id.is_empty() || e.workspace_id == workspace_id)
+        .collect();
+    if scoped.is_empty() {
+        return anomalies;
+    }
+
+    // 1. N+1 / duplicate child-span bursts (>= 4 identical service:operation calls in one trace)
+    let mut per_trace_op: BTreeMap<(&str, String), usize> = BTreeMap::new();
+    for ev in &scoped {
+        let key = (
+            ev.trace_id.as_str(),
+            format!("{}:{}", ev.service_name, ev.normalized_operation),
+        );
+        *per_trace_op.entry(key).or_insert(0) += 1;
+    }
+    let mut reported_n1: BTreeSet<String> = BTreeSet::new();
+    for ((tid, op_key), count) in per_trace_op {
+        if count >= 4 && reported_n1.insert(op_key.clone()) {
+            anomalies.push(RuntimeAnomaly {
+                kind: "n_plus_one".into(),
+                severity: if count >= 10 { "high" } else { "medium" }.into(),
+                service_or_workflow: op_key.clone(),
+                summary: format!(
+                    "Repeated operation '{op_key}' executed {count}x within single trace '{tid}' (possible N+1 query or retry storm)."
+                ),
+                evidence_trace_ids: vec![tid.to_string()],
+            });
+        }
+    }
+
+    // 2. High error rate & severe tail-latency outlier per service
+    let health = compute_service_health(workspace_id, events);
+    for sh in health {
+        if sh.call_count >= 3 && sh.error_rate >= 0.2 {
+            let traces: Vec<String> = scoped
+                .iter()
+                .filter(|e| e.service_name == sh.service && e.status != EventStatus::Success)
+                .take(5)
+                .map(|e| e.trace_id.clone())
+                .collect();
+            anomalies.push(RuntimeAnomaly {
+                kind: "high_error_rate".into(),
+                severity: if sh.error_rate >= 0.5 {
+                    "critical"
+                } else {
+                    "high"
+                }
+                .into(),
+                service_or_workflow: sh.service.clone(),
+                summary: format!(
+                    "Service '{}' has {:.1}% error rate ({}/{} calls failed).",
+                    sh.service,
+                    sh.error_rate * 100.0,
+                    sh.error_count,
+                    sh.call_count
+                ),
+                evidence_trace_ids: traces,
+            });
+        }
+        if sh.call_count >= 5 && sh.p99_ms > 100 && sh.p99_ms > sh.p50_ms.saturating_mul(3) {
+            anomalies.push(RuntimeAnomaly {
+                kind: "latency_outlier".into(),
+                severity: "medium".into(),
+                service_or_workflow: sh.service.clone(),
+                summary: format!(
+                    "Service '{}' shows severe tail latency spike (p50={}ms, p95={}ms, p99={}ms).",
+                    sh.service, sh.p50_ms, sh.p95_ms, sh.p99_ms
+                ),
+                evidence_trace_ids: vec![],
+            });
+        }
+    }
+
+    // 3. Cycles in observed CALLS graph
+    let graph = build_behaviour_graph(workspace_id, events);
+    for cycle in detect_dependency_cycles(&graph) {
+        anomalies.push(RuntimeAnomaly {
+            kind: "dependency_cycle".into(),
+            severity: "high".into(),
+            service_or_workflow: cycle.join(" -> "),
+            summary: format!("Observed cyclic call chain: {}", cycle.join(" -> ")),
+            evidence_trace_ids: vec![],
+        });
+    }
+
+    anomalies
+}
+
+/// Detects directed cycles in the observed `CALLS` edges of a `BehaviourGraph` via DFS.
+pub fn detect_dependency_cycles(graph: &BehaviourGraph) -> Vec<Vec<String>> {
+    let mut adj: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
+    for edge in &graph.edges {
+        if edge.relation == RelationshipKind::Calls {
+            adj.entry(edge.source.as_str())
+                .or_default()
+                .push(edge.target.as_str());
+        }
+    }
+    let mut state: BTreeMap<&str, u8> = BTreeMap::new(); // 0=unvisited, 1=visiting, 2=done
+    let mut stack: Vec<&str> = Vec::new();
+    let mut cycles: Vec<Vec<String>> = Vec::new();
+    let mut seen_keys: BTreeSet<String> = BTreeSet::new();
+
+    for &node in adj.keys() {
+        if state.get(node).copied().unwrap_or(0) == 0 {
+            dfs_cycle(
+                node,
+                &adj,
+                &mut state,
+                &mut stack,
+                &mut cycles,
+                &mut seen_keys,
+            );
+        }
+    }
+    cycles.truncate(10);
+    cycles
+}
+
+fn dfs_cycle<'a>(
+    node: &'a str,
+    adj: &BTreeMap<&'a str, Vec<&'a str>>,
+    state: &mut BTreeMap<&'a str, u8>,
+    stack: &mut Vec<&'a str>,
+    cycles: &mut Vec<Vec<String>>,
+    seen_keys: &mut BTreeSet<String>,
+) {
+    state.insert(node, 1);
+    stack.push(node);
+    if let Some(neighbors) = adj.get(node) {
+        for &next in neighbors {
+            match state.get(next).copied().unwrap_or(0) {
+                0 => dfs_cycle(next, adj, state, stack, cycles, seen_keys),
+                1 => {
+                    if let Some(pos) = stack.iter().position(|&n| n == next) {
+                        let mut cyc: Vec<String> =
+                            stack[pos..].iter().map(|s| (*s).to_string()).collect();
+                        cyc.push(next.to_string());
+                        let key = cyc.join("->");
+                        if seen_keys.insert(key) && cycles.len() < 10 {
+                            cycles.push(cyc);
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    stack.pop();
+    state.insert(node, 2);
+}

@@ -2,6 +2,21 @@
 
 All notable changes to Verprax are documented in this file.
 
+## [Unreleased]
+
+### Added
+- **CLI-only `verprax verify`**: Executes `-- <PROGRAM> [ARGS...]` directly (no shell interpreter), hashes raw stdout+stderr with SHA-256, redacts secrets, parses JUnit/TAP/Cargo/JSON results, updates behaviour memory, re-evaluates Reality Contracts, and preserves process exit status (zero shell-execution tools exposed in MCP).
+- **Workspace analysis module (`crates/workspace/src/analysis.rs`)**: Word-bounded symbol caller/reference tracking, untested modified symbol detection, `git log` churn hotspots, recent commits per file, multi-language test discovery (Rust/Python/Go/JS/TS), dynamic Cargo monorepo package resolution, and bounded safe file excerpts.
+- **Runtime anomaly & health engine**: Per-service health metrics (call count, error rate, p50/p95/p99), N+1 duplicate child-span burst detection, high error-rate detection, tail-latency outlier detection, and DFS `CALLS`-graph dependency cycle detection.
+- **Enriched MCP tool outputs**: `verprax_get_relevant_context` returns bounded redacted excerpts, symbols, callers, and related tests; `verprax_discover_behaviour`, `verprax_get_system_dependencies`, `verprax_get_trace_details`, `verprax_analyze_change`, `verprax_get_verification_plan`, and `verprax_investigate_failure` surface the new runtime and code-graph signals.
+
+### Changed / Hardened
+- **`crates/core`**: Upgraded TOML validator for multiline strings/arrays, ISO dates, and radix integers; added Linux `/proc/<pid>` dead-PID stale-lock recovery.
+- **`crates/security`**: Wired `redact_kv_secrets` (plain-text and JSON `key=value` / `key: value` redaction with code-type skip list) into `redact_text`; blocked shortened (`127.1`, `169.254.1`) and dotted hex/octal IPv4 SSRF variants.
+- **`crates/intelligence`**: Enforced Reality Contract latency SLA budgets (`<= Nms` / `under N ms` / `within N ms`), prohibited unredacted-secret and `db.duplicate_key_violation` invariants, and p99 tail-latency / error-rate comparison findings.
+- **`verprax_record_verification_result`**: Added non-zero `exit_code` contradiction detection alongside on-disk test artifact contradiction detection.
+- Removed obsolete TypeScript-era engineering/refactor docs and dead `cargo` Dependabot ecosystem entry; updated `docs/development/building.md` MSRV to `1.94+`.
+
 ## [0.3.0] — 2026-12-30
 
 ### Removed

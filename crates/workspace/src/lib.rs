@@ -1,5 +1,11 @@
+pub mod analysis;
 pub mod artifacts;
 
+pub use analysis::{
+    DiscoveredTest, FileHotspot, RecentCommit, SymbolImpactReport, SymbolReference,
+    contains_ident_word, discover_related_tests, find_symbol_references, mine_git_hotspots,
+    read_safe_file_excerpt, recent_commits_for_files, resolve_cargo_package_name,
+};
 pub use artifacts::{ParsedArtifactSummary, verify_and_parse_artifact};
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
@@ -237,7 +243,7 @@ pub fn resolve_workspace_root(
     ))
 }
 
-fn canonical_or_self(path: &Path) -> PathBuf {
+pub(crate) fn canonical_or_self(path: &Path) -> PathBuf {
     path.canonicalize().unwrap_or_else(|_| path.to_path_buf())
 }
 
@@ -544,7 +550,7 @@ pub fn light_stem(word: &str) -> String {
     w
 }
 
-fn is_searchable_source_file(path: &Path) -> bool {
+pub(crate) fn is_searchable_source_file(path: &Path) -> bool {
     matches!(
         path.extension().and_then(|e| e.to_str()).unwrap_or(""),
         "rs" | "ts"
@@ -565,7 +571,11 @@ fn is_searchable_source_file(path: &Path) -> bool {
     )
 }
 
-fn walk_non_secret_files(root: &Path, max_files: usize, max_depth: usize) -> Vec<PathBuf> {
+pub(crate) fn walk_non_secret_files(
+    root: &Path,
+    max_files: usize,
+    max_depth: usize,
+) -> Vec<PathBuf> {
     let mut out = Vec::new();
     let mut stack = vec![(root.to_path_buf(), 0usize)];
     while let Some((dir, depth)) = stack.pop() {
@@ -1071,14 +1081,10 @@ pub fn infer_targeted_test_commands(
 
     for file in changed_files {
         let norm = file.replace('\\', "/");
-        if norm.starts_with("crates/")
-            && let Some(crate_dir) = norm.split('/').nth(1)
+        if norm.ends_with(".rs")
+            && let Some(pkg) = resolve_cargo_package_name(&canonical, &norm)
         {
-            push_unique(&mut cmds, &format!("cargo test -p verprax-{crate_dir}"));
-        } else if norm.starts_with("apps/mcp-server/") {
-            push_unique(&mut cmds, "cargo test -p verprax-mcp-server");
-        } else if norm.starts_with("tests/fixtures/order-service/") {
-            push_unique(&mut cmds, "cargo test -p verprax-fixture-order-service");
+            push_unique(&mut cmds, &format!("cargo test -p {pkg}"));
         } else if norm.ends_with(".py")
             && let Some(stem) = Path::new(&norm).file_stem().and_then(|s| s.to_str())
         {
@@ -1145,7 +1151,7 @@ pub fn read_safe_workspace_file(
         .map_err(|e| DomainError::NotFound(format!("unable to read workspace file: {e}")))
 }
 
-fn run_git_readonly(cwd: &Path, args: &[&str]) -> Option<String> {
+pub(crate) fn run_git_readonly(cwd: &Path, args: &[&str]) -> Option<String> {
     let output = Command::new("git")
         .args(args)
         .current_dir(cwd)

@@ -303,17 +303,60 @@ pub fn evaluate_contract_against_runtime(
                 .map(|e| e.trace_id.clone())
                 .collect();
 
-            if !err_spans.is_empty() {
+            // Evaluate prohibited invariants (unredacted secrets, duplicate key violations)
+            let mut violations = Vec::new();
+            for proh in &req.prohibited {
+                let pl = proh.to_ascii_lowercase();
+                if (pl.contains("secret") || pl.contains("authorization") || pl.contains("token"))
+                    && matched_spans
+                        .iter()
+                        .any(|ev| span_has_unredacted_secret(ev))
+                {
+                    violations.push(format!("Prohibited invariant violated: '{proh}' (unredacted secret pattern detected)"));
+                }
+                if pl.contains("duplicate")
+                    && matched_spans.iter().any(|ev| {
+                        ev.attributes
+                            .get("db.duplicate_key_violation")
+                            .and_then(Value::as_bool)
+                            == Some(true)
+                    })
+                {
+                    violations.push(format!("Prohibited invariant violated: '{proh}' (db.duplicate_key_violation=true observed)"));
+                }
+            }
+
+            // Evaluate explicit millisecond latency SLA parsed from `expected` strings (e.g., "<= 500ms")
+            let mut durs: Vec<u64> = matched_spans.iter().map(|e| e.duration_ms).collect();
+            durs.sort_unstable();
+            let p95_idx = ((durs.len() as f64) * 0.95).ceil() as usize;
+            let p95_ms = durs.get(p95_idx.saturating_sub(1)).copied().unwrap_or(0);
+            for exp in &req.expected {
+                if let Some(budget_ms) = extract_latency_budget_ms(exp)
+                    && p95_ms > budget_ms
+                {
+                    violations.push(format!(
+                        "Latency SLA violated: observed p95={p95_ms}ms exceeds declared budget <={budget_ms}ms ('{exp}')"
+                    ));
+                }
+            }
+
+            if !err_spans.is_empty() || !violations.is_empty() {
                 all_verified = false;
+                let mut note_parts = Vec::new();
+                if !err_spans.is_empty() {
+                    note_parts.push(format!(
+                        "{} of {} matching runtime span(s) ended in error/timeout.",
+                        err_spans.len(),
+                        matched_spans.len()
+                    ));
+                }
+                note_parts.extend(violations);
                 statuses.push(ContractRequirementStatus {
                     requirement_id: req.id.clone(),
                     status: "runtime_observed_fail".into(),
                     evidence_refs: refs,
-                    notes: format!(
-                        "{} of {} matching runtime span(s) ended in error/timeout.",
-                        err_spans.len(),
-                        matched_spans.len()
-                    ),
+                    notes: note_parts.join(" "),
                 });
             } else {
                 statuses.push(ContractRequirementStatus {
@@ -321,7 +364,7 @@ pub fn evaluate_contract_against_runtime(
                     status: "runtime_observed_pass".into(),
                     evidence_refs: refs,
                     notes: format!(
-                        "{} matching runtime span(s) succeeded with redaction enforced.",
+                        "{} matching runtime span(s) succeeded (p95={p95_ms}ms) with zero prohibited violations.",
                         matched_spans.len()
                     ),
                 });
@@ -496,4 +539,56 @@ fn extract_str_vec(arr: &[Value]) -> Vec<String> {
         .filter_map(Value::as_str)
         .map(String::from)
         .collect()
+}
+
+fn span_has_unredacted_secret(ev: &CanonicalEvent) -> bool {
+    for (k, v) in &ev.attributes {
+        let Some(s) = v.as_str() else {
+            continue;
+        };
+        if s.starts_with("[REDACTED:") {
+            continue;
+        }
+        let kl = k.to_ascii_lowercase();
+        let sl = s.to_ascii_lowercase();
+        if (kl.contains("authorization") && !s.is_empty())
+            || sl.contains("bearer ")
+            || s.contains("-----BEGIN ")
+            || s.starts_with("sk-")
+            || s.starts_with("ghp_")
+            || s.starts_with("AKIA")
+        {
+            return true;
+        }
+    }
+    false
+}
+
+/// Parses an explicit millisecond SLA threshold from contract expectation prose
+/// (e.g., `"p95 latency remains <= 500ms"`, `"responds under 250 ms"`).
+fn extract_latency_budget_ms(expectation: &str) -> Option<u64> {
+    let lower = expectation.to_ascii_lowercase();
+    if !(lower.contains("<=") || lower.contains("under ") || lower.contains("within ")) {
+        return None;
+    }
+    let bytes = lower.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i].is_ascii_digit() {
+            let start = i;
+            while i < bytes.len() && bytes[i].is_ascii_digit() {
+                i += 1;
+            }
+            let num: u64 = lower[start..i].parse().ok()?;
+            let mut j = i;
+            while j < bytes.len() && bytes[j] == b' ' {
+                j += 1;
+            }
+            if lower[j..].starts_with("ms") && num > 0 {
+                return Some(num);
+            }
+        }
+        i += 1;
+    }
+    None
 }

@@ -163,6 +163,44 @@ pub fn compare_behaviour(
                             "Latency shifts may reflect host contention; re-verify under steady load."
                                 .into(),
                     });
+                } else if cand_wf.p99_duration_ms > base_wf.p99_duration_ms.saturating_mul(3)
+                    && cand_wf.p99_duration_ms > 200
+                {
+                    findings.push(BehaviourFinding {
+                        id: format!("diff-p99-{}", findings.len() + 1),
+                        classification: RegressionKind::PotentialRegression,
+                        summary: format!(
+                            "p99 tail latency spiked >3x ({}ms -> {}ms) in '{name}'",
+                            base_wf.p99_duration_ms, cand_wf.p99_duration_ms
+                        ),
+                        workflow_name: (*name).to_string(),
+                        baseline_value: format!("{}ms p99", base_wf.p99_duration_ms),
+                        candidate_value: format!("{}ms p99", cand_wf.p99_duration_ms),
+                        baseline_samples: base_wf.observation_count,
+                        candidate_samples: cand_wf.observation_count,
+                        evidence_trace_ids: cand_wf.sample_trace_ids.clone(),
+                        confidence_notes:
+                            "Investigate retries, lock contention, or GC pauses on slowest traces."
+                                .into(),
+                    });
+                } else if base_wf.error_rate > cand_wf.error_rate + 0.05 {
+                    findings.push(BehaviourFinding {
+                        id: format!("diff-imp-{}", findings.len() + 1),
+                        classification: RegressionKind::ExpectedDifference,
+                        summary: format!(
+                            "Error rate improved from {:.1}% to {:.1}% in '{name}'",
+                            base_wf.error_rate * 100.0,
+                            cand_wf.error_rate * 100.0
+                        ),
+                        workflow_name: (*name).to_string(),
+                        baseline_value: format!("{:.1}%", base_wf.error_rate * 100.0),
+                        candidate_value: format!("{:.1}%", cand_wf.error_rate * 100.0),
+                        baseline_samples: base_wf.observation_count,
+                        candidate_samples: cand_wf.observation_count,
+                        evidence_trace_ids: cand_wf.sample_trace_ids.clone(),
+                        confidence_notes: "Measured reliability improvement between windows."
+                            .into(),
+                    });
                 }
             }
         }

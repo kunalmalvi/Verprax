@@ -6,20 +6,26 @@ use std::collections::HashSet;
 use std::fs;
 use std::net::SocketAddr;
 use std::path::PathBuf;
-use std::process::ExitCode;
+use std::process::{Command, ExitCode};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tools::{AUTHORITATIVE_TOOL_COUNT, AppContext, REPOSITORY_URL, SERVER_NAME, SERVER_VERSION};
+use verprax_core::crypto::{sha256_hex, short_id};
 use verprax_core::json::Value;
 use verprax_core::log;
+use verprax_core::time::now_rfc3339;
 use verprax_core::vjson;
+use verprax_domain::{EvidenceClass, VerificationRecord};
 use verprax_installation::{HarnessTarget, install_harness, uninstall_harness};
-use verprax_security::RedactionPolicy;
+use verprax_security::{RedactionPolicy, redact_text};
 use verprax_store::LocalStore;
 use verprax_telemetry::{
     ingest_otlp_batch, parse_otlp_json_payload, parse_otlp_logs_payload, start_otlp_receiver,
+};
+use verprax_workspace::artifacts::{
+    parse_cargo_text_output, parse_json_test_report, parse_junit_xml, parse_tap,
 };
 use verprax_workspace::{profile_workspace, resolve_workspace_root};
 
@@ -60,6 +66,11 @@ COMMANDS:
                   --workspace <PATH>
                   --query <TEXT>
                   --data-dir <PATH>
+    verify      Execute a test command directly (no shell), hash stdout/stderr, redact, parse results, and record corroboration
+                  --workspace <PATH>
+                  --data-dir <PATH>
+                  --affected-file <PATH>     (repeatable; defaults to git changed files)
+                  -- <PROGRAM> [ARGS...]
     backup      Create a CRC32-checksummed snapshot backup (refuses overwrite)
                   --output <PATH>
                   --data-dir <PATH>
@@ -106,7 +117,7 @@ fn main() -> ExitCode {
 
 fn run(args: Vec<String>) -> ExitCode {
     match dispatch(&args) {
-        Ok(()) => ExitCode::SUCCESS,
+        Ok(code) => code,
         Err(msg) => {
             eprintln!("error: {msg}");
             ExitCode::FAILURE
@@ -114,20 +125,21 @@ fn run(args: Vec<String>) -> ExitCode {
     }
 }
 
-fn dispatch(args: &[String]) -> Result<(), String> {
+fn dispatch(args: &[String]) -> Result<ExitCode, String> {
     let cmd = args[0].as_str();
     let rest = &args[1..];
 
     match cmd {
-        "serve" => cmd_serve(rest),
-        "install" => cmd_install(rest),
-        "uninstall" => cmd_uninstall(rest),
-        "doctor" => cmd_doctor(rest),
-        "ingest" => cmd_ingest(rest),
-        "analyze" => cmd_analyze(rest),
-        "backup" => cmd_backup(rest),
-        "restore" => cmd_restore(rest),
-        "prune" => cmd_prune(rest),
+        "serve" => cmd_serve(rest).map(|()| ExitCode::SUCCESS),
+        "install" => cmd_install(rest).map(|()| ExitCode::SUCCESS),
+        "uninstall" => cmd_uninstall(rest).map(|()| ExitCode::SUCCESS),
+        "doctor" => cmd_doctor(rest).map(|()| ExitCode::SUCCESS),
+        "ingest" => cmd_ingest(rest).map(|()| ExitCode::SUCCESS),
+        "analyze" => cmd_analyze(rest).map(|()| ExitCode::SUCCESS),
+        "verify" => cmd_verify(rest),
+        "backup" => cmd_backup(rest).map(|()| ExitCode::SUCCESS),
+        "restore" => cmd_restore(rest).map(|()| ExitCode::SUCCESS),
+        "prune" => cmd_prune(rest).map(|()| ExitCode::SUCCESS),
         other => Err(format!(
             "unknown subcommand '{other}' (run `verprax --help`)"
         )),
@@ -503,4 +515,170 @@ fn cmd_prune(args: &[String]) -> Result<(), String> {
         .to_json_pretty()
     );
     Ok(())
+}
+
+fn cmd_verify(args: &[String]) -> Result<ExitCode, String> {
+    let mut workspace: Option<PathBuf> = None;
+    let mut data_dir: Option<PathBuf> = None;
+    let mut affected_files: Vec<String> = Vec::new();
+    let mut cmd_args: Option<&[String]> = None;
+
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--" => {
+                cmd_args = Some(&args[i + 1..]);
+                break;
+            }
+            "--workspace" => {
+                workspace = Some(PathBuf::from(take_opt_value(args, &mut i, "--workspace")?))
+            }
+            "--data-dir" => {
+                data_dir = Some(PathBuf::from(take_opt_value(args, &mut i, "--data-dir")?))
+            }
+            "--affected-file" => affected_files
+                .push(take_opt_value(args, &mut i, "--affected-file")?.replace('\\', "/")),
+            other => {
+                return Err(format!(
+                    "unknown flag for verify: '{other}' (use `-- <PROGRAM> [ARGS...]`)"
+                ));
+            }
+        }
+        i += 1;
+    }
+
+    let exec_slice = cmd_args
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| "verify requires `-- <PROGRAM> [ARGS...]`".to_string())?;
+    let program = &exec_slice[0];
+    let prog_args = &exec_slice[1..];
+    let cmd_display = exec_slice.join(" ");
+
+    let store = LocalStore::open_local(data_dir).map_err(|e| e.to_string())?;
+    let ctx = AppContext {
+        store,
+        workspace_hint: workspace,
+    };
+    let (ws_id, profile) = ctx.resolve_active_profile()?;
+    if affected_files.is_empty() {
+        affected_files = profile.changed_files.clone();
+    }
+
+    let started = Instant::now();
+    // Execute directly without invoking a shell interpreter
+    let output = Command::new(program)
+        .args(prog_args)
+        .current_dir(&profile.root_path)
+        .output()
+        .map_err(|e| format!("failed executing '{program}': {e}"))?;
+    let elapsed_ms = started.elapsed().as_millis() as i64;
+    let exit_code = output.status.code().unwrap_or(-1);
+
+    let mut combined_bytes = Vec::with_capacity(output.stdout.len() + output.stderr.len() + 1);
+    combined_bytes.extend_from_slice(&output.stdout);
+    if !output.stdout.is_empty() && !output.stderr.is_empty() {
+        combined_bytes.push(b'\n');
+    }
+    combined_bytes.extend_from_slice(&output.stderr);
+
+    let digest = sha256_hex(&combined_bytes);
+    let raw_text = String::from_utf8_lossy(&combined_bytes);
+    let (format, tests_total, tests_failed, failing_names) =
+        if raw_text.contains("<testsuite") || raw_text.contains("<testsuites") {
+            let (t, f, n) = parse_junit_xml(&raw_text);
+            ("junit_xml", Some(t), Some(f), n)
+        } else if raw_text.lines().any(|l| l.starts_with("TAP version")) {
+            let (t, f, n) = parse_tap(&raw_text);
+            ("tap", Some(t), Some(f), n)
+        } else if raw_text.contains("test result:")
+            && (raw_text.contains("passed;") || raw_text.contains("failed;"))
+        {
+            let (t, f, n) = parse_cargo_text_output(&raw_text);
+            ("cargo_test_output", Some(t), Some(f), n)
+        } else if let Some((t, f, n)) = parse_json_test_report(&raw_text) {
+            ("json_report", Some(t), Some(f), n)
+        } else {
+            ("raw_output", None, None, vec![])
+        };
+
+    let (clean_cmd, _) = redact_text(&cmd_display);
+    let (redacted_text, redacted_kinds) = redact_text(&raw_text);
+    let was_redacted = !redacted_kinds.is_empty();
+    let redacted_output: String = redacted_text.chars().take(4000).collect();
+
+    let passed = exit_code == 0 && tests_failed.unwrap_or(0) == 0;
+    let status = if passed { "passed" } else { "failed" };
+    let summary = match (tests_total, tests_failed) {
+        (Some(t), Some(f)) => format!(
+            "CLI verify {status} (exit_code={exit_code}, {elapsed_ms}ms, {format}: {t} total, {f} failed)"
+        ),
+        _ => format!("CLI verify {status} (exit_code={exit_code}, {elapsed_ms}ms)"),
+    };
+
+    let record = VerificationRecord {
+        id: short_id("ver"),
+        workspace_id: ws_id.clone(),
+        source: "cli_verify".into(),
+        command_or_scenario: clean_cmd.clone(),
+        working_directory: Some(profile.root_path.clone()),
+        test_framework: Some(format.into()),
+        status: status.into(),
+        exit_code: Some(exit_code),
+        duration_ms: elapsed_ms,
+        git_branch: profile.git_branch.clone(),
+        git_commit: profile.git_commit.clone(),
+        summary: summary.clone(),
+        redacted_output,
+        affected_files: affected_files.clone(),
+        artifact_refs: vec!["stdout+stderr:verprax-verify".into()],
+        artifact_sha256: Some(digest.clone()),
+        artifact_tests_total: tests_total,
+        artifact_tests_failed: tests_failed,
+        failing_test_names: failing_names.clone(),
+        evidence_class: EvidenceClass::ArtifactCorrelated,
+        recorded_at: now_rfc3339(),
+    };
+
+    let record_id = ctx.record_verification_and_learn(
+        &ws_id,
+        &profile,
+        &record,
+        "cli-verify",
+        vjson!({
+            "evidence_class": (EvidenceClass::ArtifactCorrelated.as_str()),
+            "exit_code": exit_code,
+            "output_format": format,
+            "output_redacted": was_redacted,
+            "artifact_sha256": (&digest)
+        }),
+    )?;
+
+    println!(
+        "{}",
+        vjson!({
+            "status": status,
+            "verification_id": record_id,
+            "workspace_id": ws_id,
+            "command": clean_cmd,
+            "exit_code": exit_code,
+            "duration_ms": elapsed_ms,
+            "evidence_class": (EvidenceClass::ArtifactCorrelated.as_str()),
+            "independently_verified": true,
+            "output_format": format,
+            "output_sha256": digest,
+            "output_redacted": was_redacted,
+            "tests_total": (tests_total.map(|x| x as i64)),
+            "tests_failed": (tests_failed.map(|x| x as i64)),
+            "failing_test_names": failing_names,
+            "affected_files": affected_files,
+            "summary": summary
+        })
+        .to_json_pretty()
+    );
+
+    if passed {
+        Ok(ExitCode::SUCCESS)
+    } else {
+        Ok(ExitCode::FAILURE)
+    }
 }
