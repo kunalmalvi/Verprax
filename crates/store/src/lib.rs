@@ -3,7 +3,7 @@ use std::fs::{self, OpenOptions};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
-use verprax_core::crypto::{crc32, short_id};
+use verprax_core::crypto::{crc32, sha256_hex, short_id};
 use verprax_core::fs_util::{FileLockGuard, atomic_write_bytes, default_data_dir};
 use verprax_core::json::Value;
 use verprax_core::time::{now_rfc3339, parse_rfc3339_to_unix_ms, rfc3339_days_ago};
@@ -18,6 +18,122 @@ const COMPACT_AFTER_RECORDS: usize = 2_000;
 const COMPACT_AFTER_BYTES: u64 = 4 * 1024 * 1024;
 const MAX_EVENTS_PER_WORKSPACE: usize = 10_000;
 const MAX_AUDIT_ENTRIES: usize = 5_000;
+const GENESIS_RECEIPT_HASH: &str =
+    "0000000000000000000000000000000000000000000000000000000000000000";
+
+/// Tamper-evident hash-chained execution receipt sealing a `VerificationRecord`.
+#[derive(Debug, Clone)]
+pub struct ExecutionReceipt {
+    pub seq: u64,
+    pub verification_id: String,
+    pub workspace_id: String,
+    pub command_sha256: String,
+    pub status: String,
+    pub exit_code: Option<i32>,
+    pub evidence_class: String,
+    pub artifact_sha256: Option<String>,
+    pub git_commit: Option<String>,
+    pub recorded_at: String,
+    pub prev_receipt_sha256: String,
+    pub receipt_sha256: String,
+}
+
+impl ExecutionReceipt {
+    fn compute_hash(&self) -> String {
+        let exit_s = self.exit_code.map(|c| c.to_string()).unwrap_or_default();
+        let art_s = self.artifact_sha256.as_deref().unwrap_or("");
+        let git_s = self.git_commit.as_deref().unwrap_or("");
+        let canonical = format!(
+            "v1|{}|{}|{}|{}|{}|{exit_s}|{}|{art_s}|{git_s}|{}|{}",
+            self.seq,
+            self.verification_id,
+            self.workspace_id,
+            self.command_sha256,
+            self.status,
+            self.evidence_class,
+            self.recorded_at,
+            self.prev_receipt_sha256
+        );
+        sha256_hex(canonical.as_bytes())
+    }
+
+    pub fn seal_from_record(seq: u64, prev_hash: &str, ver: &VerificationRecord) -> Self {
+        let mut receipt = Self {
+            seq,
+            verification_id: ver.id.clone(),
+            workspace_id: ver.workspace_id.clone(),
+            command_sha256: sha256_hex(ver.command_or_scenario.as_bytes()),
+            status: ver.status.clone(),
+            exit_code: ver.exit_code,
+            evidence_class: ver.evidence_class.as_str().to_string(),
+            artifact_sha256: ver.artifact_sha256.clone(),
+            git_commit: ver.git_commit.clone(),
+            recorded_at: ver.recorded_at.clone(),
+            prev_receipt_sha256: prev_hash.to_string(),
+            receipt_sha256: String::new(),
+        };
+        receipt.receipt_sha256 = receipt.compute_hash();
+        receipt
+    }
+
+    pub fn to_json(&self) -> Value {
+        vjson!({
+            "seq": (self.seq),
+            "verification_id": (&self.verification_id),
+            "workspace_id": (&self.workspace_id),
+            "command_sha256": (&self.command_sha256),
+            "status": (&self.status),
+            "exit_code": (self.exit_code.map(|c| c as i64)),
+            "evidence_class": (&self.evidence_class),
+            "artifact_sha256": (self.artifact_sha256.clone()),
+            "git_commit": (self.git_commit.clone()),
+            "recorded_at": (&self.recorded_at),
+            "prev_receipt_sha256": (&self.prev_receipt_sha256),
+            "receipt_sha256": (&self.receipt_sha256)
+        })
+    }
+
+    pub fn from_json(v: &Value) -> Option<Self> {
+        Some(Self {
+            seq: v.get_u64("seq")?,
+            verification_id: v.get_str("verification_id")?.to_string(),
+            workspace_id: v.get_str("workspace_id")?.to_string(),
+            command_sha256: v.get_str("command_sha256")?.to_string(),
+            status: v.get_str("status")?.to_string(),
+            exit_code: v.get_i64("exit_code").map(|x| x as i32),
+            evidence_class: v.get_str("evidence_class")?.to_string(),
+            artifact_sha256: v.get_str("artifact_sha256").map(String::from),
+            git_commit: v.get_str("git_commit").map(String::from),
+            recorded_at: v.get_str("recorded_at")?.to_string(),
+            prev_receipt_sha256: v.get_str("prev_receipt_sha256")?.to_string(),
+            receipt_sha256: v.get_str("receipt_sha256")?.to_string(),
+        })
+    }
+}
+
+/// Result of cryptographically verifying the entire receipt hash chain against stored records.
+#[derive(Debug, Clone)]
+pub struct ReceiptChainReport {
+    pub ok: bool,
+    pub receipt_count: usize,
+    pub head_sha256: String,
+    pub tampered_at_seq: Option<u64>,
+    pub tampered_verification_id: Option<String>,
+    pub reason: Option<String>,
+}
+
+impl ReceiptChainReport {
+    pub fn to_json(&self) -> Value {
+        vjson!({
+            "ok": (self.ok),
+            "receipt_count": (self.receipt_count as i64),
+            "head_sha256": (&self.head_sha256),
+            "tampered_at_seq": (self.tampered_at_seq),
+            "tampered_verification_id": (self.tampered_verification_id.clone()),
+            "reason": (self.reason.clone())
+        })
+    }
+}
 
 #[derive(Debug, Clone)]
 struct StoreState {
@@ -31,6 +147,7 @@ struct StoreState {
     contracts: BTreeMap<String, StoredContract>,
     scenarios: BTreeMap<String, StoredScenario>,
     verifications: Vec<VerificationRecord>,
+    receipts: Vec<ExecutionReceipt>,
     audit_logs: Vec<AuditEntry>,
     retention_runs: Vec<Value>,
 }
@@ -48,6 +165,7 @@ impl Default for StoreState {
             contracts: BTreeMap::new(),
             scenarios: BTreeMap::new(),
             verifications: Vec::new(),
+            receipts: Vec::new(),
             audit_logs: Vec::new(),
             retention_runs: Vec::new(),
         }
@@ -110,6 +228,14 @@ impl StoreState {
             }
             "insert_verification" => {
                 if let Some(ver) = VerificationRecord::from_json(data) {
+                    let prev_hash = self
+                        .receipts
+                        .last()
+                        .map(|r| r.receipt_sha256.as_str())
+                        .unwrap_or(GENESIS_RECEIPT_HASH);
+                    let seq = self.receipts.len() as u64 + 1;
+                    let receipt = ExecutionReceipt::seal_from_record(seq, prev_hash, &ver);
+                    self.receipts.push(receipt);
                     self.verifications.push(ver);
                 }
             }
@@ -209,6 +335,11 @@ impl StoreState {
             .iter()
             .map(VerificationRecord::to_json)
             .collect();
+        let receipts: Vec<Value> = self
+            .receipts
+            .iter()
+            .map(ExecutionReceipt::to_json)
+            .collect();
         let audit_logs: Vec<Value> = self.audit_logs.iter().map(AuditEntry::to_json).collect();
         vjson!({
             "schema_version": (self.schema_version),
@@ -219,6 +350,7 @@ impl StoreState {
             "contracts": (contracts),
             "scenarios": (scenarios),
             "verifications": (verifications),
+            "receipts": (receipts),
             "audit_logs": (audit_logs),
             "retention_runs": (self.retention_runs.clone())
         })
@@ -282,6 +414,13 @@ impl StoreState {
                 }
             }
         }
+        if let Some(arr) = v.get_array("receipts") {
+            for item in arr {
+                if let Some(rc) = ExecutionReceipt::from_json(item) {
+                    s.receipts.push(rc);
+                }
+            }
+        }
         if let Some(arr) = v.get_array("audit_logs") {
             for item in arr {
                 if let Some(au) = AuditEntry::from_json(item) {
@@ -295,6 +434,135 @@ impl StoreState {
         Ok(s)
     }
 
+    fn verify_receipt_chain(&self) -> ReceiptChainReport {
+        // Legacy snapshots written before receipt chaining existed stay readable cleanly.
+        if self.receipts.is_empty() && self.verifications.is_empty() {
+            return ReceiptChainReport {
+                ok: true,
+                receipt_count: 0,
+                head_sha256: GENESIS_RECEIPT_HASH.into(),
+                tampered_at_seq: None,
+                tampered_verification_id: None,
+                reason: None,
+            };
+        }
+        if self.receipts.is_empty() && !self.verifications.is_empty() {
+            return ReceiptChainReport {
+                ok: true,
+                receipt_count: 0,
+                head_sha256: GENESIS_RECEIPT_HASH.into(),
+                tampered_at_seq: None,
+                tampered_verification_id: None,
+                reason: Some(format!(
+                    "legacy snapshot contains {} pre-receipt verification record(s)",
+                    self.verifications.len()
+                )),
+            };
+        }
+        let ver_by_id: BTreeMap<&str, &VerificationRecord> = self
+            .verifications
+            .iter()
+            .map(|v| (v.id.as_str(), v))
+            .collect();
+        let mut expected_prev = GENESIS_RECEIPT_HASH;
+        let mut seen_ids = BTreeSet::new();
+        for (idx, rc) in self.receipts.iter().enumerate() {
+            let expected_seq = idx as u64 + 1;
+            if rc.seq != expected_seq {
+                return ReceiptChainReport {
+                    ok: false,
+                    receipt_count: self.receipts.len(),
+                    head_sha256: expected_prev.into(),
+                    tampered_at_seq: Some(rc.seq),
+                    tampered_verification_id: Some(rc.verification_id.clone()),
+                    reason: Some(format!(
+                        "sequence break: expected seq={expected_seq}, found seq={}",
+                        rc.seq
+                    )),
+                };
+            }
+            if rc.prev_receipt_sha256 != expected_prev {
+                return ReceiptChainReport {
+                    ok: false,
+                    receipt_count: self.receipts.len(),
+                    head_sha256: expected_prev.into(),
+                    tampered_at_seq: Some(rc.seq),
+                    tampered_verification_id: Some(rc.verification_id.clone()),
+                    reason: Some("prev_receipt_sha256 chain link broken".into()),
+                };
+            }
+            let recomputed = rc.compute_hash();
+            if recomputed != rc.receipt_sha256 {
+                return ReceiptChainReport {
+                    ok: false,
+                    receipt_count: self.receipts.len(),
+                    head_sha256: expected_prev.into(),
+                    tampered_at_seq: Some(rc.seq),
+                    tampered_verification_id: Some(rc.verification_id.clone()),
+                    reason: Some("receipt_sha256 digest mismatch".into()),
+                };
+            }
+            let Some(ver) = ver_by_id.get(rc.verification_id.as_str()) else {
+                return ReceiptChainReport {
+                    ok: false,
+                    receipt_count: self.receipts.len(),
+                    head_sha256: rc.receipt_sha256.clone(),
+                    tampered_at_seq: Some(rc.seq),
+                    tampered_verification_id: Some(rc.verification_id.clone()),
+                    reason: Some("sealed verification record missing from store".into()),
+                };
+            };
+            let cmd_sha = sha256_hex(ver.command_or_scenario.as_bytes());
+            if ver.status != rc.status
+                || ver.exit_code != rc.exit_code
+                || ver.artifact_sha256 != rc.artifact_sha256
+                || ver.evidence_class.as_str() != rc.evidence_class
+                || ver.git_commit != rc.git_commit
+                || cmd_sha != rc.command_sha256
+            {
+                return ReceiptChainReport {
+                    ok: false,
+                    receipt_count: self.receipts.len(),
+                    head_sha256: rc.receipt_sha256.clone(),
+                    tampered_at_seq: Some(rc.seq),
+                    tampered_verification_id: Some(rc.verification_id.clone()),
+                    reason: Some(format!(
+                        "verification record '{}' was modified after sealing",
+                        rc.verification_id
+                    )),
+                };
+            }
+            seen_ids.insert(rc.verification_id.as_str());
+            expected_prev = rc.receipt_sha256.as_str();
+        }
+        // Detect unsealed verification records injected directly into storage
+        if let Some(extra) = self
+            .verifications
+            .iter()
+            .find(|v| !seen_ids.contains(v.id.as_str()))
+        {
+            return ReceiptChainReport {
+                ok: false,
+                receipt_count: self.receipts.len(),
+                head_sha256: expected_prev.into(),
+                tampered_at_seq: None,
+                tampered_verification_id: Some(extra.id.clone()),
+                reason: Some(format!(
+                    "unsealed verification record '{}' found outside receipt chain",
+                    extra.id
+                )),
+            };
+        }
+        ReceiptChainReport {
+            ok: true,
+            receipt_count: self.receipts.len(),
+            head_sha256: expected_prev.into(),
+            tampered_at_seq: None,
+            tampered_verification_id: None,
+            reason: None,
+        }
+    }
+
     fn verify_invariants(&self) -> bool {
         // Every workspace_by_root entry points to an existing workspace with matching root_path
         for (root, id) in &self.workspace_by_root {
@@ -306,7 +574,7 @@ impl StoreState {
                 return false;
             }
         }
-        self.event_fingerprints.len() == self.events.len()
+        self.event_fingerprints.len() == self.events.len() && self.verify_receipt_chain().ok
     }
 }
 
@@ -828,6 +1096,11 @@ impl LocalStore {
         Ok(self.diagnostics())
     }
 
+    /// Cryptographically verifies the hash-chained execution receipt ledger against stored records.
+    pub fn verify_receipt_chain(&self) -> ReceiptChainReport {
+        self.with_read(StoreState::verify_receipt_chain)
+    }
+
     pub fn diagnostics(&self) -> StoreDiagnostics {
         self.refresh_if_external_change();
         let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
@@ -1085,5 +1358,60 @@ mod tests {
                 .evidence_class,
             EvidenceClass::ArtifactCorrelated
         );
+    }
+
+    #[test]
+    fn detects_tampered_verification_record_in_receipt_chain() {
+        let dir = temp_store_dir("receipt");
+        let store = LocalStore::open_local(Some(dir.clone())).unwrap();
+        let ver = VerificationRecord {
+            id: "ver-real-1".into(),
+            workspace_id: "ws-1".into(),
+            source: "cli_verify".into(),
+            command_or_scenario: "cargo test".into(),
+            working_directory: None,
+            test_framework: Some("cargo-test".into()),
+            status: "failed".into(),
+            exit_code: Some(101),
+            duration_ms: 55,
+            git_branch: Some("main".into()),
+            git_commit: Some("deadbeef".into()),
+            summary: "1 failed".into(),
+            redacted_output: String::new(),
+            affected_files: vec![],
+            artifact_refs: vec!["stdout+stderr:verprax-verify".into()],
+            artifact_sha256: Some("b".repeat(64)),
+            artifact_tests_total: Some(2),
+            artifact_tests_failed: Some(1),
+            failing_test_names: vec!["dup_check".into()],
+            evidence_class: EvidenceClass::ArtifactCorrelated,
+            recorded_at: now_rfc3339(),
+        };
+        store.record_verification_result(&ver).unwrap();
+        let ok_rep = store.verify_receipt_chain();
+        assert!(ok_rep.ok);
+        assert_eq!(ok_rep.receipt_count, 1);
+
+        // Compact to snapshot.json and tamper with verifications[0].status ("failed" -> "passed")
+        let _ = store.prune_expired_telemetry("ws-1", 30).unwrap();
+        drop(store);
+
+        let snap_path = dir.join("snapshot.json");
+        let raw = fs::read_to_string(&snap_path).unwrap();
+        let tampered = raw.replacen("\"status\":\"failed\"", "\"status\":\"passed\"", 1);
+        assert_ne!(raw, tampered);
+        fs::write(&snap_path, tampered).unwrap();
+
+        let reopened = LocalStore::open_local(Some(dir.clone())).unwrap();
+        let bad_rep = reopened.verify_receipt_chain();
+        assert!(!bad_rep.ok);
+        assert_eq!(bad_rep.tampered_at_seq, Some(1));
+        assert_eq!(
+            bad_rep.tampered_verification_id.as_deref(),
+            Some("ver-real-1")
+        );
+        assert!(!reopened.diagnostics().integrity_ok);
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

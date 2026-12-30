@@ -5,6 +5,8 @@ All notable changes to Verprax are documented in this file.
 ## [Unreleased]
 
 ### Added
+- **Zero-SDK loopback HTTP/1.1 flight recorder (`verprax record` / `crates/telemetry/src/recorder.rs`)**: Transparently proxies loopback traffic (production blocked unconditionally), extracts **zero-PII JSON structural DNA** (`{id:int,total:num}` + SHA-256, discarding all raw values), flags silent breaking `api_shape_drift` (`2xx -> 2xx`) and `non_idempotent_burst` (duplicate mutating payload within 5s) anomalies, and records real wire latency/status into `LocalStore`.
+- **Tamper-evident hash-chained execution receipts (`verprax receipt verify` / `crates/store/src/lib.rs`)**: Seals every `VerificationRecord` into an append-only SHA-256 chain (`prev_receipt_sha256` -> `receipt_sha256`). Editing or injecting a record breaks `verprax receipt verify` (`EXIT=1`), flags `diagnostics().integrity_ok = false`, and forces `ship_readiness` to `blocked` (`0/100`).
 - **Deterministic proof engine (`crates/intelligence/src/proof.rs`)**:
   - **Canonical error signature clustering** (`cluster_error_signatures`): Normalizes volatile tokens (UUIDs, hex IDs, timestamps, numbers, `k=v`, quotes) into stable SHA-256 `sig-<hex>` clusters and classifies each as `new_regression`, `known_recurring`, or `resolved` across chronological windows.
   - **Flaky test & stability matrix** (`analyze_verification_stability`): Detects same-commit pass/fail flaps, multi-run oscillation, regressions, recoveries, and persistent failures with `stability_score` and `flaky_test_names`.

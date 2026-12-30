@@ -1,56 +1,64 @@
 <p align="center">
   <a href="https://github.com/kunalmalvi/Verprax">
-    <img src="docs/assets/verprax-banner.svg" alt="Verprax — Autonomous Runtime Intelligence for AI Coding Agents" width="100%" />
+    <img src="docs/assets/verprax-blackbox.svg" alt="Verprax — Black-Box Flight Recorder and Tamper-Evident Proof Engine" width="100%" />
   </a>
 </p>
 
 <p align="center">
   <a href="https://github.com/kunalmalvi/Verprax/actions/workflows/ci.yml"><img src="https://github.com/kunalmalvi/Verprax/actions/workflows/ci.yml/badge.svg?branch=main" alt="CI" /></a>
   <a href="https://github.com/kunalmalvi/Verprax/actions/workflows/security.yml"><img src="https://github.com/kunalmalvi/Verprax/actions/workflows/security.yml/badge.svg?branch=main" alt="Security" /></a>
-  <img src="https://img.shields.io/badge/Rust-1.94%2B%20(Edition%202024)-DEA584?logo=rust&logoColor=white" alt="Rust 1.94+" />
-  <img src="https://img.shields.io/badge/crates.io%20deps-0-10B981" alt="Zero External Dependencies" />
-  <img src="https://img.shields.io/badge/unsafe%20code-forbidden-06B6D4" alt="Forbid Unsafe Code" />
-  <img src="https://img.shields.io/badge/MCP-31%20tools%20%7C%207%20resources%20%7C%207%20prompts-3B82F6" alt="MCP Surface" />
-  <a href="LICENSE"><img src="https://img.shields.io/badge/license-Apache--2.0-64748B" alt="Apache-2.0 License" /></a>
+  <img src="https://img.shields.io/badge/Rust-1.94%2B-F59E0B?logo=rust&logoColor=white" alt="Rust 1.94+" />
+  <img src="https://img.shields.io/badge/crates.io%20deps-0-14B8A6" alt="0 external deps" />
+  <img src="https://img.shields.io/badge/binary-2.3%20MB-292524" alt="2.3 MB binary" />
+  <img src="https://img.shields.io/badge/unsafe-forbidden-EF4444" alt="forbid unsafe" />
+  <a href="LICENSE"><img src="https://img.shields.io/badge/license-Apache--2.0-78716C" alt="Apache-2.0" /></a>
 </p>
-
-<h3 align="center">
-  The zero-dependency Rust proof engine that gives AI coding agents X-ray vision into your code, traces, tests, and reality — and refuses to let them fake "all green."
-</h3>
 
 <p align="center">
-  <a href="#why-verprax">Why Verprax</a> ·
-  <a href="#caught-red-handed">Live Proof</a> ·
-  <a href="#how-it-works">How It Works</a> ·
-  <a href="#what-makes-it-different">Superpowers</a> ·
-  <a href="#30-second-quick-start">Quick Start</a> ·
-  <a href="#security--trust">Security</a>
+  <a href="#the-three-forensic-exhibits">Exhibits</a> &nbsp;·&nbsp;
+  <a href="#launch-in-three-commands">Launch</a> &nbsp;·&nbsp;
+  <a href="#reality-contracts">Reality Contracts</a> &nbsp;·&nbsp;
+  <a href="#architecture">Architecture</a> &nbsp;·&nbsp;
+  <a href="#mcp-surface--reference">Reference</a>
 </p>
 
 ---
 
-## Why Verprax
+**Verprax is a flight data recorder for live software — built in pure Rust `std` with zero external dependencies.**
 
-AI coding agents are phenomenal at writing code — and dangerously confident at claiming it works. They edit one file without realizing three downstream callers break, declare `"status": "passed"` on top of a failing test artifact, miss N+1 queries and 5xx spans, and lose every lesson learned the moment the session closes.
+Code-reading tools inspect your **blueprint**. Guardrail tools remember your **rules**. **Verprax puts the running program on the witness stand.**
 
-**Verprax** sits locally inside your coding harness as a single **2.2 MB pure-Rust MCP server** and turns guesses into **cryptographically grounded, runtime-verified evidence**.
+Drop one **2.3 MB binary** in front of any local HTTP service, test command, or OpenTelemetry stream. Without installing a single SDK or running Docker, Verprax:
 
-| Without Verprax | With Verprax |
-| :--- | :--- |
-| Agent says *"All tests passed!"* — you hope it's true | **Contradictions caught automatically:** JUnit/TAP/Cargo/JSON SHA-256 artifacts or non-zero `exit_code` force `"passed"` → `"failed"` |
-| Edits blindly without caller or churn context | Maps `git diff` hunks to modified functions, callers, **untested symbols**, depth-3 BFS blast radius, churn hotspots, and related tests |
-| Bugs are investigated from scratch every session | Persistent CRC32-WAL memory remembers failing commands, resolved fixes, and **same-commit flaky tests** |
-| Logs and traces are noise | Reconstructs critical paths, leaf error spans, **N+1 bursts**, **cyclic calls**, p50/p95/p99 drift, and SHA-256 **error clusters** |
-| YAML specs rot silently | `verprax.reality.yaml` contracts are only marked verified when **real traces or corroborated artifacts** satisfy latency SLAs and invariants |
-| Heavy agent stacks pull 500+ packages & Docker | **Zero** external crates, **zero** C libraries, **zero** Node/Python, **zero** Docker, **zero** cloud accounts, **zero** API keys |
+1. **Intercepts live wire traffic** and distills every JSON response into **zero-PII structural DNA** (`{id:int,total:num}`) — catching silent breaking API drift and duplicate `POST` bursts while throwing away every secret, email, and literal value.
+2. **Cross-examines test claims against reality** — if an AI coding agent reports `"passed"` while `junit.xml` failed or `exit_code != 0`, Verprax overrides the verdict to `"failed"`.
+3. **Seals every execution in a SHA-256 hash chain** — edit one word in storage and `verprax receipt verify` immediately breaks, names the tampered ID, and locks `ship_readiness` to `BLOCKED (0/100)`.
+4. **Enforces living `verprax.reality.yaml` contracts** — latency SLAs (`<= 50ms`, `within 2s`), N+1 guards, secret-leak bans, and duplicate-key prohibitions verified strictly against real runtime evidence.
+
+> **Entire `Cargo.lock`: `1.4 KB`. External crates: `0`. C libraries: `0`. `unsafe` blocks: `0`. Cloud accounts: `0`.**
 
 ---
 
-## Caught Red-Handed
+## The Three Forensic Exhibits
 
-An AI agent calls `verprax_record_verification_result` claiming `"status": "passed"` and `"exit_code": 0` — while `junit.xml` on disk contains a failing test.
+Every line below is **verbatim output** produced by the real `verprax` binary.
 
-Here is the **verbatim JSON output** from the real `verprax` binary:
+### Exhibit A — Zero-SDK Wiretap: Silent API Drift & Double-Submit Caught (0 PII Stored)
+
+Put `verprax record` in front of any running API. No OpenTelemetry SDK. No code edits. No raw bodies written to disk.
+
+```text
+$ verprax record --listen 127.0.0.1:9000 --upstream 127.0.0.1:3000 --service shop
+
+2026-12-30T12:15:22.756Z [WARN] verprax: SHAPE DRIFT on GET /orders/:id (2xx): dna-44c16086d4ce ({id:int,total:num}) -> dna-4367587741c1 ({id:str,total_cents:int})
+2026-12-30T12:15:22.758Z [WARN] verprax: DUPLICATE MUTATION BURST on POST /checkout within 1ms (201->201)
+```
+
+Your API silently mutated `total: num` into `total_cents: int` and `id: int` into `id: str` — and accepted two identical `POST /checkout` mutations **1 ms apart** with `201 -> 201`. Verprax caught both over the loopback wire while storing **only** the structural type tree and body SHA-256 hash.
+
+### Exhibit B — Agent Claims `"passed"`, Artifact Proves `"failed"`
+
+An AI coding agent calls `verprax_record_verification_result` with `"status": "passed"` and `"exit_code": 0` while `junit.xml` on disk still contains a failing test:
 
 ```json
 {
@@ -63,231 +71,195 @@ Here is the **verbatim JSON output** from the real `verprax` binary:
   "claim_contradicted": true,
   "effective_status": "failed",
   "evidence_class": "artifact_correlated",
-  "failing_test_names": [
-    "orders::rejects_duplicate_checkout"
-  ],
-  "independently_verified": true,
-  "next_recommended_action": "verprax_investigate_failure",
-  "redacted_fields": [],
+  "failing_test_names": ["orders::rejects_duplicate_checkout"],
   "status": "recorded_as_failed_artifact_mismatch",
-  "verification_id": "ver-eefb647cc433",
   "verified_artifact_sha256": "0a2b4b48afa5389b110115f88b0522ada7cb783a3aa9163810d239d255077159"
 }
 ```
 
-> **No trust. Just hashes, parsers, telemetry, and deterministic math.**  
-> Self-reported runs stay labeled `harness_reported` until backed by verified on-disk artifacts, `verprax verify`, or live OTLP traces.
+### Exhibit C — Edit One Record on Disk, Break the Receipt Chain
 
----
+Every verification run is sealed into an append-only SHA-256 chain (`prev_receipt_sha256` -> `receipt_sha256`). Flipping `"status": "failed"` to `"status": "passed"` in `snapshot.json` fails immediately:
 
-## The Pure-Rust Zero-Dependency Flex
-
-<table align="center">
-  <tr>
-    <td align="center"><b>0</b><br/><sub>crates.io deps</sub></td>
-    <td align="center"><b>1.4 KB</b><br/><sub>entire Cargo.lock</sub></td>
-    <td align="center"><b>0</b><br/><sub>unsafe blocks</sub></td>
-    <td align="center"><b>2.2 MB</b><br/><sub>release binary</sub></td>
-    <td align="center"><b>0</b><br/><sub>MCP shell tools</sub></td>
-    <td align="center"><b>3 OSes</b><br/><sub>Linux · macOS · Win</sub></td>
-  </tr>
-</table>
-
-No Docker. No Postgres. No SQLite or `libsqlite3`. No `tokio`. No `openssl`. No Node.js. No Python. No LLM keys.  
-Verprax implements its own **RFC 8259 JSON**, **safe YAML subset**, **TOML editor/validator**, **FIPS 180-4 SHA-256**, **HMAC-SHA256**, **IEEE CRC32**, **HTTP/1.1 loopback server**, **strict JSON Schema validator**, **BM25 search**, **OTLP/HTTP JSON parser**, **JUnit/TAP/Cargo/JSON parser**, **linear-time secret redactor**, and **CRC32 WAL storage engine** purely on Rust `std` — compiling from clean in seconds.
-
----
-
-## How It Works
-
-```mermaid
-flowchart LR
-    subgraph Inputs["Real Local Signals"]
-      direction TB
-      A["Code, AST-lite Symbols<br/>&amp; Git History"]
-      B["OTLP Traces &amp; Logs<br/>POST /v1/traces · /v1/logs"]
-      C["Test Artifacts &amp; CLI<br/>JUnit · TAP · Cargo · JSON"]
-      D["Reality Contracts<br/>verprax.reality.yaml"]
-    end
-
-    subgraph Engine["Verprax — Pure Rust std (2.2 MB, 0 Deps)"]
-      direction TB
-      S["Security Firewall<br/>Secret Redactor · SSRF Guard<br/>Prompt-Injection Framing"]
-      I["Intelligence &amp; Proof Engine<br/>BM25 · Blast Radius · Trace Trees<br/>Anomaly · Flaky · Error Clustering"]
-      W["Crash-Safe Store<br/>CRC32 WAL + Atomic Snapshots<br/>Mtime-Coherent Cross-Process Lock"]
-      S --> I --> W
-    end
-
-    subgraph Output["Auditable Output"]
-      direction TB
-      R["Ship-Readiness Gate<br/>ready / warnings / blocked"]
-      P["Contradictions Caught<br/>&amp; Root-Cause Hypotheses"]
-    end
-
-    A --> S
-    B --> S
-    C --> S
-    D --> S
-    W --> R
-    W --> P
-    R --> H["Any MCP Coding Harness<br/>Claude Code · Codex · Cursor<br/>Windsurf · Gemini CLI · VS Code"]
-    P --> H
+```text
+$ verprax receipt verify
 ```
-
----
-
-## What Makes It Different
-
-### 1. Anti-Hallucination Verification & Direct `verprax verify`
-- Corroborates agent test claims against real workspace **JUnit XML, TAP, Cargo output, and JSON/NDJSON/Go reports** hashed with SHA-256.
-- Forces `"passed"` → `"failed"` whenever **either** an on-disk artifact reports failures **or** `exit_code` is non-zero.
-- Developers can run `verprax verify -- cargo test` directly from the CLI (no shell interpreter) to hash raw stdout+stderr, redact secrets, parse results, update memory, and re-evaluate contracts in one step.
-
-### 2. Evidence-Backed Ship-Readiness Gate
-- `verprax_get_completion_evidence` synthesizes **every** real signal into a deterministic verdict (`ready` | `ready_with_warnings` | `blocked`) with a numeric `readiness_score` (`0–100`), explicit `blockers`, `warnings`, `proof_checklist`, and `next_actions`.
-- Accounts for unresolved failures, violated Reality Contracts, critical runtime anomalies, new error signature clusters, flaky tests, uncovered changed files, untested modified functions, stale commits, and whether proof is merely `harness_reported`.
-
-### 3. Canonical Error Clustering & Same-Commit Flaky Test Detection
-- Collapses volatile runtime errors, logs, and failed test summaries (stripping UUIDs, hex IDs, timestamps, numbers, `k=v`, and quotes) into stable SHA-256 `sig-<hex>` clusters, flagging **`new_regression`** vs **`known_recurring`** vs **`resolved`** across chronological windows.
-- Tracks historical pass/fail oscillation per command and flags **true flaky tests** — including tests that pass **and** fail on the exact same `git_commit` — with `stability_score` and `flaky_test_names`.
-
-### 4. Deep Trace Anatomy & Automatic Anomaly Detection
-- Reconstructs hierarchical parent→child span trees with **self-time**, **critical path**, **repeated-operation burst detection**, and **root-cause leaf error span** localization.
-- Infers `EventStatus::Error` from HTTP `5xx` responses and `exception` span events even when OTel leaves `status.code` unset (`0`), captures `exception.type`, and enriches generic span names (`POST`, `HTTP`) from `http.route`/`url.path`.
-- Automatically surfaces **N+1 query bursts** (`>= 4x` in one trace), **high error rates**, **p99 tail-latency outliers**, and **DFS `CALLS`-graph dependency cycles**, plus whole-trace chronological two-proportion z-score regression checks (never slicing a distributed trace in half).
-
-### 5. Live Reality Contracts (`verprax.reality.yaml`)
-- Safe zero-dep YAML parser (rejects tabs, duplicate keys, anchors, and aliases).
-- Never marks a contract `runtime_verified` just because the YAML parses. Evaluates requirements against real spans and corroborated artifacts, enforcing **latency SLAs** (`<= 50ms`, `within 2s`), **unredacted-secret bans**, and **`db.duplicate_key_violation` prohibitions**.
-- Auto-drafts calibrated **`p95×1.5` SLA** contract YAML with N+1 guards straight from observed traces.
-
-### 6. Code, Callers, Blast Radius & Real Test Discovery
-- Parses `git diff --unified=0 HEAD` hunks to pinpoint modified symbols, finds word-bounded **callers/references**, flags **untested modified functions**, computes a **depth-3 transitive reverse-import blast radius**, and mines `git log` for **co-change coupling**, **churn hotspots**, and recent commits.
-- Discovers related tests across **Rust, Python, Go, and JS/TS** (by both path and content references) and resolves real Cargo monorepo `[package] name` values dynamically.
-
----
-
-## 30-Second Quick Start
-
-Requires **Rust 1.94+** (Edition 2024). Builds a single standalone binary with zero external downloads:
-
-```bash
-git clone https://github.com/kunalmalvi/Verprax.git
-cd Verprax
-cargo install --path apps/mcp-server
-```
-
-### Wire It Into Your Coding Harness (Non-Destructive)
-
-```bash
-verprax install --harness claude-code --dry-run   # preview exact diff
-verprax install --harness claude-code             # backs up, merges, validates, rolls back on error
-verprax doctor                                    # verify store integrity & detected workspace
-```
-
-Supported harnesses: `claude-code` · `codex` · `cursor` · `windsurf` · `gemini-cli` · `vscode` · `generic`  
-Remove only Verprax-owned entries and marked sections anytime: `verprax uninstall --harness claude-code`
-
-### Use It Straight From the CLI
-
-```bash
-verprax analyze                                   # diff symbols, callers, blast radius, hotspots, tests
-verprax verify -- cargo test --workspace          # execute directly, SHA-256 hash, redact & corroborate
-verprax serve --otlp-bind 127.0.0.1:4318          # STDIO MCP + live OTLP /v1/traces & /v1/logs receiver
-verprax ingest --file traces.json --env testing   # offline OTLP/HTTP JSON trace or log ingestion
-```
-
-### Or Drop Into `.mcp.json`
 
 ```json
 {
-  "mcpServers": {
-    "verprax": {
-      "command": "verprax",
-      "args": ["serve", "--transport", "stdio"]
-    }
-  }
+  "head_sha256": "0000000000000000000000000000000000000000000000000000000000000000",
+  "ok": false,
+  "reason": "receipt_sha256 digest mismatch",
+  "receipt_count": 1,
+  "tampered_at_seq": 1,
+  "tampered_verification_id": "ver-47d03ec3e80c"
 }
 ```
 
----
-
-## Security & Trust
-
-Verprax is designed to inspect real production-grade repositories safely without leaking secrets or executing agent-controlled shells:
-
-- **`#![forbid(unsafe_code)]`** enforced across all 10 workspace packages and verified in CI.
-- **Zero MCP shell execution tools:** AI agents never receive arbitrary command execution through Verprax. `verprax verify -- <PROGRAM> [ARGS...]` is CLI-only and invokes `<PROGRAM>` directly without a shell interpreter.
-- **Linear-time, zero-ReDoS secret redaction:** Recursively strips Bearer/Basic headers, JWTs, PEM private keys, API keys (`sk-`, `sk_live_`, `ghp_`, `github_pat_`, `glpat-`, `xoxb-`, `AKIA`, `AIza`), DB URL credentials, emails, Luhn-valid credit cards, and plain-text/JSON `key=value` secrets before persistence or return.
-- **Hardened SSRF & path confinement:** Blocks cloud metadata endpoints, userinfo confusion, IPv4-mapped IPv6, decimal/hex/octal/shortened IPv4 (`127.1`, `0x7f.0.0.1`, `0177.0.0.1`), symlink escapes, and secret files (`.env*`, `.pem`, `.key`, `.ssh/`, `.aws/`, `.kube/config`, etc.).
-- **Strict loopback HTTP security:** Enforces exact scheme/host/port boundaries on `Origin` (blocking DNS-rebinding lookalikes like `http://localhost.evil.com`), and requires `--auth-token` / `VERPRAX_AUTH_TOKEN` for non-loopback binds.
-- **Production locked read-only:** Active scenario preparation unconditionally blocks `production` / `prod` / `prd` / `live` targets.
-- **Prompt-injection framing:** Untrusted repo snippets, telemetry, and logs are wrapped in `UntrustedEvidenceEnvelope` with injection signal scanning.
+`EXIT=1` — and `verprax_get_completion_evidence` automatically forces `ship_readiness` to `blocked` (`0/100`).
 
 ---
 
-## Deep Reference
+## Launch in Three Commands
 
-<details>
-<summary><b>All 31 MCP Tools, 7 Resources &amp; 7 Prompts</b></summary>
-
-Every tool validates inputs strictly at runtime with `additionalProperties: false`.
-
-- **Project Context (3):** `verprax_get_workspace_context`, `verprax_get_project_intelligence`, `verprax_get_relevant_context`
-- **Behaviour Intelligence (4):** `verprax_discover_behaviour`, `verprax_get_workflow`, `verprax_get_system_dependencies`, `verprax_search_behaviour_memory`
-- **Runtime Evidence (4):** `verprax_search_runtime_evidence`, `verprax_get_trace_details`, `verprax_find_related_failures`, `verprax_get_instrumentation_status`
-- **Code Modifications (4):** `verprax_analyze_change`, `verprax_get_affected_behaviours`, `verprax_get_verification_plan`, `verprax_find_regression_scenarios`
-- **Behaviour Contracts (4):** `verprax_list_behaviour_contracts`, `verprax_get_behaviour_contract`, `verprax_validate_behaviour_contract`, `verprax_propose_behaviour_contract`
-- **Scenario Intelligence (5):** `verprax_propose_scenarios`, `verprax_get_scenario_details`, `verprax_validate_scenario`, `verprax_prepare_scenario_execution`, `verprax_get_scenario_result`
-- **Failure & Regression (4):** `verprax_investigate_failure`, `verprax_prepare_failure_reproduction`, `verprax_compare_execution_results`, `verprax_get_regression_evidence`
-- **Evidence & Workflow (3):** `verprax_record_verification_result`, `verprax_get_completion_evidence`, `verprax_get_server_status`
-
-**7 Resources:** `verprax://workspace/overview`, `behaviour`, `dependencies`, `failures`, `contracts`, `regressions`, `verification`  
-**7 Prompts:** `understand_project`, `investigate_bug`, `review_code_change`, `identify_regressions`, `verify_feature`, `reproduce_failure`, `explain_workflow`
-
-</details>
-
-<details>
-<summary><b>CLI Reference &amp; Local Storage</b></summary>
+Requires **Rust 1.94+** (Edition 2024). Zero crates.io downloads needed at runtime.
 
 ```bash
-verprax serve [--transport stdio|http] [--bind 127.0.0.1:8090] [--workspace PATH] [--otlp-bind 127.0.0.1:4318] [--auth-token TOKEN]
-verprax install --harness <NAME> [--workspace PATH] [--binary PATH] [--dry-run]
-verprax uninstall --harness <NAME> [--workspace PATH] [--dry-run]
-verprax verify [--workspace PATH] [--data-dir PATH] [--affected-file PATH]... -- <PROGRAM> [ARGS...]
-verprax ingest --file traces.json [--env testing] [--workspace PATH] [--data-dir PATH]
-verprax analyze [--workspace PATH] [--query "duplicate order"] [--data-dir PATH]
-verprax doctor [--workspace PATH] [--data-dir PATH]
-verprax backup --output ./verprax-backup.json [--data-dir PATH]
-verprax restore --input ./verprax-backup.json [--data-dir PATH]
-verprax prune --retention-days 30 [--workspace PATH] [--data-dir PATH]
-verprax version
+# 1. Build & install the single 2.3 MB binary
+git clone https://github.com/kunalmalvi/Verprax.git && cd Verprax && cargo install --path apps/mcp-server
+
+# 2. Black-box record any local HTTP service (zero SDKs, zero PII stored)
+verprax record --listen 127.0.0.1:9000 --upstream 127.0.0.1:3000 --service api
+
+# 3. Execute tests directly (no shell), hash stdout+stderr, and verify the sealed chain
+verprax verify -- cargo test --workspace && verprax receipt verify
 ```
 
-Data lives locally in `~/.local/share/verprax/` (Linux), `~/Library/Application Support/verprax/` (macOS), `%LOCALAPPDATA%\verprax\` (Windows), or `$VERPRAX_DATA_DIR`, isolated per canonical workspace SHA-256.
+Connect Verprax to your AI coding harness as a local **STDIO MCP server** (safe backup, merge, validate, rollback — zero agent shell-execution tools exposed):
+
+```bash
+verprax install --harness claude-code --dry-run
+verprax install --harness claude-code
+```
+
+Works with `claude-code`, `codex`, `cursor`, `windsurf`, `gemini-cli`, `vscode`, and `generic` — or add `verprax serve --transport stdio` directly to `.mcp.json`.
+
+---
+
+## Reality Contracts
+
+Specs in Markdown rot. **`verprax.reality.yaml` is tested against live wire traffic, OpenTelemetry spans, and SHA-256 artifacts** — parsed by a zero-dependency safe YAML subset (rejects tabs, duplicate keys, anchors, and aliases):
+
+```yaml
+schema_version: "1.0"
+contract:
+  id: "checkout-flow"
+  name: "Checkout Runtime Guarantees"
+  version: 1
+scope:
+  services: ["shop"]
+  environments: ["local", "testing"]
+requirements:
+  - id: "req-create-order"
+    actions:
+      - operation: "POST /orders"
+    expected:
+      - "p95 latency remains <= 150ms"
+    prohibited:
+      - "No unredacted secrets in telemetry"
+      - "No duplicate key violation"
+    severity: "critical"
+verification:
+  methods: ["api", "state_assertion"]
+```
+
+- A contract is **never** marked `runtime_verified: true` just because its YAML parses.
+- Draft one straight from observed traffic with `verprax_propose_behaviour_contract` — Verprax auto-calibrates **`p95×1.5` SLA thresholds** and adds N+1 guards automatically.
+- **Production is locked read-only:** active replay and flight recording unconditionally refuse `production` / `prod` / `prd` / `live`.
+
+---
+
+## What Runs Inside the Black Box
+
+```mermaid
+flowchart LR
+    W["Live HTTP Traffic<br/>verprax record"] --> F
+    O["OTLP Traces &amp; Logs<br/>POST /v1/traces · /v1/logs"] --> F
+    T["Test Runs &amp; Artifacts<br/>verprax verify · JUnit/TAP/Cargo"] --> F
+    C["Reality Contracts<br/>verprax.reality.yaml"] --> F
+
+    subgraph F["Single Pure-Rust std Binary (2.3 MB · 0 Deps · 0 Unsafe)"]
+      direction TB
+      R["Zero-PII JSON DNA + Redactor<br/>Keys · JWT · PEM · URLs · Luhn · k=v"]
+      A["Forensic Engines<br/>Shape Drift · Double-Submit Bursts · N+1<br/>CALLS Cycles · Error Clusters · Flaky Matrix<br/>Whole-Trace z-Score · Leaf Span Root Cause"]
+      L["CRC32 WAL + SHA-256 Receipt Chain<br/>Mtime-Coherent Lock · Dead-PID Recovery<br/>Atomic Snapshots · Tamper Detection"]
+      R --> A --> L
+    end
+
+    L --> V["Ship-Readiness Gate<br/>ready · warnings · blocked (0-100)"]
+    L --> M["31 MCP Tools · 7 Resources · 7 Prompts<br/>STDIO &amp; Loopback Streamable HTTP"]
+```
+
+### Forensic Capabilities Beyond the Three Exhibits
+
+- **Zero-SDK OTLP Auto-Inference:** Even when an instrumented app leaves OTel `status.code = 0` (`UNSET`), Verprax marks HTTP `5xx` responses and `exception` events as `EventStatus::Error`, captures `exception.type`, and enriches generic span names (`POST`, `HTTP`) from `http.route` / `url.path`.
+- **Whole-Trace Statistical Regression:** Splits execution history into chronological **whole traces** (never slicing a distributed trace in half) and runs two-proportion z-score checks alongside p95/p99 tail-latency spike detection.
+- **Canonical Error Signature Clustering:** Strips UUIDs, hex IDs, timestamps, numbers, `k=v`, and quoted literals into stable SHA-256 `sig-<hex>` clusters, separating **`new_regression`** from **`known_recurring`** and **`resolved`**.
+- **Same-Commit Flaky Test Detection:** Spots commands and test names that oscillate pass/fail — including passing **and** failing on the exact same `git_commit` — with `stability_score` (`0.0..=1.0`).
+- **Deterministic Ship-Readiness Gate:** Rolls failing runs, violated Reality Contracts, critical anomalies (N+1 bursts, cyclic `CALLS`, API shape drift, duplicate mutations), flaky tests, new error clusters, stale commits, and receipt-chain integrity into one auditable `ready` / `ready_with_warnings` / `blocked` verdict.
+
+---
+
+## Security Architecture
+
+- **`#![forbid(unsafe_code)]`** across every crate, enforced by CI on every push.
+- **Zero MCP shell-execution tools:** AI agents can never run arbitrary commands through Verprax. `verprax verify` is CLI-only and invokes `<PROGRAM>` directly (no `sh -c` / `cmd /C`).
+- **Zero-PII by construction:** `verprax record` persists only JSON key/type DNA + body SHA-256 hashes; query strings and telemetry attributes pass through a linear-time, zero-ReDoS recursive redactor (Bearer/Basic, JWT, PEM, API keys, DB URLs, emails, Luhn cards, plain-text/JSON `key=value`).
+- **Loopback & DNS-rebinding lock:** Rejects lookalike `Origin` headers (`http://localhost.evil.com`, `http://127.0.0.1.nip.io`, `http://[::1]evil.com`), blocks non-loopback binds without `--auth-token`, and blocks shortened/hex/octal IPv4 SSRF bypasses (`127.1`, `0x7f.0.0.1`, `0177.0.0.1`) and cloud metadata endpoints.
+- **Path confinement & prompt-injection framing:** Blocks symlink escapes and secret files (`.env*`, `.pem`, `.key`, `.ssh/`, `.aws/`, `.kube/config`); wraps untrusted data in `UntrustedEvidenceEnvelope` with injection-signal audits.
+
+---
+
+## MCP Surface & Reference
+
+<details>
+<summary><b>CLI Subcommands &amp; Storage Location</b></summary>
+
+```bash
+verprax record  --upstream 127.0.0.1:3000 [--listen 127.0.0.1:9000] [--service app] [--env local] [--max-requests N]
+verprax verify  [--workspace PATH] [--affected-file PATH]... -- <PROGRAM> [ARGS...]
+verprax receipt verify [--data-dir PATH]
+verprax serve   [--transport stdio|http] [--bind 127.0.0.1:8090] [--otlp-bind 127.0.0.1:4318] [--auth-token TOKEN]
+verprax ingest  --file traces.json [--env testing] [--workspace PATH]
+verprax analyze [--workspace PATH] [--query "symptom"]
+verprax doctor  [--workspace PATH] [--data-dir PATH]
+verprax backup  --output ./verprax-backup.json
+verprax restore --input ./verprax-backup.json
+verprax prune   --retention-days 30
+verprax install|uninstall --harness <NAME> [--dry-run]
+```
+
+Stored locally in `~/.local/share/verprax/` (Linux), `~/Library/Application Support/verprax/` (macOS), `%LOCALAPPDATA%\verprax\` (Windows), or `$VERPRAX_DATA_DIR`, isolated per canonical workspace SHA-256.
 
 </details>
 
 <details>
-<summary><b>Workspace Architecture (10 Pure-Rust Packages, 0 External Deps)</b></summary>
+<summary><b>31 MCP Tools · 7 Resources · 7 Prompts (Strict <code>additionalProperties: false</code>)</b></summary>
 
-| Package | Role |
+- **Verification & Proof (3):** `verprax_record_verification_result`, `verprax_get_completion_evidence`, `verprax_get_server_status`
+- **Runtime Evidence (4):** `verprax_search_runtime_evidence`, `verprax_get_trace_details`, `verprax_find_related_failures`, `verprax_get_instrumentation_status`
+- **Behaviour Discovery (4):** `verprax_discover_behaviour`, `verprax_get_workflow`, `verprax_get_system_dependencies`, `verprax_search_behaviour_memory`
+- **Failure & Regression (4):** `verprax_investigate_failure`, `verprax_prepare_failure_reproduction`, `verprax_compare_execution_results`, `verprax_get_regression_evidence`
+- **Reality Contracts (4):** `verprax_list_behaviour_contracts`, `verprax_get_behaviour_contract`, `verprax_validate_behaviour_contract`, `verprax_propose_behaviour_contract`
+- **Scenarios (5):** `verprax_propose_scenarios`, `verprax_get_scenario_details`, `verprax_validate_scenario`, `verprax_prepare_scenario_execution`, `verprax_get_scenario_result`
+- **Change & Verification Scope (4):** `verprax_analyze_change`, `verprax_get_affected_behaviours`, `verprax_get_verification_plan`, `verprax_find_regression_scenarios`
+- **Workspace Context (3):** `verprax_get_workspace_context`, `verprax_get_project_intelligence`, `verprax_get_relevant_context`
+
+**Resources:** `verprax://workspace/overview`, `behaviour`, `dependencies`, `failures`, `contracts`, `regressions`, `verification`  
+**Prompts:** `understand_project`, `investigate_bug`, `review_code_change`, `identify_regressions`, `verify_feature`, `reproduce_failure`, `explain_workflow`
+
+</details>
+
+<details>
+<summary><b>10 Pure-Rust Packages (Zero External Crates)</b></summary>
+
+| Package | Responsibility |
 | :--- | :--- |
-| `crates/core` | RFC 8259 JSON, safe YAML subset, TOML validator/escaper, SHA-256, HMAC-SHA256, CRC32, UUID v4, RFC 3339 time, loopback HTTP/1.1 server, strict JSON Schema validator, atomic fs & dead-PID file locks, stderr logger |
-| `crates/domain` | Typed domain models, 7-level `EvidenceClass` provenance, `UntrustedEvidenceEnvelope` |
-| `crates/security` | Linear-time recursive redactor (`key=value`, JSON, headers, JWT, PEM, keys, URLs, emails, Luhn cards), hardened SSRF guard, path confinement, secret-file filter, prompt-injection scanner |
-| `crates/workspace` | Root discovery, stack profiler, AST-lite symbols, diff mapping, caller/untested-symbol analysis, depth-3 BFS blast radius, git co-change & churn hotspots, test discovery, Cargo package resolver, BM25 search, JUnit/TAP/Cargo/JSON artifact parser |
-| `crates/store` | CRC32 append-only WAL + atomic snapshot compaction, mtime-coherent lock-guarded reloads, burst eviction, torn-tail recovery, backup/restore, retention pruning |
-| `crates/telemetry` | OTLP/HTTP JSON trace & log parser, HTTP 5xx/exception error inference, route normalization, span enrichment, deduplication, loopback receiver |
-| `crates/intelligence` | Trace tree / critical path / self-time / leaf error span, p50/p95/p99 workflows, N+1/error/latency/`CALLS`-cycle anomalies, error clustering, flaky test detection, ship-readiness gate, z-score regression detector, contract SLA evaluator/synthesizer, BM25 retrieval, root-cause ranker, safe scenario prep |
-| `crates/installation` | Non-destructive backup/merge/validate/rollback installer & uninstaller for 7 AI harnesses |
-| `apps/mcp-server` | `verprax` binary — STDIO + stateless HTTP MCP server (`2026-07-28`, `2025-06-18`, `2025-03-26`, `2024-11-05`) + CLI suite |
-| `tests/fixtures/order-service` | End-to-end fixture crate verifying duplicate-order regression detection |
+| `crates/core` | JSON (RFC 8259), safe YAML subset, TOML editor/validator, SHA-256, HMAC-SHA256, CRC32, UUID v4, RFC 3339 time, loopback HTTP/1.1, strict JSON Schema validator, atomic fs & dead-PID locks, stderr logger |
+| `crates/domain` | Typed models, 7-level `EvidenceClass` provenance, `UntrustedEvidenceEnvelope` |
+| `crates/security` | Linear-time recursive redactor, SSRF guard, path confinement, secret-file filter, prompt-injection audits |
+| `crates/telemetry` | OTLP/HTTP JSON traces & logs, HTTP 5xx/exception inference, **loopback HTTP flight recorder (`recorder.rs`)**, **zero-PII JSON DNA & duplicate-mutation detector** |
+| `crates/store` | CRC32 WAL + atomic snapshot compaction, mtime-coherent lock reloads, burst eviction, **SHA-256 hash-chained receipt ledger (`ExecutionReceipt`)**, backup/restore |
+| `crates/intelligence` | Trace span trees, N+1/cycle/**shape-drift**/**non-idempotent-burst** anomaly detection, error clustering, flaky test matrix, ship-readiness gate, z-score regression, calibrated contract SLAs, root-cause ranker, safe scenario prep |
+| `crates/workspace` | Root discovery, profiling, diff/symbol/test mapping, BM25 search, JUnit/TAP/Cargo/JSON artifact parser |
+| `crates/installation` | Non-destructive backup/merge/validate/rollback installer for 7 harnesses |
+| `apps/mcp-server` | `verprax` binary: STDIO + stateless HTTP MCP (`2026-07-28`, `2025-06-18`, `2025-03-26`, `2024-11-05`) + CLI suite |
+| `tests/fixtures/order-service` | End-to-end duplicate-order regression fixture |
 
 </details>
 
 <details>
-<summary><b>Development &amp; Verification Gate</b></summary>
+<summary><b>Build &amp; Verify From Source</b></summary>
 
 ```bash
 cargo fmt --all -- --check
@@ -296,20 +268,19 @@ cargo test --workspace
 cargo build --workspace --release
 ```
 
-CI runs automatically on **Ubuntu, macOS, Windows, MSRV 1.94**, and a dedicated **Zero External Dependencies & Unsafe Check** workflow.
+Tested automatically in CI on **Ubuntu, macOS, Windows, MSRV 1.94**, plus a dedicated **Zero External Dependencies & Unsafe Check** workflow.
 
 </details>
 
 ---
 
 <p align="center">
-  <b>Docs:</b>
   <a href="docs/architecture/overview.md">Architecture</a> ·
   <a href="docs/security/threat-model.md">Threat Model</a> ·
   <a href="docs/security/privacy.md">Privacy</a> ·
   <a href="CHANGELOG.md">Changelog</a> ·
   <a href="CONTRIBUTING.md">Contributing</a> ·
-  <a href="SECURITY.md">Security Policy</a>
-  <br/><br/>
-  <sub>Licensed under <a href="LICENSE">Apache License 2.0</a>. If Verprax saves you from one hallucinated "all green," give it a ⭐!</sub>
+  <a href="SECURITY.md">Security</a>
+  <br/>
+  <sub>Apache License 2.0 (<a href="LICENSE">LICENSE</a>). Zero dependencies. Zero excuses.</sub>
 </p>

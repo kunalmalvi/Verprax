@@ -22,7 +22,8 @@ use verprax_installation::{HarnessTarget, install_harness, uninstall_harness};
 use verprax_security::{RedactionPolicy, redact_text};
 use verprax_store::LocalStore;
 use verprax_telemetry::{
-    ingest_otlp_batch, parse_otlp_json_payload, parse_otlp_logs_payload, start_otlp_receiver,
+    RecorderConfig, ingest_otlp_batch, parse_otlp_json_payload, parse_otlp_logs_payload,
+    start_flight_recorder, start_otlp_receiver,
 };
 use verprax_workspace::artifacts::{
     parse_cargo_text_output, parse_json_test_report, parse_junit_xml, parse_tap,
@@ -31,7 +32,7 @@ use verprax_workspace::{profile_workspace, resolve_workspace_root};
 
 fn print_help() {
     println!(
-        "verprax {SERVER_VERSION} — Zero-Dependency Pure-Rust Autonomous Runtime Intelligence MCP Server
+        "verprax {SERVER_VERSION} — Zero-Dependency Pure-Rust Live Runtime Flight Recorder & Proof Engine
 
 USAGE:
     verprax [COMMAND] [OPTIONS]
@@ -45,6 +46,17 @@ COMMANDS:
                   --auth-token <TOKEN>       (or VERPRAX_AUTH_TOKEN env)
                   --data-dir <PATH>          (or VERPRAX_DATA_DIR env)
                   --allow-non-loopback
+    record      Start a zero-SDK loopback HTTP/1.1 flight recorder reverse proxy
+                  --listen <ADDR>            (default: 127.0.0.1:9000)
+                  --upstream <ADDR>          (required, e.g., 127.0.0.1:3000)
+                  --service <NAME>           (default: app)
+                  --env <NAME>               (default: local; production blocked)
+                  --workspace <PATH>
+                  --data-dir <PATH>
+                  --max-requests <N>         (optional; stops cleanly after N requests)
+                  --allow-non-loopback
+    receipt     Verify tamper-evident SHA-256 hash-chained execution receipts
+                  verify [--data-dir <PATH>]
     install     Safely install MCP config + marked guidance into an AI harness
                   --harness <claude-code|codex|cursor|windsurf|gemini-cli|vscode|generic>
                   --workspace <PATH>
@@ -54,7 +66,7 @@ COMMANDS:
                   --harness <NAME>
                   --workspace <PATH>
                   --dry-run
-    doctor      Run deep integrity, workspace, and readiness diagnostics
+    doctor      Run deep integrity, receipt-chain, workspace, and readiness diagnostics
                   --workspace <PATH>
                   --data-dir <PATH>
     ingest      Ingest an OTLP/HTTP JSON trace or log file directly into local store
@@ -66,7 +78,7 @@ COMMANDS:
                   --workspace <PATH>
                   --query <TEXT>
                   --data-dir <PATH>
-    verify      Execute a test command directly (no shell), hash stdout/stderr, redact, parse results, and record corroboration
+    verify      Execute a test command directly (no shell), hash stdout/stderr, redact, parse results, and seal receipt
                   --workspace <PATH>
                   --data-dir <PATH>
                   --affected-file <PATH>     (repeatable; defaults to git changed files)
@@ -131,6 +143,8 @@ fn dispatch(args: &[String]) -> Result<ExitCode, String> {
 
     match cmd {
         "serve" => cmd_serve(rest).map(|()| ExitCode::SUCCESS),
+        "record" => cmd_record(rest).map(|()| ExitCode::SUCCESS),
+        "receipt" => cmd_receipt(rest),
         "install" => cmd_install(rest).map(|()| ExitCode::SUCCESS),
         "uninstall" => cmd_uninstall(rest).map(|()| ExitCode::SUCCESS),
         "doctor" => cmd_doctor(rest).map(|()| ExitCode::SUCCESS),
@@ -295,6 +309,7 @@ fn cmd_doctor(args: &[String]) -> Result<(), String> {
 
     let store = LocalStore::open_local(data_dir).map_err(|e| e.to_string())?;
     let diag = store.diagnostics();
+    let receipt_chain = store.verify_receipt_chain();
     let ws = resolve_workspace_root(workspace.as_deref(), None, &[])
         .ok()
         .and_then(|(p, src)| profile_workspace(&p, &src).ok());
@@ -311,6 +326,7 @@ fn cmd_doctor(args: &[String]) -> Result<(), String> {
         "secondary_transport": "streamable_http_stateless",
         "tools_registered": AUTHORITATIVE_TOOL_COUNT,
         "store": (diag.to_json()),
+        "receipt_chain": (receipt_chain.to_json()),
         "workspace_detected": (ws.map(|p| p.to_json())),
         "external_services_required": false
     });
@@ -677,6 +693,140 @@ fn cmd_verify(args: &[String]) -> Result<ExitCode, String> {
     );
 
     if passed {
+        Ok(ExitCode::SUCCESS)
+    } else {
+        Ok(ExitCode::FAILURE)
+    }
+}
+
+fn cmd_record(args: &[String]) -> Result<(), String> {
+    let mut listen = "127.0.0.1:9000".to_string();
+    let mut upstream: Option<String> = None;
+    let mut service = "app".to_string();
+    let mut env_name = "local".to_string();
+    let mut workspace: Option<PathBuf> = None;
+    let mut data_dir: Option<PathBuf> = None;
+    let mut max_requests: Option<usize> = None;
+    let mut allow_non_loopback = false;
+
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--listen" => listen = take_opt_value(args, &mut i, "--listen")?,
+            "--upstream" => upstream = Some(take_opt_value(args, &mut i, "--upstream")?),
+            "--service" => service = take_opt_value(args, &mut i, "--service")?,
+            "--env" => env_name = take_opt_value(args, &mut i, "--env")?,
+            "--workspace" => {
+                workspace = Some(PathBuf::from(take_opt_value(args, &mut i, "--workspace")?))
+            }
+            "--data-dir" => {
+                data_dir = Some(PathBuf::from(take_opt_value(args, &mut i, "--data-dir")?))
+            }
+            "--max-requests" => {
+                max_requests = Some(
+                    take_opt_value(args, &mut i, "--max-requests")?
+                        .parse::<usize>()
+                        .map_err(|_| "--max-requests must be a positive integer".to_string())?,
+                );
+            }
+            "--allow-non-loopback" => allow_non_loopback = true,
+            other => return Err(format!("unknown flag for record: '{other}'")),
+        }
+        i += 1;
+    }
+
+    let listen_addr: SocketAddr = listen
+        .parse()
+        .map_err(|e| format!("invalid --listen address '{listen}': {e}"))?;
+    let upstream_raw =
+        upstream.ok_or_else(|| "record requires --upstream <HOST:PORT>".to_string())?;
+    let upstream_addr: SocketAddr = upstream_raw
+        .parse()
+        .map_err(|e| format!("invalid --upstream address '{upstream_raw}': {e}"))?;
+
+    let store = LocalStore::open_local(data_dir).map_err(|e| e.to_string())?;
+    let ctx = AppContext {
+        store: store.clone(),
+        workspace_hint: workspace,
+    };
+    let (ws_id, _) = ctx.resolve_active_profile()?;
+
+    let mut handle = start_flight_recorder(
+        RecorderConfig {
+            listen_addr,
+            upstream_addr,
+            workspace_id: ws_id.clone(),
+            environment_name: env_name.clone(),
+            service_name: service.clone(),
+            allow_non_loopback,
+            max_requests,
+        },
+        store,
+    )
+    .map_err(|e| format!("failed starting flight recorder: {e}"))?;
+
+    log::info(&format!(
+        "Flight recorder listening on http://{} -> forwarding to http://{} (service={service}, env={env_name}, zero-PII JSON DNA active)",
+        handle.local_addr(),
+        upstream_addr
+    ));
+
+    loop {
+        if let Some(limit) = max_requests
+            && handle.captured_count.load(Ordering::Relaxed) >= limit
+        {
+            break;
+        }
+        thread::sleep(Duration::from_millis(50));
+    }
+
+    let listen_actual = handle.local_addr().to_string();
+    let stats = handle.stats();
+    handle.stop();
+    let _ = ctx.resolve_active_profile();
+
+    println!(
+        "{}",
+        vjson!({
+            "status": "stopped",
+            "workspace_id": ws_id,
+            "service": service,
+            "environment": env_name,
+            "listen": listen_actual,
+            "upstream": (upstream_addr.to_string()),
+            "captured": (stats.captured as i64),
+            "errors": (stats.errors as i64),
+            "shape_drifts": (stats.shape_drifts as i64),
+            "duplicate_mutations": (stats.duplicate_mutations as i64)
+        })
+        .to_json_pretty()
+    );
+    Ok(())
+}
+
+fn cmd_receipt(args: &[String]) -> Result<ExitCode, String> {
+    let sub = args.first().map(String::as_str).unwrap_or("verify");
+    if sub != "verify" {
+        return Err(format!(
+            "unknown receipt subcommand '{sub}' (expected 'verify')"
+        ));
+    }
+    let mut data_dir: Option<PathBuf> = None;
+    let mut i = 1;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--data-dir" => {
+                data_dir = Some(PathBuf::from(take_opt_value(args, &mut i, "--data-dir")?))
+            }
+            other => return Err(format!("unknown flag for receipt verify: '{other}'")),
+        }
+        i += 1;
+    }
+
+    let store = LocalStore::open_local(data_dir).map_err(|e| e.to_string())?;
+    let report = store.verify_receipt_chain();
+    println!("{}", report.to_json().to_json_pretty());
+    if report.ok {
         Ok(ExitCode::SUCCESS)
     } else {
         Ok(ExitCode::FAILURE)

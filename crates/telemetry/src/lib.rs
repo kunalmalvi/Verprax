@@ -1,3 +1,9 @@
+pub mod recorder;
+pub use recorder::{
+    FlightRecorderHandle, FlightRecorderStats, RecorderConfig, extract_json_shape_dna,
+    start_flight_recorder,
+};
+
 use std::collections::{BTreeMap, HashSet};
 use std::io;
 use std::net::SocketAddr;

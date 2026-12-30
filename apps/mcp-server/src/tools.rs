@@ -1967,7 +1967,8 @@ impl AppContext {
         let error_clusters = cluster_error_signatures(&event_list, &vers);
         let modified_symbols_raw = modified_symbols_from_diff(root, &profile.changed_files);
         let sym_report = find_symbol_references(root, &modified_symbols_raw, 25);
-        let ship_readiness = evaluate_ship_readiness(
+        let receipt_chain = self.store.verify_receipt_chain();
+        let mut ship_readiness = evaluate_ship_readiness(
             &profile.changed_files,
             &uncovered,
             &sym_report.untested_symbols,
@@ -1980,6 +1981,26 @@ impl AppContext {
             &error_clusters,
             events,
         );
+        if !receipt_chain.ok {
+            ship_readiness.verdict = "blocked".into();
+            ship_readiness.readiness_score = 0;
+            ship_readiness.blockers.insert(
+                0,
+                format!(
+                    "TAMPER DETECTED in execution receipt hash chain (verification_id={:?}): {}",
+                    receipt_chain.tampered_verification_id,
+                    receipt_chain
+                        .reason
+                        .as_deref()
+                        .unwrap_or("integrity check failed")
+                ),
+            );
+        }
+        ship_readiness.proof_checklist.push(vjson!({
+            "check": "receipt_hash_chain_intact",
+            "passed": (receipt_chain.ok),
+            "evidence": (format!("{} sealed receipt(s)", receipt_chain.receipt_count))
+        }));
 
         let corr: Vec<Value> = cur_passed
             .iter()
@@ -2042,6 +2063,7 @@ impl AppContext {
                     "changed_files": (&profile.changed_files)
                 },
                 "ship_readiness": (ship_readiness.to_json()),
+                "receipt_chain": (receipt_chain.to_json()),
                 "verification_stability": stability_json,
                 "new_error_clusters": new_clusters_json,
                 "provenance": {

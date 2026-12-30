@@ -669,6 +669,103 @@ fn cli_verify_records_corroborated_pass_fail_and_redacts_secrets() {
         Some("artifact_correlated")
     );
 
+    // 3. Receipt hash chain seals both runs cleanly and verifies OK
+    let rc_out = Command::new(verprax_bin())
+        .args(["receipt", "verify", "--data-dir", data.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(rc_out.status.success());
+    let rc_json = Value::parse(&String::from_utf8_lossy(&rc_out.stdout)).unwrap();
+    assert_eq!(rc_json.get_bool("ok"), Some(true));
+    assert_eq!(rc_json.get_u64("receipt_count"), Some(2));
+
+    let _ = fs::remove_dir_all(&ws);
+    let _ = fs::remove_dir_all(&data);
+}
+
+#[test]
+fn cli_record_proxies_loopback_http_and_detects_shape_drift_without_pii() {
+    use std::io::{Read as _, Write as _};
+    use std::net::TcpListener;
+
+    let ws = temp_dir("rec-ws");
+    let data = temp_dir("rec-data");
+    fs::write(
+        ws.join("Cargo.toml"),
+        "[package]\nname = \"api\"\nversion = \"0.1.0\"\n",
+    )
+    .unwrap();
+
+    // Start a tiny 2-request upstream HTTP server returning drifted JSON shapes with fake PII
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let up_addr = listener.local_addr().unwrap();
+    let up_thread = std::thread::spawn(move || {
+        for idx in 0..2 {
+            let (mut s, _) = listener.accept().unwrap();
+            let mut buf = [0u8; 4096];
+            let _ = s.read(&mut buf);
+            let body = if idx == 0 {
+                r#"{"id":1,"email":"private_alice@test.local"}"#
+            } else {
+                r#"{"id":"1","contact_email":"private_bob@test.local"}"#
+            };
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            s.write_all(resp.as_bytes()).unwrap();
+        }
+    });
+
+    let rec_port = pick_free_port();
+    let rec_child = Command::new(verprax_bin())
+        .args([
+            "record",
+            "--listen",
+            &format!("127.0.0.1:{rec_port}"),
+            "--upstream",
+            &up_addr.to_string(),
+            "--service",
+            "orders",
+            "--env",
+            "local",
+            "--workspace",
+            ws.to_str().unwrap(),
+            "--data-dir",
+            data.to_str().unwrap(),
+            "--max-requests",
+            "2",
+        ])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+
+    wait_for_port(rec_port);
+
+    for _ in 0..2 {
+        let mut c = TcpStream::connect(("127.0.0.1", rec_port)).unwrap();
+        c.write_all(b"GET /users/42 HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n")
+            .unwrap();
+        let mut out = String::new();
+        c.read_to_string(&mut out).unwrap();
+        assert!(out.contains("200 OK"));
+    }
+
+    let rec_out = rec_child.wait_with_output().unwrap();
+    up_thread.join().unwrap();
+    assert!(rec_out.status.success());
+    let summary = Value::parse(&String::from_utf8_lossy(&rec_out.stdout)).unwrap();
+    assert_eq!(summary.get_u64("captured"), Some(2));
+    assert_eq!(summary.get_u64("shape_drifts"), Some(1));
+
+    // Confirm zero PII leaked into stored events/snapshots
+    let store_dump = fs::read_to_string(data.join("wal.log")).unwrap_or_default()
+        + &fs::read_to_string(data.join("snapshot.json")).unwrap_or_default();
+    assert!(!store_dump.contains("private_alice@test.local"));
+    assert!(!store_dump.contains("private_bob@test.local"));
+    assert!(store_dump.contains("GET /users/:id"));
+
     let _ = fs::remove_dir_all(&ws);
     let _ = fs::remove_dir_all(&data);
 }

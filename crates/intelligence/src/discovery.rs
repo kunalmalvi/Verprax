@@ -613,6 +613,65 @@ pub fn detect_runtime_anomalies(
         });
     }
 
+    // 4. Zero-PII JSON response shape drift & duplicate mutation bursts (from `verprax record`)
+    let mut seen_drift_ops: BTreeSet<String> = BTreeSet::new();
+    let mut seen_dup_ops: BTreeSet<String> = BTreeSet::new();
+    for ev in &scoped {
+        if ev
+            .attributes
+            .get("response.shape_drifted")
+            .and_then(Value::as_bool)
+            == Some(true)
+        {
+            let op_key = format!("{}:{}", ev.service_name, ev.normalized_operation);
+            if seen_drift_ops.insert(op_key.clone()) {
+                let prev = ev
+                    .attributes
+                    .get("response.shape_prev_dna")
+                    .and_then(Value::as_str)
+                    .unwrap_or("unknown");
+                let cur = ev
+                    .attributes
+                    .get("response.shape_dna")
+                    .and_then(Value::as_str)
+                    .unwrap_or("unknown");
+                anomalies.push(RuntimeAnomaly {
+                    kind: "api_shape_drift".into(),
+                    severity: "high".into(),
+                    service_or_workflow: op_key.clone(),
+                    summary: format!(
+                        "Breaking JSON response shape drift on '{op_key}': {prev} -> {cur}"
+                    ),
+                    evidence_trace_ids: vec![ev.trace_id.clone()],
+                });
+            }
+        }
+        if ev
+            .attributes
+            .get("proxy.duplicate_mutation_burst")
+            .and_then(Value::as_bool)
+            == Some(true)
+        {
+            let op_key = format!("{}:{}", ev.service_name, ev.normalized_operation);
+            if seen_dup_ops.insert(op_key.clone()) {
+                let pair = ev
+                    .attributes
+                    .get("proxy.duplicate_status_pair")
+                    .and_then(Value::as_str)
+                    .unwrap_or("?->?");
+                anomalies.push(RuntimeAnomaly {
+                    kind: "non_idempotent_burst".into(),
+                    severity: "high".into(),
+                    service_or_workflow: op_key.clone(),
+                    summary: format!(
+                        "Identical mutating request replayed within 5s on '{op_key}' (status pair {pair}); verify idempotency protection."
+                    ),
+                    evidence_trace_ids: vec![ev.trace_id.clone()],
+                });
+            }
+        }
+    }
+
     anomalies
 }
 

@@ -1,0 +1,111 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 390" width="1200" height="390" role="img" aria-label="Verprax — Black-Box Flight Recorder and Tamper-Evident Proof Engine for Live Software">
+  <defs>
+    <linearGradient id="hull" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#0C0A09"/>
+      <stop offset="55%" stop-color="#14110E"/>
+      <stop offset="100%" stop-color="#0E0C0A"/>
+    </linearGradient>
+    <linearGradient id="amberLine" x1="0%" y1="0%" x2="100%" y2="0%">
+      <stop offset="0%" stop-color="#F59E0B"/>
+      <stop offset="55%" stop-color="#FB923C"/>
+      <stop offset="100%" stop-color="#EF4444"/>
+    </linearGradient>
+    <pattern id="diagHatch" width="16" height="16" patternUnits="userSpaceOnUse" patternTransform="rotate(45)">
+      <line x1="0" y1="0" x2="0" y2="16" stroke="#F59E0B" stroke-opacity="0.09" stroke-width="4"/>
+    </pattern>
+    <pattern id="chartGrid" width="40" height="40" patternUnits="userSpaceOnUse">
+      <path d="M 40 0 L 0 0 0 40" fill="none" stroke="#292524" stroke-width="0.7"/>
+    </pattern>
+    <clipPath id="frameClip">
+      <rect x="6" y="6" width="1188" height="378" rx="18"/>
+    </clipPath>
+  </defs>
+
+  <g clip-path="url(#frameClip)">
+    <rect x="6" y="6" width="1188" height="378" rx="18" fill="url(#hull)"/>
+    <rect x="6" y="6" width="1188" height="378" fill="url(#chartGrid)"/>
+
+    <!-- Top aviation flight-recorder hazard stripe -->
+    <rect x="6" y="6" width="1188" height="10" fill="url(#amberLine)"/>
+    <rect x="6" y="16" width="1188" height="12" fill="url(#diagHatch)"/>
+
+    <!-- Corner registration ticks -->
+    <text x="36" y="54" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="11.5" font-weight="700" letter-spacing="2.4" fill="#F59E0B">● REC  //  FLIGHT DATA RECORDER  //  PURE RUST STD</text>
+    <text x="1164" y="54" text-anchor="end" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="11.5" letter-spacing="1.4" fill="#A8A29E">UNIT: VPX-0.3  ·  0 DEPS  ·  2.3 MB</text>
+    <line x1="36" y1="68" x2="1164" y2="68" stroke="#292524" stroke-width="1"/>
+
+    <!-- Main headline -->
+    <text x="36" y="138" font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="66" font-weight="900" letter-spacing="-1.8" fill="#FAFAF9">VERPRAX</text>
+    <text x="348" y="114" font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="19" font-weight="600" fill="#F59E0B">Source code lies. Agents improvise.</text>
+    <text x="348" y="139" font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="19" font-weight="700" fill="#FAFAF9">Running bytes don’t.</text>
+
+    <!-- Channel 1: Live Wire -> Zero-PII JSON DNA Strip -->
+    <g transform="translate(36, 170)">
+      <rect width="546" height="176" rx="12" fill="#0A0908" stroke="#44403C" stroke-width="1.2"/>
+      <rect width="546" height="30" rx="12" fill="#1C1917"/>
+      <rect y="18" width="546" height="12" fill="#1C1917"/>
+      <text x="16" y="20" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="11" font-weight="700" letter-spacing="1.4" fill="#F59E0B">CH-01  ·  ZERO-SDK WIRE TAP &amp; JSON DNA</text>
+      <text x="530" y="20" text-anchor="end" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="10.5" fill="#14B8A6">0 PII STORED</text>
+
+      <!-- Baseline DNA -->
+      <text x="16" y="57" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="11.5" fill="#78716C">t=0ms</text>
+      <text x="68" y="57" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="11.5" fill="#D6D3D1">GET /orders/:id</text>
+      <text x="200" y="57" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="11.5" fill="#14B8A6">{id:int,total:num}</text>
+      <text x="530" y="57" text-anchor="end" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="10.5" fill="#78716C">dna-44c16086d4ce</text>
+
+      <!-- Drifted DNA -->
+      <rect x="12" y="72" width="522" height="44" rx="7" fill="#450A0A" fill-opacity="0.52" stroke="#EF4444" stroke-opacity="0.55" stroke-width="1"/>
+      <text x="22" y="90" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="11" font-weight="700" fill="#FCA5A5">▲ SHAPE DRIFT  (2xx -&gt; 2xx silent breaking change)</text>
+      <text x="22" y="107" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="11" fill="#FECACA">dna-44c16086d4ce  -&gt;  dna-4367587741c1  {id:str,total_cents:int}</text>
+
+      <!-- Duplicate mutation burst -->
+      <rect x="12" y="126" width="522" height="36" rx="7" fill="#451A03" fill-opacity="0.65" stroke="#F59E0B" stroke-opacity="0.55" stroke-width="1"/>
+      <text x="22" y="149" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="11" font-weight="700" fill="#FCD34D">⚠ DUPLICATE MUTATION BURST  POST /checkout  1ms  (201-&gt;201)</text>
+    </g>
+
+    <!-- Channel 2: Tamper-Evident Receipt Chain -->
+    <g transform="translate(618, 170)">
+      <rect width="546" height="176" rx="12" fill="#0A0908" stroke="#44403C" stroke-width="1.2"/>
+      <rect width="546" height="30" rx="12" fill="#1C1917"/>
+      <rect y="18" width="546" height="12" fill="#1C1917"/>
+      <text x="16" y="20" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="11" font-weight="700" letter-spacing="1.4" fill="#14B8A6">CH-02  ·  HASH-CHAINED EXECUTION RECEIPTS</text>
+      <text x="530" y="20" text-anchor="end" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="10.5" fill="#A8A29E">SHA-256</text>
+
+      <!-- Receipt nodes -->
+      <g transform="translate(20, 48)">
+        <rect width="144" height="54" rx="8" fill="#14110E" stroke="#14B8A6" stroke-width="1.2"/>
+        <text x="12" y="21" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="10.5" font-weight="700" fill="#5EEAD4">RECEIPT #001</text>
+        <text x="12" y="39" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="10.5" fill="#D6D3D1">prev: 0000...0000</text>
+      </g>
+
+      <line x1="164" y1="75" x2="196" y2="75" stroke="#14B8A6" stroke-width="1.8"/>
+      <polygon points="196,71 204,75 196,79" fill="#14B8A6"/>
+
+      <g transform="translate(204, 48)">
+        <rect width="148" height="54" rx="8" fill="#450A0A" fill-opacity="0.7" stroke="#EF4444" stroke-width="1.5"/>
+        <text x="12" y="21" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="10.5" font-weight="700" fill="#FCA5A5">✕ #001 EDITED</text>
+        <text x="12" y="39" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="10.5" fill="#FECACA">"failed" -&gt; "passed"</text>
+      </g>
+
+      <line x1="352" y1="75" x2="384" y2="75" stroke="#EF4444" stroke-width="1.8" stroke-dasharray="5 4"/>
+      <polygon points="384,71 392,75 384,79" fill="#EF4444"/>
+
+      <g transform="translate(392, 48)">
+        <rect width="134" height="54" rx="8" fill="#14110E" stroke="#EF4444" stroke-opacity="0.8" stroke-width="1.2"/>
+        <text x="12" y="21" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="10.5" font-weight="700" fill="#FCA5A5">VERDICT</text>
+        <text x="12" y="39" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="10.5" font-weight="700" fill="#EF4444">BLOCKED  (0/100)</text>
+      </g>
+
+      <!-- Bottom evidence readout -->
+      <rect x="16" y="118" width="514" height="44" rx="7" fill="#14110E" stroke="#292524" stroke-width="1"/>
+      <text x="28" y="137" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="11" fill="#A8A29E">$ verprax receipt verify</text>
+      <text x="28" y="154" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="11" fill="#FCA5A5">EXIT=1  ·  digest mismatch  ·  tampered_verification_id: "ver-47d03ec3e80c"</text>
+    </g>
+
+    <!-- Bottom technical seal -->
+    <text x="36" y="368" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="10.5" fill="#78716C">NO OTEL SDK REQUIRED  ·  NO DOCKER  ·  NO SQLITE  ·  NO NODE  ·  #![forbid(unsafe_code)]  ·  1.4 KB CARGO.LOCK</text>
+    <text x="1164" y="368" text-anchor="end" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="10.5" fill="#F59E0B">APACHE-2.0</text>
+  </g>
+
+  <rect x="6" y="6" width="1188" height="378" rx="18" fill="none" stroke="#44403C" stroke-width="1.5"/>
+</svg>
