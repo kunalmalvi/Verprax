@@ -1020,6 +1020,11 @@ mod tests {
         r.units[1].added = vec!["\"><img src=x onerror=alert(1)>".into()];
         let page = r.html();
         assert!(!page.contains("<script>alert") && !page.contains("<img src=x"));
+        // The copied task list keeps one task per line.
+        assert!(
+            page.contains("or delete the block.&#10;Do not skip"),
+            "{page}"
+        );
         assert!(!r.markdown().contains("<img"));
     }
 }

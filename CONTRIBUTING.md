@@ -27,8 +27,11 @@ sh demo/demo.sh   # needs the built binary on PATH, or VERPRAX_BIN=target/releas
 | `src/engine.rs` | The experiments, in order |
 | `src/change.rs`, `src/diff.rs` | Cutting a change into blocks and rebuilding any subset |
 | `src/sandbox.rs`, `src/runner.rs` | Scratch copies, timeouts, process cleanup |
+| `src/focus.rs` | Running the relevant tests first |
+| `src/detect.rs` | Finding the test command |
 | `src/mutate.rs` | Lexer and planted bugs |
 | `src/scan.rs` | Diff rules |
 | `src/classify.rs` | Source, test, config or prose |
-| `src/report.rs` | Verdicts and output formats |
+| `src/report.rs`, `src/page.rs` | Verdicts, tasks and output formats |
 | `tests/cli.rs` | The real binary against real repositories |
+| `tests/languages.sh` | One real project in each of eight languages |

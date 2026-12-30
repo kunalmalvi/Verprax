@@ -14,8 +14,12 @@ fn escape(s: &str) -> String {
         .replace('\'', "&#39;")
 }
 
-fn attention(status: Status) -> bool {
-    matches!(status.css(), "bad" | "warn")
+/// A block to look at: a bad or doubtful status, or a planted bug that survived.
+fn attention(r: &Report, u: &Unit) -> bool {
+    matches!(u.status.css(), "bad" | "warn")
+        || r.weak
+            .iter()
+            .any(|w| w.path == u.path && (u.start..u.start + u.added.len()).contains(&w.line))
 }
 
 fn header(r: &Report) -> String {
@@ -80,7 +84,8 @@ fn tasks(r: &Report) -> String {
     format!(
         "<section class=\"tasks\"><div class=\"bar\"><h2>Do this next</h2>\
          <button type=\"button\" class=\"primary\" data-copy=\"{}\">Copy all for your agent</button></div><ol>{items}</ol></section>",
-        escape(&all).replace('\n', "&#10;")
+        // `escape` drops control characters, so line breaks are added back.
+        all.lines().map(escape).collect::<Vec<_>>().join("&#10;")
     )
 }
 
@@ -179,7 +184,7 @@ fn block(r: &Report, u: &Unit, open: bool) -> String {
          <summary><span>{status}</span> {file} {label} <em>{note}</em></summary><pre>{lines}</pre></details>",
         tone = u.status.css(),
         file = escape(&u.path),
-        problem = u8::from(attention(u.status)),
+        problem = u8::from(attention(r, u)),
         open = if open { " open" } else { "" },
         status = u.status.name(),
         label = u.label,
@@ -196,7 +201,7 @@ fn map(r: &Report) -> String {
     if units.is_empty() || r.runs == 0 {
         return String::new();
     }
-    let problems = units.iter().filter(|u| attention(u.status)).count();
+    let problems = units.iter().filter(|u| attention(r, u)).count();
     let mut files: Vec<(&str, &str, usize)> = Vec::new();
     for u in &units {
         let rank = |tone: &str| {
@@ -204,7 +209,7 @@ fn map(r: &Report) -> String {
                 .iter()
                 .position(|t| *t == tone)
         };
-        let problem = usize::from(attention(u.status));
+        let problem = usize::from(attention(r, u));
         match files.iter_mut().find(|f| f.0 == u.path) {
             Some(f) => {
                 if rank(u.status.css()) > rank(f.1) {
@@ -232,7 +237,7 @@ fn map(r: &Report) -> String {
     let small = units.len() <= 8;
     let blocks: String = units
         .iter()
-        .map(|u| block(r, u, small || attention(u.status)))
+        .map(|u| block(r, u, small || attention(r, u)))
         .collect();
     format!(
         "<section class=\"map\"><div class=\"bar\"><h2>Proof map</h2><div class=\"filters\">\
