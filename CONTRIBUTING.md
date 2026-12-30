@@ -1,22 +1,19 @@
 # Contributing to Verprax
 
-Thank you for contributing to **Verprax** (`https://github.com/kunalmalvi/Verprax`).
+Thank you for contributing to Verprax!
 
-## Engineering Principles
+## Core Engineering Rules
 
-1. **Rust-first production runtime:** All first-party production features belong in the Rust Cargo workspace (`crates/*`, `apps/mcp-server`). Never introduce mandatory Node.js, PostgreSQL, Redis, or web dashboard dependencies.
-2. **Evidence honesty:** Never mark unexecuted contracts as `runtime_verified`, never promote AI self-reported test runs to `runtime_observed`, and never fabricate impact mappings when telemetry is absent.
-3. **Single authoritative tool surface:** Every tool referenced in `agent-integration/` or `README.md` MUST be registered, schema-validated, and tested in `apps/mcp-server`.
-4. **Security by default:** Preserve workspace confinement, secret file exclusions, default-deny redaction, untrusted-data envelopes, and loopback defaults.
+1. **100% Pure Rust, Zero External Dependencies:** All code lives in the Rust workspace (`crates/*`, `apps/mcp-server`, `tests/fixtures/*`). Do **not** add crates.io dependencies, C libraries, Node.js/TypeScript files, or external runtime services (Postgres, Redis, Docker, SQLite).
+2. **Zero `unsafe` Code:** The workspace enforces `#![forbid(unsafe_code)]`.
+3. **No Mocks or Fake Claims:** Never hardcode `runtime_verified: true`, skip security checks, or fabricate test evidence.
+4. **Cross-Platform Paths:** Always normalize workspace-relative display paths to forward slashes (`/`).
 
-## Development Workflow
+## Local Verification Gate
 
-- **Rust Toolchain:** Stable Rust, Edition 2024, MSRV `1.88`.
-- **Before opening a pull request:**
-  ```bash
-  cargo fmt --all -- --check
-  cargo clippy --workspace --all-targets -- -D warnings
-  cargo test --workspace
-  ```
-- Add unit or integration tests for every new behaviour, migration, or security invariant.
-- Update `CHANGELOG.md` and affected docs under `docs/` in the same pull request.
+```bash
+cargo fmt --all -- --check
+cargo clippy --workspace --all-targets -- -D warnings
+cargo test --workspace
+cargo build --workspace --release
+```

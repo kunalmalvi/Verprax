@@ -2,20 +2,19 @@
 name = "verprax-fixture-order-service"
 version = "0.1.0"
 edition.workspace = true
+rust-version.workspace = true
 license.workspace = true
 publish = false
-description = "Controlled internal Rust validation fixture for Verprax end-to-end intelligence and regression testing"
 
 [dependencies]
-chrono = { workspace = true }
-serde = { workspace = true }
-serde_json = { workspace = true }
+verprax-core = { workspace = true }
 verprax-domain = { workspace = true }
 verprax-telemetry = { workspace = true }
 
 [dev-dependencies]
-tokio = { workspace = true }
-uuid = { workspace = true }
-verprax-database = { workspace = true }
 verprax-intelligence = { workspace = true }
 verprax-security = { workspace = true }
+verprax-store = { workspace = true }
+
+[lints]
+workspace = true

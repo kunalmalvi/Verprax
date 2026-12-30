@@ -2,17 +2,15 @@
 name = "verprax-workspace"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
+description = "Zero-dependency canonical workspace profiling, AST-lite symbol/import graphs, git diff & hotspot mining, BM25 search, and JUnit/JSON artifact verification"
 
 [dependencies]
-chrono = { workspace = true }
-hex = { workspace = true }
-schemars = { workspace = true }
-serde = { workspace = true }
-sha2 = { workspace = true }
+verprax-core = { workspace = true }
 verprax-domain = { workspace = true }
 verprax-security = { workspace = true }
 
-[dev-dependencies]
-tempfile = { workspace = true }
+[lints]
+workspace = true

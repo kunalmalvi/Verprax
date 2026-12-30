@@ -10,24 +10,22 @@ on:
 
 permissions:
   contents: read
-  security-events: write
 
 jobs:
-  rust-audit:
-    name: Cargo Audit
+  zero-supply-chain:
+    name: Zero External Dependencies & Unsafe Check
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - uses: rustsec/audit-check@v2
-        with:
-          token: ${{ secrets.GITHUB_TOKEN }}
-
-  dependency-review:
-    name: Dependency Review
-    if: github.event_name == 'pull_request'
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-      # Degrades gracefully when GitHub Dependency Graph is not enabled in repository settings
-      - uses: actions/dependency-review-action@v4
-        continue-on-error: true
+      - name: Verify zero third-party crates and zero unsafe code
+        run: |
+          if [ -f Cargo.lock ] && grep -q 'source = ' Cargo.lock; then
+            echo "ERROR: unexpected external source found in Cargo.lock"
+            grep 'source = ' Cargo.lock
+            exit 1
+          fi
+          if grep -rnE '\bunsafe\s*(\{|fn\b|impl\b|trait\b|extern\b)' crates apps tests/fixtures --include='*.rs'; then
+            echo "ERROR: unsafe Rust code detected"
+            exit 1
+          fi
+          echo "PASS: 0 external crates, 0 unsafe Rust items, 0 supply-chain CVEs possible"

@@ -1,6 +1,6 @@
-# Verprax Privacy Architecture
+# Verprax Privacy Policy
 
-- **Zero External Upload:** Verprax runs 100% locally. It never uploads source code, traces, verification logs, or workspace profiles to external servers.
-- **Early Redaction:** All OTLP spans and harness verification outputs pass through `verprax_security::redact_attributes` before being written to SQLite.
-- **Secret File Exclusion:** Workspace discovery never inspects `.env`, private keys, credential stores, or cloud config directories.
-- **Data Retention & Deletion:** Raw telemetry events can be pruned cleanly with `verprax prune --retention-days <N>`, and the entire local SQLite store can be deleted at any time without affecting your repository.
+- **Local-First & Zero Cloud:** Verprax never sends repository code, git history, telemetry, or verification results to external servers or LLM APIs.
+- **Early Linear-Time Redaction:** Incoming OTLP traces/logs and harness verification outputs pass through `verprax_security::redact_attributes` and `redact_text` before hitting `wal.log`. Redacted field names are recorded explicitly.
+- **Secret-File Exclusion:** Workspace discovery, symbol indexing, diff mapping, and artifact verification unconditionally refuse `.env*` (except `.example`/`.sample`/`.template`), `.npmrc`, `.netrc`, `.pypirc`, `.pgpass`, `.docker/config.json`, `.kube/config`, SSH/GPG/AWS/Azure/GCloud credentials, private keys, and `terraform.tfstate*`.
+- **Retention & Deletion:** Run `verprax prune --retention-days <N>` to remove expired raw telemetry while preserving contracts and memory, or delete the local store directory (`~/.local/share/verprax/` or `$VERPRAX_DATA_DIR`) at any time.

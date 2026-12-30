@@ -1,22 +1,26 @@
 # Changelog
 
-All notable changes to **Verprax** are documented in this file.
+All notable changes to Verprax are documented in this file.
 
-## [0.2.0] — 2026-12-10
-### Architecture & MCP Server
-- Upgraded Rust workspace to `rmcp 3.12` (stateless Streamable HTTP + clean STDIO transport).
-- Implemented all **31 authoritative `verprax_*` MCP tools**, **7 active workspace resources** (`verprax://workspace/*`), and **7 workflow prompts** directly in `apps/mcp-server`.
-- Replaced `verprax_run_approved_scenario` (which trusted AI-supplied booleans) with `verprax_prepare_scenario_execution` (safe harness preparation + unconditional production read-only lock).
-- Implemented real relevance-ranked retrieval in `verprax_get_project_intelligence` honoring `query` and `limit`.
-- Connected `verprax_analyze_change` to persisted workflows, Reality Contracts, git diff summary, and historical verification failures.
+## [0.3.0] — 2026-12-30
 
-### Evidence Provenance, Storage & Telemetry
-- Expanded `EvidenceClass` to 7 truthful levels: `runtime_observed`, `artifact_correlated`, `harness_reported`, `declared`, `simulated`, `inferred`, `unknown`.
-- Wrapped untrusted repository, trace, and log payloads in `UntrustedEvidenceEnvelope` for prompt-injection mitigation.
-- Replaced naive SQL `;` splitting with formal versioned `sqlx::migrate!` migrations (`0001` & `0002`), canonical `root_path` workspace uniqueness (supporting duplicate folder basenames), WAL-safe `VACUUM INTO` backups, and retention pruning.
-- Added optional loopback-only OTLP/HTTP JSON trace receiver (`POST 127.0.0.1:4318/v1/traces`) with 2 MiB body cap, redaction, and SHA-256 deduplication.
+### Removed
+- Removed all 24 TypeScript / Node.js / React / Vite / Express files (`src/`, `server/`, `server.ts`, `package.json`, `vite.config.ts`, `tsconfig.json`, `index.html`, `metadata.json`).
+- Removed all external crates.io dependencies (dropped 625 transitive packages including unmaintained `chrono` / `RUSTSEC-2026-0543` and `unsafe-libyaml` / `RUSTSEC-2024-0449`, plus `sqlx`/C `libsqlite3-sys`, `axum`, `tokio`, `rmcp`, `clap`, `regex`, `url`, `dirs`).
+- Removed obsolete SQLite migration files (`migrations/`).
 
-### Installer, Fixtures & CI/CD
-- Added `crates/installation` with real host config merging, `--dry-run`, timestamped backups, post-write validation, manifest tracking, and safe `uninstall`.
-- Aligned all repository links to `https://github.com/kunalmalvi/Verprax`.
-- Added controlled Rust validation fixture (`tests/fixtures/order-service`), security threat model, documentation suite, and GitHub Actions CI/Security/Release workflows.
+### Added
+- **`crates/core`**: Zero-dependency pure-Rust foundation with RFC 8259 JSON, safe YAML subset parser (rejects tabs, duplicate keys, anchors/aliases), TOML validator & Windows-safe string escaper, FIPS 180-4 SHA-256, HMAC-SHA256, IEEE CRC32, constant-time compare, UUID v4, RFC 3339 civil timestamps, hardened bounded HTTP/1.1 loopback server, strict JSON Schema validator, atomic file writes, advisory file locks, and stderr-only structured logger.
+- **`crates/store`**: Crash-safe CRC32-checksummed append-only WAL + atomic snapshot compaction store with torn-tail crash recovery, cross-process locking, CRC32-verified backup & restore, and retention pruning.
+- **Artifact contradiction detection**: Parses JUnit XML, TAP, Cargo test output, and JSON/NDJSON/Go test reports on disk with SHA-256 hashing; automatically rejects forged `"passed"` claims when artifacts report failures.
+- **Deep intelligence upgrades**: BM25-ranked retrieval (`k1=1.5, b=0.75`) with camelCase/snake_case splitting & suffix stemming, hierarchical trace span trees (self-time, critical path, root-cause leaf error span), dynamic route normalization, p50/p95/p99 latencies, chronological whole-trace z-score regression detection, live Reality Contract runtime evaluation & synthesis, AST-lite symbol extraction, `git diff` hunk→symbol mapping, transitive BFS blast radius (depth 3), and `git log` co-change hotspot mining.
+- **OTLP logs & CLI tools**: Added `POST /v1/logs`, `verprax ingest`, `verprax analyze`, and `verprax restore`.
+- **Real E2E tests & hardened CI/Security workflows**: Added subprocess STDIO MCP + loopback HTTP/OTLP integration tests, zero-dependency & zero-`unsafe` CI gates.
+
+### Fixed
+- Fixed Windows path-separator CI failure (`src\\order_service.rs` vs `src/order_service.rs`) with cross-platform forward-slash normalization.
+- Fixed backup filename collisions during rapid harness installs and Windows backslash escaping in Codex TOML configs.
+- Fixed PEM private-key redaction trailing delimiter bug and added recursive redaction across nested JSON objects/arrays.
+- Fixed `verprax_compare_execution_results` slicing distributed traces in half by switching to chronological whole-trace windows.
+- Persisted `redacted_fields` on telemetry events instead of hardcoding empty arrays.
+- Fixed Security GitHub Action attempting to create issues without permissions.

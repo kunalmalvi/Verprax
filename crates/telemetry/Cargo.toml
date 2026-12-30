@@ -2,20 +2,16 @@
 name = "verprax-telemetry"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
+description = "Zero-dependency OTLP/HTTP JSON trace & log receiver with route normalization, recursive redaction, and SHA-256 deduplication"
 
 [dependencies]
-axum = { workspace = true }
-chrono = { workspace = true }
-hex = { workspace = true }
-serde = { workspace = true }
-serde_json = { workspace = true }
-sha2 = { workspace = true }
-thiserror = { workspace = true }
-tokio = { workspace = true }
-tracing = { workspace = true }
-uuid = { workspace = true }
-verprax-database = { workspace = true }
+verprax-core = { workspace = true }
 verprax-domain = { workspace = true }
 verprax-security = { workspace = true }
+verprax-store = { workspace = true }
+
+[lints]
+workspace = true

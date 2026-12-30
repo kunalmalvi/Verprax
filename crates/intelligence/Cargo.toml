@@ -2,14 +2,14 @@
 name = "verprax-intelligence"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 license.workspace = true
+repository.workspace = true
+description = "Zero-dependency BM25 retrieval, trace critical-path analysis, contract evaluation, statistical regression detection, and multi-signal root-cause ranking"
 
 [dependencies]
-chrono = { workspace = true }
-schemars = { workspace = true }
-serde = { workspace = true }
-serde_json = { workspace = true }
-serde_yaml_ng = { workspace = true }
-thiserror = { workspace = true }
-uuid = { workspace = true }
+verprax-core = { workspace = true }
 verprax-domain = { workspace = true }
+
+[lints]
+workspace = true

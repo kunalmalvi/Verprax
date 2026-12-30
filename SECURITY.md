@@ -1,27 +1,25 @@
 # Security Policy
 
-## Supported Versions
-
-Verprax is currently in pre-1.0 (`0.2.x`) development. Security fixes are applied directly to the `main` branch and included in the next release.
-
 ## Reporting a Vulnerability
 
-Please **do not** open a public GitHub issue for security vulnerabilities.
+Please report security vulnerabilities privately via GitHub Security Advisories at `https://github.com/kunalmalvi/Verprax/security/advisories/new` rather than opening a public issue.
 
-Instead, report suspected vulnerabilities privately via GitHub Security Advisories at:
-`https://github.com/kunalmalvi/Verprax/security/advisories/new`
+Include reproduction steps, affected version/commit, and potential impact. We aim to acknowledge reports within 72 hours.
 
-Include:
-- Affected component or MCP tool name
-- Reproduction steps or proof-of-concept payload
-- Impact assessment (e.g., workspace escape, secret leakage, SSRF, prompt-injection bypass)
+## Supported Versions
 
-We aim to acknowledge reports within 48 hours and provide a remediation timeline within 5 business days.
+| Version | Supported |
+| --- | --- |
+| `0.3.x` (pure Rust `std`, 0 external deps) | Yes |
+| `< 0.3.0` | No — upgrade to `0.3.0` |
 
-## Security Guarantees Enforced by Design
+## Security Guarantees Enforced in Code
 
-- Local-first operation with zero external telemetry upload.
-- Canonical workspace path confinement and default exclusion of `.env`, private keys, `.ssh`, `.aws`, and `.gnupg`.
-- Default-deny redaction of secrets and PII before SQLite persistence.
-- Loopback-only default bindings for optional Streamable HTTP and OTLP receivers.
-- Production environments are read-only by default; AI-supplied booleans are never treated as authorization.
+- **Zero external dependencies & zero `unsafe` code** (`#![forbid(unsafe_code)]`).
+- Canonical workspace path confinement and symlink-escape blocking (`verprax_security::confine_path`).
+- Unconditional exclusion of secret/credential files (`verprax_security::is_secret_file_path`).
+- Linear-time recursive secret & PII redaction before WAL persistence (`verprax_security::redact_attributes`).
+- Prompt-injection isolation (`UntrustedEvidenceEnvelope`) and active signal detection (`audit_prompt_injection_signals`).
+- Hardened SSRF guard (`validate_replay_target_url`) and unconditional production read-only lock.
+- Loopback-only HTTP/OTLP defaults, DNS-rebinding `Origin` rejection, and mandatory Bearer auth for non-loopback HTTP MCP binds.
+- Independent JUnit XML / TAP / Cargo / NDJSON artifact verification catching forged `"passed"` claims.

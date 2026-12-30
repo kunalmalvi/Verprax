@@ -1,64 +1,46 @@
 [workspace]
 resolver = "3"
 members = [
+    "crates/core",
     "crates/domain",
     "crates/security",
     "crates/workspace",
+    "crates/store",
     "crates/telemetry",
     "crates/intelligence",
-    "crates/database",
     "crates/installation",
     "apps/mcp-server",
     "tests/fixtures/order-service",
 ]
 
 [workspace.package]
-version = "0.2.0"
+version = "0.3.0"
 edition = "2024"
 rust-version = "1.94"
 license = "Apache-2.0"
 repository = "https://github.com/kunalmalvi/Verprax"
 
 [workspace.dependencies]
-# Core async & serialization
-tokio = { version = "1.45", features = ["full"] }
-serde = { version = "1.0", features = ["derive"] }
-serde_json = "1.0"
-serde_yaml_ng = "0.10"
-toml = "0.8"
-uuid = { version = "1.16", features = ["v4", "serde"] }
-chrono = { version = "0.4", features = ["serde"] }
-thiserror = "2.0"
-anyhow = "1.0"
-tracing = "0.1"
-tracing-subscriber = { version = "0.3", features = ["env-filter", "json"] }
-regex = "1.11"
-sha2 = "0.10"
-hex = "0.4"
-url = "2.5"
-dirs = "6.0"
-
-# Optional loopback OTLP receiver & Streamable HTTP transport
-axum = { version = "0.8", features = ["macros"] }
-
-# Local-first embedded SQLite storage with formal SQLx migrations
-sqlx = { version = "0.9", features = ["runtime-tokio", "sqlite", "uuid", "chrono", "json", "migrate"] }
-
-# Official Rust MCP SDK (RMCP 3.x — MCP 2026-07-28 + negotiated compatibility)
-rmcp = { version = "3.12", features = ["server", "macros", "transport-io", "transport-streamable-http-server"] }
-schemars = { version = "1.0", features = ["uuid1", "chrono04"] }
-
-# CLI for serve / install / uninstall / doctor / backup / restore / version
-clap = { version = "4.5", features = ["derive", "env"] }
-
-# Testing
-tempfile = "3.19"
-
-# Internal Workspace Crates
+# Zero external dependencies — 100% pure Rust standard library.
+verprax-core = { path = "crates/core" }
 verprax-domain = { path = "crates/domain" }
 verprax-security = { path = "crates/security" }
 verprax-workspace = { path = "crates/workspace" }
+verprax-store = { path = "crates/store" }
 verprax-telemetry = { path = "crates/telemetry" }
 verprax-intelligence = { path = "crates/intelligence" }
-verprax-database = { path = "crates/database" }
 verprax-installation = { path = "crates/installation" }
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+missing_debug_implementations = "warn"
+
+[workspace.lints.clippy]
+all = "warn"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+strip = "symbols"
+panic = "abort"

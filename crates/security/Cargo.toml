@@ -2,11 +2,14 @@
 name = "verprax-security"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 license.workspace = true
+repository.workspace = true
+description = "Zero-dependency redaction, SSRF guard, path confinement, secret-file filter, and prompt-injection detector"
 
 [dependencies]
-regex = { workspace = true }
-serde = { workspace = true }
-serde_json = { workspace = true }
-url = { workspace = true }
+verprax-core = { workspace = true }
 verprax-domain = { workspace = true }
+
+[lints]
+workspace = true

@@ -1,9 +1,9 @@
 //! Controlled internal test fixture simulating a multi-step order creation service
 //! with a toggleable duplicate-record idempotency bug (`allow_duplicate_bug = true`).
-//! Used strictly inside automated Verprax tests; never treated as external customer telemetry.
 
-use chrono::Utc;
 use std::collections::{BTreeMap, HashMap};
+use verprax_core::json::Value;
+use verprax_core::time::{now_rfc3339, now_unix_ms};
 use verprax_domain::EventStatus;
 use verprax_telemetry::RawOtlpSpan;
 
@@ -14,7 +14,7 @@ pub struct OrderRecord {
     pub amount_cents: u64,
 }
 
-#[derive(Default)]
+#[derive(Debug, Default)]
 pub struct InMemoryOrderService {
     pub orders: Vec<OrderRecord>,
     by_key: HashMap<String, String>,
@@ -30,15 +30,15 @@ impl InMemoryOrderService {
         }
     }
 
-    /// Executes a 3-step workflow (`validate_order` -> `reserve_inventory` -> `persist_order`)
-    /// and emits correlated OTLP spans for Verprax telemetry ingestion tests.
     pub fn create_order(
         &mut self,
         trace_id: &str,
         idempotency_key: &str,
         amount_cents: u64,
+        ts_offset_ms: i64,
     ) -> (Result<OrderRecord, String>, Vec<RawOtlpSpan>) {
-        let now = Utc::now();
+        let ts = now_rfc3339();
+        let ts_ms = now_unix_ms() + ts_offset_ms;
         let root_span = format!("{trace_id}-sp1");
         let inv_span = format!("{trace_id}-sp2");
         let db_span = format!("{trace_id}-sp3");
@@ -51,18 +51,16 @@ impl InMemoryOrderService {
             service_name: "order-service".into(),
             operation_name: "POST /orders".into(),
             event_type: Some("http.request".into()),
-            timestamp: now,
+            timestamp: ts.clone(),
+            timestamp_unix_ms: ts_ms,
             duration_ms: 45,
             status: Some(EventStatus::Success),
             attributes: BTreeMap::from([
                 (
                     "http.header.authorization".into(),
-                    serde_json::json!("Bearer fixture-secret-token"),
+                    Value::from("Bearer fixture-secret-token"),
                 ),
-                (
-                    "order.idempotency_key".into(),
-                    serde_json::json!(idempotency_key),
-                ),
+                ("order.idempotency_key".into(), Value::from(idempotency_key)),
             ]),
         }];
 
@@ -74,12 +72,13 @@ impl InMemoryOrderService {
         spans.push(RawOtlpSpan {
             event_id: None,
             trace_id: trace_id.into(),
-            span_id: inv_span.clone(),
+            span_id: inv_span,
             parent_span_id: Some(root_span.clone()),
             service_name: "inventory-service".into(),
             operation_name: "reserve_stock".into(),
             event_type: Some("dep.rpc".into()),
-            timestamp: now,
+            timestamp: ts.clone(),
+            timestamp_unix_ms: ts_ms + 5,
             duration_ms: 18,
             status: Some(EventStatus::Success),
             attributes: BTreeMap::new(),
@@ -114,7 +113,8 @@ impl InMemoryOrderService {
             service_name: "order-db".into(),
             operation_name: "INSERT orders".into(),
             event_type: Some("db.query".into()),
-            timestamp: now,
+            timestamp: ts,
+            timestamp_unix_ms: ts_ms + 25,
             duration_ms: 12,
             status: Some(if duplicate {
                 EventStatus::Error
@@ -123,7 +123,7 @@ impl InMemoryOrderService {
             }),
             attributes: BTreeMap::from([(
                 "db.duplicate_key_violation".into(),
-                serde_json::json!(duplicate),
+                Value::Bool(duplicate),
             )]),
         });
 
@@ -139,87 +139,86 @@ impl InMemoryOrderService {
 mod tests {
     use super::*;
     use std::collections::HashSet;
-    use uuid::Uuid;
-    use verprax_database::LocalDatabase;
-    use verprax_domain::{
-        EnvironmentId, EvidenceClass, ProjectId, RegressionKind, VerificationRecord,
-    };
+    use verprax_domain::{EvidenceClass, RegressionKind, VerificationRecord, WorkspaceRecord};
     use verprax_intelligence::{
-        assess_change_impact, compare_behaviour, discover_workflows, parse_and_validate_contract,
+        assess_change_impact, compare_behaviour, discover_workflows,
+        evaluate_contract_against_runtime, parse_and_validate_contract,
         prepare_scenario_for_harness,
     };
     use verprax_security::RedactionPolicy;
+    use verprax_store::LocalStore;
     use verprax_telemetry::ingest_otlp_batch;
 
-    #[tokio::test]
-    async fn end_to_end_verprax_intelligence_detects_duplicate_order_regression() {
-        let db = LocalDatabase::open_in_memory().await.unwrap();
-        let ws_id = db
-            .upsert_workspace(
-                "ws-fixture-order",
-                "order-service",
-                "order-service",
-                "/fixtures/order-service",
-                None,
-                Some("main"),
-                &["Rust".into()],
-                &[],
-                &[],
-                &["cargo test".into()],
-            )
-            .await
+    #[test]
+    fn end_to_end_zero_dep_intelligence_detects_duplicate_order_regression() {
+        let store = LocalStore::open_in_memory();
+        let now = now_rfc3339();
+        let ws_id = store
+            .upsert_workspace(WorkspaceRecord {
+                id: "ws-fixture-order".into(),
+                slug: "order-service".into(),
+                name: "order-service".into(),
+                root_path: "/fixtures/order-service".into(),
+                git_root: None,
+                git_branch: Some("main".into()),
+                git_commit: Some("abc".into()),
+                languages: vec!["Rust".into()],
+                frameworks: vec![],
+                monorepo_packages: vec![],
+                test_commands: vec!["cargo test".into()],
+                allowed_replay_hosts: vec!["localhost".into()],
+                retention_days: 30,
+                last_indexed_at: now.clone(),
+                created_at: now.clone(),
+            })
             .unwrap();
 
-        // 1. Validate fixture Reality Contract (schema valid, runtime_verified remains false)
         let contract_yaml = include_str!("../verprax.reality.yaml");
         let report = parse_and_validate_contract(contract_yaml);
         assert!(report.schema_valid);
         assert!(!report.runtime_verified);
+        let doc = report.parsed.unwrap();
 
-        // 2. Baseline run (bug disabled: idempotent retries succeed with 0% error rate)
+        // Healthy baseline
         let mut healthy = InMemoryOrderService::new(false);
-        let (_, s1) = healthy.create_order("tr-base-1", "key-1", 1500);
-        let (_, s2) = healthy.create_order("tr-base-2", "key-1", 1500);
+        let (_, s1) = healthy.create_order("tr-base-1", "key-1", 1500, 0);
+        let (_, s2) = healthy.create_order("tr-base-2", "key-1", 1500, 100);
         assert_eq!(healthy.orders.len(), 1);
 
         let mut seen = HashSet::new();
         let base_ingest = ingest_otlp_batch(
-            ProjectId(Uuid::nil()),
-            EnvironmentId(Uuid::nil()),
+            &ws_id,
+            "testing",
             [s1, s2].concat(),
             &mut seen,
             &RedactionPolicy::default(),
         );
         assert!(base_ingest.redacted_field_count >= 2);
-        let baseline_wf = discover_workflows(
-            ProjectId(Uuid::nil()),
-            EnvironmentId(Uuid::nil()),
-            &base_ingest.accepted,
-        );
+        let (ok_verified, _) = evaluate_contract_against_runtime(&doc, &base_ingest.accepted, &[]);
+        assert!(ok_verified);
+        let baseline_wf = discover_workflows(&ws_id, &base_ingest.accepted);
 
-        // 3. Regressed run (bug enabled: duplicate retry creates 2nd record and error span)
+        // Buggy candidate
         let mut buggy = InMemoryOrderService::new(true);
-        let (_, b1) = buggy.create_order("tr-cand-1", "key-2", 1500);
-        let (_, b2) = buggy.create_order("tr-cand-2", "key-2", 1500);
+        let (_, b1) = buggy.create_order("tr-cand-1", "key-2", 1500, 1000);
+        let (_, b2) = buggy.create_order("tr-cand-2", "key-2", 1500, 1100);
         assert_eq!(buggy.orders.len(), 2);
 
         let cand_ingest = ingest_otlp_batch(
-            ProjectId(Uuid::nil()),
-            EnvironmentId(Uuid::nil()),
+            &ws_id,
+            "testing",
             [b1, b2].concat(),
             &mut seen,
             &RedactionPolicy::default(),
         );
-        db.insert_telemetry_events(&ws_id, "testing", &cand_ingest.accepted)
-            .await
+        let (fail_verified, _) =
+            evaluate_contract_against_runtime(&doc, &cand_ingest.accepted, &[]);
+        assert!(!fail_verified);
+        store
+            .insert_telemetry_events(&ws_id, "testing", &cand_ingest.accepted)
             .unwrap();
-        let candidate_wf = discover_workflows(
-            ProjectId(Uuid::nil()),
-            EnvironmentId(Uuid::nil()),
-            &cand_ingest.accepted,
-        );
+        let candidate_wf = discover_workflows(&ws_id, &cand_ingest.accepted);
 
-        // 4. Compare baseline vs candidate -> detects ConfirmedRegression
         let findings = compare_behaviour(&baseline_wf, &candidate_wf);
         assert!(
             findings
@@ -227,7 +226,6 @@ mod tests {
                 .any(|f| f.classification == RegressionKind::ConfirmedRegression)
         );
 
-        // 5. Change impact consumes real persisted workflows & contracts
         let impact = assess_change_impact(
             "fix/idempotency",
             &["src/order_service.rs".into()],
@@ -242,44 +240,45 @@ mod tests {
                 .contains(&"order-idempotency".to_string())
         );
 
-        // 6. Scenario preparation blocks production and guides harness execution in testing
         let prod_prep = prepare_scenario_for_harness(
             "scn-dup",
             "Duplicate order idempotency",
             "production",
             "high",
-            &["POST /orders twice with same key".into()],
-            &["Only 1 order record persisted".into()],
+            &["POST /orders twice".into()],
+            &["Only 1 row".into()],
             &[],
             &["cargo test".into()],
         );
         assert_eq!(prod_prep.status, "blocked_production_readonly");
 
-        // 7. Record harness verification outcome with truthful HarnessReported provenance
-        db.record_verification_result(&VerificationRecord {
-            id: "ver-fix-1".into(),
-            workspace_id: ws_id.clone(),
-            source: "harness_test".into(),
-            command_or_scenario: "cargo test -p verprax-fixture-order-service".into(),
-            working_directory: Some("/fixtures/order-service".into()),
-            test_framework: Some("cargo-test".into()),
-            status: "passed".into(),
-            exit_code: Some(0),
-            duration_ms: 85,
-            git_branch: Some("fix/idempotency".into()),
-            git_commit: Some("abc1234".into()),
-            summary: "Verified idempotent order creation".into(),
-            redacted_output: "".into(),
-            affected_files: vec!["src/order_service.rs".into()],
-            artifact_refs: vec![],
-            artifact_sha256: None,
-            evidence_class: EvidenceClass::HarnessReported,
-            recorded_at: Utc::now(),
-        })
-        .await
-        .unwrap();
+        store
+            .record_verification_result(&VerificationRecord {
+                id: "ver-fix-1".into(),
+                workspace_id: ws_id.clone(),
+                source: "harness_test".into(),
+                command_or_scenario: "cargo test -p verprax-fixture-order-service".into(),
+                working_directory: Some("/fixtures/order-service".into()),
+                test_framework: Some("cargo-test".into()),
+                status: "passed".into(),
+                exit_code: Some(0),
+                duration_ms: 85,
+                git_branch: Some("fix/idempotency".into()),
+                git_commit: Some("abc".into()),
+                summary: "Verified idempotent order creation".into(),
+                redacted_output: String::new(),
+                affected_files: vec!["src/order_service.rs".into()],
+                artifact_refs: vec![],
+                artifact_sha256: None,
+                artifact_tests_total: None,
+                artifact_tests_failed: None,
+                failing_test_names: vec![],
+                evidence_class: EvidenceClass::HarnessReported,
+                recorded_at: now,
+            })
+            .unwrap();
 
-        let stored = db.list_verification_results(&ws_id, 5).await.unwrap();
+        let stored = store.list_verification_results(&ws_id, 5);
         assert_eq!(stored[0].evidence_class, EvidenceClass::HarnessReported);
     }
 }

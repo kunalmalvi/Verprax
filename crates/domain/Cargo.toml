@@ -2,12 +2,13 @@
 name = "verprax-domain"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 license.workspace = true
+repository.workspace = true
+description = "Pure-Rust domain models and 7-level evidence provenance for Verprax"
 
 [dependencies]
-chrono = { workspace = true }
-schemars = { workspace = true }
-serde = { workspace = true }
-serde_json = { workspace = true }
-thiserror = { workspace = true }
-uuid = { workspace = true }
+verprax-core = { workspace = true }
+
+[lints]
+workspace = true
