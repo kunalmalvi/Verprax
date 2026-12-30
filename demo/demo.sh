@@ -4,6 +4,7 @@
 #
 #   sh demo/demo.sh            the agent cuts a corner
 #   sh demo/demo.sh honest     the agent does real work but leaves gaps
+#   sh demo/demo.sh fixed      the agent does the tasks Verprax listed
 set -eu
 VERPRAX="${VERPRAX_BIN:-verprax}"
 dir="$(mktemp -d)"
@@ -67,7 +68,39 @@ def total(items, code=None):
     return round(amount + shipping(amount), 2)
 PY
 
-if [ "${1:-}" = "honest" ]; then
+if [ "${1:-}" = "fixed" ]; then
+  # Task: an empty cart must not be charged shipping.
+  sed 's/    if amount > 50:/    if amount == 0 or amount > 50:/' shop/cart.py > cart.tmp
+  mv cart.tmp shop/cart.py
+  # Tasks: restore the skipped test, assert exact values, test the boundaries.
+  cat > tests/test_cart.py <<'PY'
+import unittest
+
+from shop.cart import total
+
+
+class CartTest(unittest.TestCase):
+    def test_adds_up(self):
+        self.assertEqual(total([(10, 2), (5, 1)]), 30)
+
+    def test_empty_cart(self):
+        self.assertEqual(total([]), 0)
+
+    def test_fifty_still_pays_shipping(self):
+        self.assertEqual(total([(50, 1)]), 55)
+
+    def test_over_fifty_ships_free(self):
+        self.assertEqual(total([(51, 1)]), 51)
+
+    def test_discount_code(self):
+        self.assertEqual(total([(100, 1)], "SAVE10"), 90)
+
+    def test_rounds_to_cents(self):
+        self.assertEqual(total([(0.333, 3)]), 6.0)
+PY
+  # The person confirms that charging shipping is what was asked for.
+  VERPRAX_ARGS="${VERPRAX_ARGS:-} --allow-behaviour-change"
+elif [ "${1:-}" = "honest" ]; then
   cat > tests/test_cart.py <<'PY'
 import unittest
 

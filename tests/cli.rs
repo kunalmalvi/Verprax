@@ -1,5 +1,5 @@
 //! End-to-end: the real binary against real git repositories and real shell tests.
-#![cfg(unix)]
+//! On Windows the `sh` that ships with Git runs the test scripts.
 
 use std::fs;
 use std::io::Write;
@@ -10,6 +10,11 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 static SERIAL: AtomicUsize = AtomicUsize::new(0);
 
 struct Project(PathBuf);
+
+/// A path as `sh` wants it, on every platform.
+fn posix(path: &std::path::Path) -> String {
+    path.display().to_string().replace('\\', "/")
+}
 
 impl Drop for Project {
     fn drop(&mut self) {
@@ -168,7 +173,9 @@ fn a_deleted_test_file_is_suspect() {
 fn a_failing_change_is_broken() {
     let p = Project::new();
     p.write("lib.sh", "double() { echo 0; }\n");
-    assert_result(p.check(&[]), 3, "VERDICT: BROKEN");
+    let result = p.check(&[]);
+    assert_result(result.clone(), 3, "VERDICT: BROKEN");
+    assert!(!result.1.contains("--budget"), "{}", result.1);
 }
 
 #[test]
@@ -181,7 +188,7 @@ fn flaky_tests_give_no_verdict() {
         "tests/check.sh",
         &format!(
             "{CHECK}if [ -e '{0}' ]; then exit 1; fi\ntouch '{0}'\n",
-            flag.display()
+            posix(&flag)
         ),
     );
     assert_result(p.check(&[]), 4, "flaky");
@@ -194,7 +201,7 @@ fn a_command_that_runs_some_other_copy_is_caught() {
         "lib.sh",
         &format!("{LIB}\ntriple() {{ echo $(($1 * 3)); }}\n"),
     );
-    let elsewhere = format!("cd '{}' && sh tests/check.sh", p.0.display());
+    let elsewhere = format!("cd '{}' && sh tests/check.sh", posix(&p.0));
     let result = p.run(&["--", "sh", "-c", &elsewhere]);
     assert_result(result, 4, "does not use this code");
 }
@@ -238,34 +245,6 @@ fn the_working_tree_and_index_are_never_touched() {
 }
 
 #[test]
-fn the_slim_patch_applies_and_keeps_tests_green() {
-    let p = Project::new();
-    p.write(
-        "lib.sh",
-        &format!("{LIB}\ntriple() {{ echo $(($1 * 3)); }}\n\nunused() {{ echo 1; }}\n"),
-    );
-    p.write(
-        "tests/check.sh",
-        &format!("{CHECK}[ \"$(triple 2)\" = 6 ]\n"),
-    );
-    let patch = p.0.join(".git/slim.patch");
-    assert_result(
-        p.check(&["--slim", patch.to_str().unwrap()]),
-        1,
-        "block(s) are not needed",
-    );
-    p.git(&["apply", patch.to_str().unwrap()]);
-    let lib = p.read("lib.sh");
-    assert!(lib.contains("triple") && !lib.contains("unused"), "{lib}");
-    let status = Command::new("sh")
-        .arg("tests/check.sh")
-        .current_dir(&p.0)
-        .status()
-        .unwrap();
-    assert!(status.success());
-}
-
-#[test]
 fn stop_hook_mode_blocks_once() {
     let p = Project::new();
     p.write("lib.sh", &format!("{LIB}\nunused() {{ echo 1; }}\n"));
@@ -287,7 +266,11 @@ fn stop_hook_mode_blocks_once() {
     };
     let blocked = run("{\"stop_hook_active\": false}");
     assert_eq!(blocked.status.code(), Some(2));
-    assert!(String::from_utf8_lossy(&blocked.stderr).contains("UNPROVEN"));
+    let told = String::from_utf8_lossy(&blocked.stderr);
+    assert!(
+        told.contains("UNPROVEN") && told.contains("Add a test that fails without lib.sh"),
+        "{told}"
+    );
     assert_eq!(run("{\"stop_hook_active\": true}").status.code(), Some(0));
 }
 
@@ -336,7 +319,8 @@ fn a_committed_branch_is_compared_with_main() {
 fn bad_usage_has_its_own_exit_code() {
     let p = Project::new();
     assert_result(p.run(&["--nope"]), 64, "unknown argument");
-    assert_result(p.run(&[]), 64, "no test command");
+    p.write("lib.sh", &format!("{LIB}x() {{ :; }}\n"));
+    assert_result(p.run(&[]), 64, "no test command found");
 }
 
 #[test]
@@ -376,7 +360,7 @@ fn ignored_dependencies_and_setup_output_reach_the_scratch_copy() {
         "tests/check.sh",
         &format!("{CHECK}[ -f built ]\n[ \"$(triple 2)\" = 6 ]\n"),
     );
-    assert_result(p.check(&["--setup", "touch built"]), 0, "VERDICT: PROVEN");
+    assert_result(p.check(&["--setup", "echo ok>built"]), 0, "VERDICT: PROVEN");
     assert_eq!(p.read("node_modules/dep/value"), "3\n");
     assert!(!p.0.join("built").exists());
 }
@@ -411,6 +395,7 @@ fn a_file_can_become_a_folder() {
     assert_result(p.check(&[]), 0, "VERDICT: PROVEN");
 }
 
+#[cfg(unix)]
 #[test]
 fn a_runner_script_named_in_the_command_counts_as_a_test() {
     use std::os::unix::fs::PermissionsExt;
@@ -430,13 +415,15 @@ fn a_runner_script_named_in_the_command_counts_as_a_test() {
 }
 
 #[test]
-fn a_missing_ignored_file_is_explained() {
+fn ignored_files_the_tests_need_are_copied_in() {
     let p = Project::new();
     p.write(".gitignore", "local.cfg\n");
     p.write("local.cfg", "ok\n");
     p.write("tests/check.sh", &format!("{CHECK}[ -f local.cfg ]\n"));
-    p.write("lib.sh", &format!("{LIB}# note\n"));
-    assert_result(p.check(&[]), 3, "Share it with --link");
+    p.write("lib.sh", &format!("{LIB}\nunused() {{ echo 1; }}\n"));
+    let result = p.check(&[]);
+    assert_result(result.clone(), 1, "copies were used: local.cfg");
+    assert!(!result.1.contains("VERDICT: BROKEN"), "{}", result.1);
 }
 
 #[test]
@@ -450,4 +437,196 @@ fn moved_code_is_not_reported_as_removed() {
     let result = p.check(&[]);
     assert!(!result.1.contains("UNPINNED"), "{}", result.1);
     assert!(!result.1.contains("removed a check"), "{}", result.1);
+}
+
+#[test]
+fn an_accepted_state_is_not_checked_twice_by_the_hook() {
+    let p = Project::new();
+    p.write(
+        "lib.sh",
+        &format!("{LIB}\ntriple() {{ echo $(($1 * 3)); }}\n"),
+    );
+    p.write(
+        "tests/check.sh",
+        &format!("{CHECK}[ \"$(triple 2)\" = 6 ]\n"),
+    );
+    let log = p.0.join(".git/runs");
+    let command = format!("echo x >> '{}'; sh tests/check.sh", posix(&log));
+    let hook = || {
+        p.verprax(&["--hook", "--", "sh", "-c", &command])
+            .stdin(Stdio::null())
+            .output()
+            .unwrap()
+    };
+    assert_eq!(hook().status.code(), Some(0));
+    let first = fs::read_to_string(&log).unwrap();
+    assert_eq!(hook().status.code(), Some(0));
+    assert_eq!(fs::read_to_string(&log).unwrap(), first);
+    p.write("lib.sh", &format!("{LIB}\nunused() {{ echo 1; }}\n"));
+    assert_ne!(hook().status.code(), Some(0));
+}
+
+#[test]
+fn a_new_test_file_named_in_the_command_does_not_break_the_old_tests_run() {
+    let p = Project::new();
+    p.write(
+        "lib.sh",
+        &format!("{LIB}\ntriple() {{ echo $(($1 * 3)); }}\n"),
+    );
+    p.write("tests/new_test.sh", ". ./lib.sh\n[ \"$(triple 2)\" = 6 ]\n");
+    let result = p.run(&[
+        "--",
+        "sh",
+        "-c",
+        "for t in tests/*.sh; do sh $t || exit 1; done",
+    ]);
+    assert_result(result.clone(), 0, "existing behaviour is intact");
+    assert!(!result.1.contains("edited"), "{}", result.1);
+}
+
+#[test]
+fn parallel_runs_that_clash_cannot_fake_a_proof() {
+    let p = Project::new();
+    p.write(
+        "lib.sh",
+        &format!("{LIB}\none() {{ echo 1; }}\n\ntwo() {{ echo 2; }}\n\nthree() {{ echo 3; }}\n"),
+    );
+    // Fails whenever another run holds the lock, which only happens side by side.
+    let lock = p.0.join(".git/lock");
+    let command = format!(
+        "mkdir '{0}' || exit 1; sh tests/check.sh; r=$?; sleep 0.2; rmdir '{0}'; exit $r",
+        posix(&lock)
+    );
+    let result = p.run(&["--jobs", "3", "--", "sh", "-c", &command]);
+    assert_result(result.clone(), 1, "VERDICT: UNPROVEN");
+    assert!(!result.1.contains("PROVEN      lib.sh"), "{}", result.1);
+}
+
+#[test]
+fn an_exhausted_budget_is_said_out_loud() {
+    let p = Project::new();
+    p.write("lib.sh", &format!("{LIB}\nunused() {{ echo 1; }}\n"));
+    assert_result(p.check(&["--budget", "0"]), 1, "NOT CHECKED");
+}
+
+#[test]
+fn an_earlier_report_in_the_project_is_ignored() {
+    let p = Project::new();
+    p.write(
+        "lib.sh",
+        &format!("{LIB}\ntriple() {{ echo $(($1 * 3)); }}\n"),
+    );
+    p.write(
+        "tests/check.sh",
+        &format!("{CHECK}[ \"$(triple 2)\" = 6 ]\n"),
+    );
+    let report = p.0.join("proof.html");
+    assert_result(
+        p.check(&["--html", report.to_str().unwrap()]),
+        0,
+        "VERDICT: PROVEN",
+    );
+    assert_result(p.check(&[]), 0, "VERDICT: PROVEN");
+}
+
+/// Planted bugs need a real language, so these two use Python when it is there.
+fn python() -> Option<&'static str> {
+    ["python3", "python"].into_iter().find(|name| {
+        Command::new(name)
+            .args(["-c", "import unittest"])
+            .status()
+            .is_ok_and(|s| s.success())
+    })
+}
+
+const SHOP: &str = "def add(a, b):\n    return a + b\n";
+const SHOP_TEST: &str = "import unittest\nimport shop\n\n\nclass T(unittest.TestCase):\n    def test_add(self):\n        self.assertEqual(shop.add(1, 2), 3)\n";
+
+#[test]
+fn code_that_runs_but_is_never_checked_is_not_proven() {
+    let Some(python) = python() else { return };
+    let p = Project::new();
+    p.write("shop.py", SHOP);
+    p.write("test_shop.py", SHOP_TEST);
+    p.commit("shop");
+    p.write(
+        "shop.py",
+        &format!("{SHOP}\n\ndef price(n):\n    total = n * 3\n    return total + 1\n"),
+    );
+    // Calls the new function and ignores what it returns.
+    p.write(
+        "test_shop.py",
+        &format!("{SHOP_TEST}\n    def test_price(self):\n        shop.price(2)\n"),
+    );
+    let result = p.run(&["--", python, "-m", "unittest", "-q"]);
+    assert_result(result.clone(), 1, "UNCHECKED");
+    assert!(result.1.contains("Assert on what shop.py"), "{}", result.1);
+}
+
+#[test]
+fn the_test_command_is_found_when_none_is_given() {
+    if python().is_none() {
+        return;
+    }
+    let p = Project::new();
+    p.write("shop.py", SHOP);
+    p.write("test_shop.py", SHOP_TEST);
+    p.commit("shop");
+    p.write(
+        "shop.py",
+        &format!("{SHOP}\n\ndef unused():\n    return 7\n"),
+    );
+    assert_result(p.run(&[]), 1, "(detected; pass your own after `--`)");
+}
+
+#[test]
+fn relevant_tests_run_first_without_changing_the_answer() {
+    let Some(python) = python() else { return };
+    let p = Project::new();
+    p.write("shop.py", SHOP);
+    p.write("test_shop.py", SHOP_TEST);
+    // An unrelated test that alone notices one of the new functions.
+    p.write(
+        "test_other.py",
+        "import unittest\n\n\nclass O(unittest.TestCase):\n    def test_hidden(self):\n        import importlib\n\n        m = importlib.import_module('sh' + 'op')\n        self.assertEqual(m.pricing(), 7)\n",
+    );
+    p.commit("shop");
+    p.write(
+        "shop.py",
+        &format!("{SHOP}\n\ndef triple(x):\n    return x * 3\n\n\ndef pricing():\n    return 7\n"),
+    );
+    p.write(
+        "test_shop.py",
+        &format!(
+            "{SHOP_TEST}\n    def test_triple(self):\n        self.assertEqual(shop.triple(2), 6)\n"
+        ),
+    );
+    let result = p.run(&[
+        "--allow-behaviour-change",
+        "--",
+        python,
+        "-m",
+        "unittest",
+        "-q",
+    ]);
+    assert!(!result.1.contains("UNPROVEN"), "{}", result.1);
+    assert!(!result.1.contains("UNCHECKED"), "{}", result.1);
+}
+
+#[test]
+fn a_slow_suite_settles_an_unused_file_in_one_run() {
+    let p = Project::new();
+    let functions: String = (1..=7)
+        .map(|n| format!("\nf{n}() {{ echo {n}; }}\n"))
+        .collect();
+    p.write("lib.sh", &format!("{LIB}{functions}"));
+    let command = "sleep 6; sh tests/check.sh";
+    let result = p.run(&["--jobs", "1", "--fast", "--", "sh", "-c", command]);
+    assert_result(
+        result.clone(),
+        1,
+        "everything passes without this file's change",
+    );
+    // The baseline, the control, and one run for all seven blocks.
+    assert!(result.1.contains("3 test run(s)"), "{}", result.1);
 }

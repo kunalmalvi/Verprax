@@ -6,8 +6,8 @@ branding:
 
 inputs:
   test-command:
-    description: Test command, split on spaces (e.g. "pytest -q"). No quotes, pipes or "&&".
-    required: true
+    description: Test command, split on spaces (e.g. "pytest -q"). No quotes, pipes or "&&". Found for you when empty.
+    default: ""
   base:
     description: Revision to compare against. Defaults to the pull request's target branch.
     default: ""
@@ -48,8 +48,9 @@ runs:
         if [ -n "$SETUP_COMMAND" ]; then options+=(--setup "$SETUP_COMMAND"); fi
         read -r -a extra <<< "$EXTRA_ARGS"
         read -r -a command <<< "$TEST_COMMAND"
+        if [ "${#command[@]}" -gt 0 ]; then extra+=(-- "${command[@]}"); fi
         rm -f "$RUNNER_TEMP/verprax.md"
         status=0
-        verprax "${options[@]}" ${extra[@]+"${extra[@]}"} -- "${command[@]}" || status=$?
+        verprax "${options[@]}" ${extra[@]+"${extra[@]}"} || status=$?
         if [ -f "$RUNNER_TEMP/verprax.md" ]; then cat "$RUNNER_TEMP/verprax.md" >> "$GITHUB_STEP_SUMMARY"; fi
         exit "$status"

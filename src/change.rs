@@ -208,6 +208,12 @@ pub fn load(
         } else {
             repo.blob(&entry.new_oid)?
         };
+        // Verprax's own report from an earlier run is not part of the change.
+        if new.starts_with(b"<!doctype html>")
+            && new.windows(16).take(2048).any(|w| w == b"<title>Verprax: ")
+        {
+            continue;
+        }
         let kind = classify::classify(&entry.path, test_globs);
         let symlink = entry.old_mode == "120000" || entry.new_mode == "120000";
         let mut hunks = if symlink {

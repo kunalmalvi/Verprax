@@ -46,6 +46,24 @@ jobs:
       # The explicit toolchain wins over rust-toolchain.toml.
       - run: cargo +1.88.0 test --locked
 
+  languages:
+    name: Real projects in eight languages
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+      - run: cargo build --release --locked
+      - run: VERPRAX_BIN=target/release/verprax sh tests/languages.sh
+      - name: The demo must still catch the agent
+        run: |
+          status=0
+          VERPRAX_BIN="$PWD/target/release/verprax" sh demo/demo.sh > demo.txt || status=$?
+          cat demo.txt
+          test "$status" = 2
+          grep -q 'VERDICT: SUSPECT' demo.txt
+      - name: Doing the listed tasks must reach PROVEN
+        run: VERPRAX_BIN="$PWD/target/release/verprax" sh demo/demo.sh fixed
+
   action:
     name: GitHub Action, end to end
     runs-on: ubuntu-latest

@@ -11,6 +11,7 @@ use std::time::{Duration, Instant};
 #[derive(Debug, Clone)]
 pub struct Outcome {
     pub passed: bool,
+    pub code: Option<i32>,
     pub timed_out: bool,
     pub tail: String,
     pub duration: Duration,
@@ -20,6 +21,7 @@ impl Outcome {
     pub fn failed(tail: String) -> Self {
         Self {
             passed: false,
+            code: None,
             timed_out: false,
             tail,
             duration: Duration::ZERO,
@@ -161,6 +163,7 @@ pub fn run(argv: &[String], sandbox: &Sandbox, timeout: Duration) -> Result<Outc
         if let Some(status) = child.try_wait().map_err(|e| e.to_string())? {
             return Ok(Outcome {
                 passed: status.success(),
+                code: status.code(),
                 timed_out: false,
                 tail: tail(sandbox),
                 duration: started.elapsed(),
@@ -170,6 +173,7 @@ pub fn run(argv: &[String], sandbox: &Sandbox, timeout: Duration) -> Result<Outc
             kill_tree(&mut child);
             return Ok(Outcome {
                 passed: false,
+                code: None,
                 timed_out: true,
                 tail: tail(sandbox),
                 duration: started.elapsed(),

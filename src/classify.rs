@@ -8,13 +8,11 @@ pub enum Kind {
     Doc,
 }
 
-/// Markup and style sheets are left out: unit tests rarely see them, and Verprax's
-/// own HTML report must not be probed on the next run.
 const SOURCE_EXT: &[&str] = &[
     "rs", "py", "js", "jsx", "ts", "tsx", "mjs", "cjs", "mts", "cts", "go", "java", "kt", "kts",
     "scala", "rb", "php", "c", "h", "cc", "cpp", "hpp", "cxx", "cs", "swift", "m", "mm", "ex",
     "exs", "erl", "hs", "ml", "clj", "dart", "lua", "r", "jl", "sh", "bash", "ps1", "sql", "vue",
-    "svelte", "astro", "zig", "nim", "sol",
+    "svelte", "astro", "zig", "nim", "sol", "html", "htm", "css", "scss", "less",
 ];
 
 const DOC_EXT: &[&str] = &[
@@ -56,6 +54,11 @@ pub fn extension(path: &str) -> String {
         Some((stem, ext)) if !stem.is_empty() => ext.to_ascii_lowercase(),
         _ => String::new(),
     }
+}
+
+/// Markup and style sheets, which many test suites legitimately never read.
+pub fn is_markup(path: &str) -> bool {
+    ["html", "htm", "css", "scss", "less"].contains(&extension(path).as_str())
 }
 
 /// Configuration of a test runner, as opposed to a test.
@@ -177,7 +180,8 @@ mod tests {
         }
         assert_eq!(classify("README.md", &[]), Kind::Doc);
         assert_eq!(classify("package.json", &[]), Kind::Config);
-        assert_eq!(classify("proof.html", &[]), Kind::Config);
+        assert_eq!(classify("web/page.html", &[]), Kind::Source);
+        assert!(is_markup("a.scss") && !is_markup("a.ts"));
     }
 
     #[test]
