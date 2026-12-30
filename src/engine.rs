@@ -706,16 +706,30 @@ pub fn prove(options: &Options) -> Result<Report, String> {
 
     // Run experiments side by side, if the tests can stand it. The first round
     // on every copy is also the repeat that exposes flaky tests.
-    let jobs = options.jobs.unwrap_or_else(automatic_jobs).clamp(1, 32);
-    for _ in 1..jobs {
-        sandboxes.push(prepare(
-            &repo,
-            &head,
-            options,
-            &automatic,
-            &ignored,
-            lab.timeout,
-        )?);
+    // Extra copies cost setup time, which only a slow suite earns back.
+    let jobs = options
+        .jobs
+        .unwrap_or_else(|| {
+            if baseline.duration < Duration::from_secs(1) {
+                1
+            } else {
+                automatic_jobs()
+            }
+        })
+        .clamp(1, 32);
+    let more: Vec<Result<Sandbox, String>> = std::thread::scope(|scope| {
+        let workers: Vec<_> = (1..jobs)
+            .map(|_| {
+                scope.spawn(|| prepare(&repo, &head, options, &automatic, &ignored, lab.timeout))
+            })
+            .collect();
+        workers
+            .into_iter()
+            .map(|w| w.join().unwrap_or_else(|_| Err("a worker panicked".into())))
+            .collect()
+    });
+    for sandbox in more {
+        sandboxes.push(sandbox?);
     }
     if sandboxes.len() > 1 || !options.fast {
         let copies: Vec<usize> = (0..sandboxes.len()).collect();
