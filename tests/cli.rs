@@ -209,9 +209,18 @@ fn a_command_that_runs_some_other_copy_is_caught() {
 #[test]
 fn a_hanging_command_is_stopped() {
     let p = Project::new();
-    p.write("lib.sh", &format!("{LIB}sleep 30\n"));
+    p.write("lib.sh", &format!("{LIB}# changed\nx() {{ :; }}\n"));
+    // A two-level tree. Git Bash detaches its children on Windows, where test
+    // runners are native processes, so that platform uses native ones too.
+    let sleeper: &[&str] = if cfg!(windows) {
+        &["cmd", "/C", "ping -n 30 127.0.0.1 >nul"]
+    } else {
+        &["sh", "-c", "sleep 30; true"]
+    };
+    let mut args = vec!["--timeout", "1", "--"];
+    args.extend(sleeper);
     let started = std::time::Instant::now();
-    assert_result(p.check(&["--timeout", "1"]), 3, "timed out");
+    assert_result(p.run(&args), 3, "timed out");
     assert!(started.elapsed().as_secs() < 20);
 }
 
