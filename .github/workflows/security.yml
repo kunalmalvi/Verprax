@@ -16,7 +16,7 @@ jobs:
     name: No third-party crates, no unsafe
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - name: Check Cargo.lock and sources
         run: |
           if grep -q '^source = ' Cargo.lock; then

@@ -292,7 +292,7 @@ The agent receives the findings and has to deal with them. The hook sends it bac
 
 ```yaml
 steps:
-  - uses: actions/checkout@v4
+  - uses: actions/checkout@v7
     with:
       fetch-depth: 0          # Verprax needs the base branch
   # ...install your dependencies as usual...
