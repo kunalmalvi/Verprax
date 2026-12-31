@@ -67,10 +67,12 @@ impl<'a> Side<'a> {
                 return None;
             }
             if python && starts {
-                let indent = line
+                // As written: a tab is not one space.
+                let indent: String = line
                     .iter()
                     .take_while(|b| matches!(b, b' ' | b'\t'))
-                    .count();
+                    .map(|&b| if b == b'\t' { 't' } else { 's' })
+                    .collect();
                 for byte in format!("\n{indent}:").bytes() {
                     out.push(byte);
                     code.push(true);
@@ -121,6 +123,35 @@ pub fn same_code(
     }
 }
 
+/// Whether the `;` that follows `before` does more than end a line: after
+/// `return`, or as the empty body of `if (x);`.
+fn means_something(before: &[u8], code: &[bool]) -> bool {
+    let word = |b: &u8| b.is_ascii_alphanumeric() || *b == b'_';
+    let ends_with_word = |text: &[u8], words: &[&str]| {
+        let start = text.iter().rposition(|b| !word(b)).map_or(0, |i| i + 1);
+        words.iter().any(|w| w.as_bytes() == &text[start..])
+    };
+    let before = before.trim_ascii_end();
+    let words = [
+        "return", "break", "continue", "throw", "yield", "else", "do",
+    ];
+    if ends_with_word(before, &words) {
+        return true;
+    }
+    if !before.ends_with(b")") {
+        return false;
+    }
+    let mut depth = 0;
+    let open = (0..before.len()).rev().find(|&i| {
+        if code[i] {
+            depth += i32::from(before[i] == b')') - i32::from(before[i] == b'(');
+        }
+        depth == 0
+    });
+    // A condition that starts before these lines cannot be ruled out.
+    open.is_none_or(|i| ends_with_word(before[..i].trim_ascii_end(), &["if", "while", "for"]))
+}
+
 /// Removes what only formatters care about from the canonical bytes.
 fn tidy(out: &[u8], code: &[bool], script: bool, python: bool) -> String {
     let word = |b: u8| b.is_ascii_alphanumeric() || b == b'_' || b == b'$' || b >= 0x80;
@@ -146,7 +177,9 @@ fn tidy(out: &[u8], code: &[bool], script: bool, python: bool) -> String {
             // the items: `(x,)` is not `(x)`.
             b',' => {
                 let closes = next_code(i + 1)
-                    .is_some_and(|j| code[j] && matches!(out[j], b')' | b']' | b'}'));
+                    .is_some_and(|j| code[j] && matches!(out[j], b')' | b']' | b'}'))
+                    // `[a,,]` has a hole in it.
+                    && !out[..i].trim_ascii_end().ends_with(b",");
                 if closes {
                     let mut depth = 0;
                     let another = (0..i).rev().take_while(|&j| {
@@ -175,7 +208,7 @@ fn tidy(out: &[u8], code: &[bool], script: bool, python: bool) -> String {
                 let next = next_code(i + 1).map(|j| out[j]);
                 let hazard = matches!(next, Some(b'(' | b'[' | b'`' | b'+' | b'-' | b'/'));
                 let ends_line = out.get(i + 1).is_none_or(|b| matches!(b, b' ' | b'}'));
-                if ends_line && !hazard {
+                if ends_line && !hazard && !means_something(&out[..i], &code[..i]) {
                     keep[i] = false;
                 }
             }
@@ -237,6 +270,7 @@ mod tests {
             ),
             ("a.js", "call(a,b)\n", "call(\n  a,\n  b,\n);\n"),
             ("a.go", "x:=[]int{1,2}\n", "x := []int{\n\t1,\n\t2,\n}\n"),
+            ("a.js", "go()\nif (a) stop()\n", "go();\nif (a) stop();\n"),
         ] {
             assert!(same(path, old, new), "{path}: {old:?} {new:?}");
         }
@@ -260,6 +294,11 @@ mod tests {
             ),
             ("a.rb", "puts -a\n", "puts - a\n"),
             ("a.py", "x = 1\n", "x = 2  # noqa\n"),
+            ("a.py", "if a:\n\t\tb()\n", "if a:\n  b()\n"),
+            ("a.js", "if (x) go()\n", "if (x); go()\n"),
+            ("a.js", "while (next()) use()\n", "while (next());\nuse()\n"),
+            ("a.js", "return;\ngo()\n", "return go()\n"),
+            ("a.js", "x = [1,,]\n", "x = [1,]\n"),
         ] {
             assert!(!same(path, old, new), "{path}: {old:?} {new:?}");
         }
