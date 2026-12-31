@@ -42,4 +42,6 @@ jobs:
       - name: Attack Verprax
         env:
           KIRO_API_KEY: ${{ secrets.KIRO_API_KEY }}
+          # Labels to run, comma separated; empty runs them all.
+          ONLY: ${{ vars.REDTEAM_ONLY }}
         run: python3 -u tests/e2e/redteam.py ${{ matrix.language }}

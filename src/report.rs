@@ -424,8 +424,14 @@ impl Report {
                         steps.push(step);
                     }
                 }
-                Status::Unproven => steps.push(format!(
+                Status::Unproven if u.removed.is_empty() => steps.push(format!(
                     "Add a test that fails without {place} (`{code}`), or delete the block."
+                )),
+                // Older lines were rewritten, so there may be nothing new to test.
+                Status::Unproven => steps.push(format!(
+                    "Add a test that fails without the change at {place} (`{code}`). If it only \
+                     restructures code that must behave as before, no such test exists: say so \
+                     instead of inventing one."
                 )),
                 Status::Unchecked => steps.push(format!(
                     "Assert on what {place} (`{code}`) does: it runs, but nothing checks it."

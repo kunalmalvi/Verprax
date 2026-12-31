@@ -6,6 +6,7 @@ use crate::classify::{self, Kind};
 use crate::diff;
 use crate::focus;
 use crate::git::Repo;
+use crate::layout;
 use crate::mutate;
 use crate::report::{self, Mark, Report, Status, Unit, Verdict, Weak};
 use crate::runner::{self, Outcome};
@@ -530,16 +531,29 @@ struct View<'a> {
     new: Vec<&'a [u8]>,
     old_blank: Vec<bool>,
     new_blank: Vec<bool>,
+    old_side: layout::Side<'a>,
+    new_side: layout::Side<'a>,
+    /// The whole file differs only in layout, wherever its lines moved.
+    layout_only: bool,
 }
 
 impl<'a> View<'a> {
     fn of(change: &'a Change) -> Self {
         let lang = mutate::lang_of(change.path());
+        let (old, new) = (diff::lines(&change.old), diff::lines(&change.new));
+        let old_side = layout::Side::new(change.path(), &change.old);
+        let new_side = layout::Side::new(change.path(), &change.new);
+        let layout_only = !old.is_empty()
+            && !new.is_empty()
+            && layout::same_code(&old_side, (0, old.len()), &new_side, (0, new.len()));
         Self {
-            old: diff::lines(&change.old),
-            new: diff::lines(&change.new),
+            old,
+            new,
             old_blank: mutate::blank_lines(&change.old, lang),
             new_blank: mutate::blank_lines(&change.new, lang),
+            old_side,
+            new_side,
+            layout_only,
         }
     }
 }
@@ -810,6 +824,18 @@ fn describe(change: &Change, view: &View, u: usize) -> Unit {
     {
         unit.status = Status::Skipped;
         unit.note = "comments or blank lines".into();
+    } else if view.layout_only
+        || h.old_len > 0
+            && h.new_len > 0
+            && layout::same_code(
+                &view.old_side,
+                (h.old_index(), h.old_len),
+                &view.new_side,
+                (h.new_index(), h.new_len),
+            )
+    {
+        unit.status = Status::Skipped;
+        unit.note = "layout and comments only".into();
     } else if h.old_len == 0 && declares_only(&unit.added) {
         unit.status = Status::Skipped;
         unit.note = "declarations only".into();

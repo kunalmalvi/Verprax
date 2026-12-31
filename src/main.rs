@@ -11,6 +11,7 @@ mod harness;
 mod hook;
 mod install;
 mod json;
+mod layout;
 mod mutate;
 mod page;
 mod report;
