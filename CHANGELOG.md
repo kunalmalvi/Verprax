@@ -1,5 +1,11 @@
 # Changelog
 
+## [Unreleased]
+
+### Fixed
+- A stop hook started in the folder above the repository, as Kiro Web starts it, found nothing to
+  check and let unfinished work through. A single repository in that folder is now checked.
+
 ## [0.5.0] — 2026-12-31
 
 Verprax now works with almost any coding agent, and a large round of adversarial review closed

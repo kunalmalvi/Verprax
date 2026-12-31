@@ -504,6 +504,35 @@ fn a_hook_started_elsewhere_finds_the_project_it_is_told() {
 }
 
 #[test]
+fn a_hook_started_above_the_repository_still_checks_it() {
+    let workspace = Project::new();
+    fs::remove_dir_all(workspace.0.join(".git")).unwrap();
+    let inner = Project::new();
+    inner.unused(1);
+    let moved = workspace.0.join("app");
+    fs::rename(&inner.0, &moved).unwrap();
+    let stop = |home: &std::path::Path| {
+        let out = Command::new(env!("CARGO_BIN_EXE_verprax"))
+            .args(["--hook", "--", "sh", "tests/check.sh"])
+            .current_dir(&workspace.0)
+            .env("GIT_CEILING_DIRECTORIES", std::env::temp_dir())
+            .env("HOME", home)
+            .env("USERPROFILE", home)
+            .stdin(Stdio::null())
+            .output()
+            .unwrap();
+        text(&out).1
+    };
+    let elsewhere = std::env::temp_dir();
+    assert_eq!(stop(&workspace.0), "", "a home folder is not a workspace");
+    let second = workspace.0.join("lib");
+    fs::create_dir_all(second.join(".git")).unwrap();
+    assert_eq!(stop(&elsewhere), "", "which of two is not guessed");
+    fs::remove_dir_all(&second).unwrap();
+    assert!(stop(&elsewhere).contains(BLOCKS));
+}
+
+#[test]
 fn its_own_hook_files_are_not_part_of_the_change() {
     let p = Project::new();
     assert_result(init(&p, &["opencode", "pi", "amp", "claude"]), 0, "+ Pi");
