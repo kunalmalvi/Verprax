@@ -327,7 +327,7 @@ These need an account to run, so CI cannot drive them. Please
 | Agent | `verprax init …` |
 |---|---|
 | Cursor | `cursor` |
-| Kiro (documented to send the agent back in CLI V3) | `kiro` |
+| Kiro: trust the workspace when asked. Documented to send the agent back in CLI V3 | `kiro` |
 | Factory Droid | `droid` |
 | Devin | `devin` |
 | Amp | `amp` |

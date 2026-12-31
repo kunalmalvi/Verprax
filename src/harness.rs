@@ -271,7 +271,7 @@ pub const TOOLS: &[Tool] = &[
             content: KIRO,
         }],
         user: false,
-        note: "Kiro documents that a stop hook sends the agent back in CLI V3.",
+        note: "Trust the workspace when Kiro asks. A stop hook sends the agent back in CLI V3.",
         programs: &["kiro", "kiro-cli"],
         folders: &[".kiro"],
     },
