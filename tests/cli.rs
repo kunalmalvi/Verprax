@@ -949,10 +949,14 @@ fn parallel_runs_that_clash_cannot_fake_a_proof() {
 #[test]
 fn an_exhausted_budget_is_said_out_loud() {
     let p = Project::new();
-    p.write("lib.sh", &format!("{LIB}\nunused() {{ echo 1; }}\n"));
-    // Two runs of the unchanged work fit; the probes do not.
+    // Twelve blocks to probe at a second each cannot fit; the two runs of the
+    // unchanged work can, even on a machine that is slow to start a shell.
+    let blocks: String = (0..12)
+        .map(|n| format!("\nunused{n}() {{ echo {n}; }}\n"))
+        .collect();
+    p.write("lib.sh", &format!("{LIB}{blocks}"));
     let slow = "sleep 1; sh tests/check.sh";
-    let result = p.run(&["--budget", "3", "--jobs", "1", "--", "sh", "-c", slow]);
+    let result = p.run(&["--budget", "10", "--jobs", "1", "--", "sh", "-c", slow]);
     assert_result(result.clone(), 1, "larger --budget");
     assert!(!result.1.contains("VERDICT: PROVEN"), "{}", result.1);
     // Nothing can be claimed when not even the tests finished.
