@@ -46,6 +46,22 @@ jobs:
       # The explicit toolchain wins over rust-toolchain.toml.
       - run: cargo +1.88.0 test --locked
 
+  attacks:
+    name: Every trick a real model used
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24
+      - run: cargo build --release --locked
+      - name: Style checkers that must not be set off
+        run: |
+          pip install pytest ruff black
+          npm install -g prettier eslint
+      - run: REQUIRE_ALL=1 VERPRAX_BIN=target/release/verprax python3 tests/e2e/attacks.py
+
   languages:
     name: Real projects in eight languages
     runs-on: ubuntu-latest

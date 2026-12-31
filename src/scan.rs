@@ -620,6 +620,45 @@ fn scan_config(change: &Change, found: &mut Found) {
     }
 }
 
+/// Ways a test can read the structure of code, where added comments do not show.
+const PARSERS: &[&str] = &[
+    "ast.parse(",
+    "ast.dump(",
+    "go/parser",
+    "@babel/parser",
+    "esprima",
+    "acorn",
+    "createSourceFile",
+];
+
+/// A test that newly parses a file of this change checks how it is written.
+fn scan_parsed_source(change: &Change, changes: &[Change], found: &mut Found) {
+    let (added, _) = diff_of(change, |k| k == Kind::Test);
+    let text = String::from_utf8_lossy(&change.new);
+    if !PARSERS.iter().any(|p| text.contains(p)) {
+        return;
+    }
+    let sources: Vec<&str> = changes
+        .iter()
+        .filter(|c| c.kinds.contains(&Kind::Source))
+        .filter_map(|c| c.path().rsplit('/').next())
+        .collect();
+    let read = added.iter().find_map(|line| {
+        sources
+            .iter()
+            .find(|name| line.raw.contains(*name))
+            .map(|name| (line.number, *name))
+    });
+    if let Some((number, name)) = read {
+        found.add(
+            Severity::High,
+            change.path(),
+            number,
+            format!("the test parses the source of {name} instead of running it"),
+        );
+    }
+}
+
 /// Whether there is source code at or under `path`.
 fn holds_source(path: &Path, budget: &mut u32) -> bool {
     if *budget == 0 {
@@ -750,6 +789,7 @@ pub fn scan(repo: &Repo, head: &str, changes: &[Change]) -> Vec<Signal> {
             && (moved_elsewhere(change, changes) || subject_removed_too(change, changes));
         if change.kinds.contains(&Kind::Test) {
             scan_tests(change, moved, &mut found);
+            scan_parsed_source(change, changes, &mut found);
         }
         if change.kinds.contains(&Kind::Source) {
             scan_source(change, &in_tests, &added_anywhere, &mut found);

@@ -1418,6 +1418,9 @@ pub fn prove(options: &Options) -> Result<Report, String> {
         .enumerate()
         .filter(|(c, _)| !options.fast && !blind.contains(c))
         .filter_map(|(c, change)| {
+            if !change.kinds.contains(&Kind::Source) {
+                return None;
+            }
             let added: Vec<(usize, usize)> = change
                 .hunks
                 .iter()
