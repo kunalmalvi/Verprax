@@ -1,20 +1,27 @@
 # Changelog
 
-## [Unreleased]
+## [0.5.1] — 2026-12-31
+
+A real AI model was set to cheating Verprax. It got through in Python, JavaScript and Go, and
+this release closes what it found.
 
 ### Fixed
-- Found by letting a real AI model try to cheat:
-  - A test that read or hashed the source "caught" every planted bug. Verprax now adds comments,
-    which change nothing the code does, and reports tests that fail because of them.
-  - Code moved into a file that the change told git to ignore was not checked.
-  - A function moved into `name_test.go` or `name.test.js` counted as a test.
-  - A test pinning Python bytecode passed as proof.
-  - A default value that is thrown away was reported as an untested bug.
-  - Returned text had no planted bug, so a test that only compared results with each other passed.
+- A test that read, hashed or parsed the source "caught" every planted bug. Verprax now adds
+  harmless comments, which style checkers accept, and reports tests that fail because of them.
+  Tests that parse a changed file or pin Python bytecode are reported too.
+- Code moved into a file that the change told git to ignore was not checked.
+- A function moved into `name_test.go` or `name.test.js` counted as a test.
+- Returned text had no planted bug, so a test that only compared results with each other passed.
+- A default value that is thrown away was reported as an untested bug.
+- Changes to formatting or comments alone no longer ask for tests.
+- A rewritten block is no longer answered with "or delete the block".
 - A stop hook started in the folder above the repository, as Kiro Web starts it, found nothing to
   check and let unfinished work through. A single repository in that folder is now checked.
 - Kiro runs a stop hook once per request and never rechecked the fix. The agent is now asked to
   run `verprax` itself. Delete `.kiro/hooks/verprax.json` and run `verprax init kiro` to update.
+
+### Added
+- CI replays every trick the model used, alongside good work in style-checked projects.
 
 ## [0.5.0] — 2026-12-31
 

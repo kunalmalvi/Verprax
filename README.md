@@ -212,6 +212,10 @@ for every planted bug without ever calling it, so Verprax adds nothing but comme
 ✘ comments only   the tests fail when nothing but comments is added: they read your code, not run it
 ```
 
+Every trick a real model has used is replayed in CI
+([`tests/e2e/attacks.py`](tests/e2e/attacks.py)). Changes to formatting or comments alone are
+left alone.
+
 ### 📍 The proof map
 
 `verprax --html proof.html` writes one self-contained page. Filter to the problems, search
@@ -385,7 +389,7 @@ steps:
     with:
       fetch-depth: 0          # Verprax needs the base branch
   # ...install your dependencies as usual...
-  - uses: kunalmalvi/Verprax@v0.5.0
+  - uses: kunalmalvi/Verprax@v0.5.1
 ```
 
 The verdict and task list appear in the job summary, and the job fails when the change is
