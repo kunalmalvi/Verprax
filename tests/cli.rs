@@ -957,7 +957,8 @@ fn an_exhausted_budget_is_said_out_loud() {
     p.write("lib.sh", &format!("{LIB}{blocks}"));
     let slow = "sleep 1; sh tests/check.sh";
     let result = p.run(&["--budget", "10", "--jobs", "1", "--", "sh", "-c", slow]);
-    assert_result(result.clone(), 1, "larger --budget");
+    assert_result(result.clone(), 1, "The time budget ran out");
+    assert!(result.1.contains("NOT CHECKED"), "{}", result.1);
     assert!(!result.1.contains("VERDICT: PROVEN"), "{}", result.1);
     // Nothing can be claimed when not even the tests finished.
     let result = p.run(&["--budget", "0", "--", "sh", "-c", slow]);
