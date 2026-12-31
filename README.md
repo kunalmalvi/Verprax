@@ -20,10 +20,15 @@
 </p>
 
 <p align="center">
+  <b>Claude Code · Codex · Gemini CLI · Copilot · Cursor · Kiro · OpenCode · Goose · Qwen · Grok · OpenHands · and more</b><br/>
+  <sub>One command, <code>verprax init</code>, and your agent cannot call it done until it is proven.</sub>
+</p>
+
+<p align="center">
   <a href="#-quick-start"><b>🚀 Quick start</b></a> &nbsp;·&nbsp;
   <a href="#-the-proof-loop"><b>🔁 Proof loop</b></a> &nbsp;·&nbsp;
   <a href="#-superpowers"><b>✨ Superpowers</b></a> &nbsp;·&nbsp;
-  <a href="#-make-your-agent-prove-it"><b>🤖 Agents</b></a> &nbsp;·&nbsp;
+  <a href="#-works-with-your-agent"><b>🤖 Agents</b></a> &nbsp;·&nbsp;
   <a href="#-performance"><b>⚡ Performance</b></a> &nbsp;·&nbsp;
   <a href="#-faq"><b>❓ FAQ</b></a>
 </p>
@@ -37,9 +42,9 @@
   <tr>
     <td align="center" width="20%"><h2>1</h2><sub>command, just<br/><code>verprax</code></sub></td>
     <td align="center" width="20%"><h2>6</h2><sub>experiments on<br/>your change</sub></td>
-    <td align="center" width="20%"><h2>8</h2><sub>languages checked<br/>on every commit</sub></td>
+    <td align="center" width="20%"><h2>13</h2><sub>agents tested with<br/>their real CLIs</sub></td>
+    <td align="center" width="20%"><h2>8</h2><sub>languages checked<br/>in CI</sub></td>
     <td align="center" width="20%"><h2>0</h2><sub>AI models, network<br/>calls or dependencies</sub></td>
-    <td align="center" width="20%"><h2>~1&nbsp;MB</h2><sub>one binary,<br/>that is all</sub></td>
   </tr>
 </table>
 
@@ -119,7 +124,7 @@ DO THIS NEXT
       An interactive page with a copy button for every task.
     </td>
     <td valign="top">
-      <h3><a href="#-make-your-agent-prove-it">🛂 Stop-hook guard</a></h3>
+      <h3><a href="#-works-with-your-agent">🛂 Stop-hook guard</a></h3>
       The agent gets the tasks before it can call the work done.
     </td>
   </tr>
@@ -261,6 +266,7 @@ where a planted bug survived. Usage and setup errors exit 64.
 | Option | What it does |
 |---|---|
 | `--base <rev>` | Compare against a branch or commit |
+| `--head <rev>` | Judge that commit instead of the working tree |
 | `--html`, `--md`, `--json <file>` | Write a report |
 | `--scan-only` | Diff rules only, nothing is run |
 | `--allow-behaviour-change` | The old tests are expected to fail |
@@ -276,36 +282,84 @@ where a planted bug survived. Usage and setup errors exit 64.
 `verprax --help` lists them all.
 </details>
 
-## 🤖 Make your agent prove it
+## 🤖 Works with your agent
 
-**Ask it to.** Put this in `AGENTS.md`, `CLAUDE.md` or your tool's rules file:
-
-```text
-Before you say a code change is done, run `verprax` and do what it lists until the verdict is PROVEN.
-Never edit, skip or delete a test just to change the verdict.
+```bash
+verprax init            # sets up every agent it finds in this repository and on this machine
+verprax init cursor     # or name the ones you want
+verprax init --list     # everything it knows
 ```
 
-**Or don't let it stop until it has.** Add a Claude Code
-[stop hook](https://code.claude.com/docs/en/hooks) to `.claude/settings.json`:
+That writes the hook or plugin each tool reads, adds to settings files you already have without
+touching what is in them, and leaves a short note in `AGENTS.md`. Commit the files and everyone
+who clones the repository gets the same guard, as long as `verprax` is on their `PATH`.
 
-```json
-{
-  "hooks": {
-    "Stop": [
-      { "hooks": [ { "type": "command", "command": "verprax --hook", "timeout": 600 } ] }
-    ]
-  }
-}
-```
+From then on the agent cannot just announce it is finished. When it tries to stop, Verprax
+proves the change and, if something is missing, sends the task list straight back to it.
 
-The agent receives the task list and has to deal with it. The hook sends it back once, so it
-cannot loop, remembers work it already accepted, and finishes inside the hook's timeout.
+### Tested with the real CLI
 
-**Then try saying:**
+On every change to Verprax, CI installs each of these agents, runs `verprax init`, and gives it a
+model that writes a function and no test. The job passes only if the agent is sent back, writes the
+test, and is then let go. The model is scripted; the agent and its hooks are the real ones.
 
-> Run verprax and work through its list until it says PROVEN.
+| Agent | `verprax init …` | What it may ask you first |
+|---|---|---|
+| Claude Code | `claude` | |
+| Codex CLI | `codex` | Trust the project, approve the hook with `/hooks` |
+| Gemini CLI | `gemini` | Trust the folder |
+| GitHub Copilot CLI | `copilot` | Trust the folder |
+| Antigravity | `antigravity` | Trust the workspace |
+| OpenCode 1 and 2 | `opencode` | |
+| Kilo Code | `kilo` | |
+| Goose | `goose` | |
+| Qwen Code | `qwen` | Trust the folder (`security.folderTrust`) |
+| Grok Build | `grok` | `/hooks-trust` |
+| OpenHands | `openhands` | |
+| Junie | `junie` (set up for your user) | |
+| Pi | `pi` | Approve the project |
 
-> Explain the goalpost failure before you edit any test.
+### Set up from each tool's documentation
+
+These need an account to run, so CI cannot drive them. Please
+[tell us](https://github.com/kunalmalvi/Verprax/issues/new) if one misbehaves.
+
+| Agent | `verprax init …` |
+|---|---|
+| Cursor | `cursor` |
+| Kiro | `kiro` |
+| Factory Droid | `droid` |
+| Devin | `devin` |
+| Amp | `amp` |
+
+### Every other tool
+
+| Command | What it does |
+|---|---|
+| `verprax init agents` | Tells the agent to run Verprax, through `AGENTS.md`. For Cline, Augment, Windsurf, Crush, Zed, Warp and the rest |
+| `verprax init aider` | Aider runs Verprax after each edit and reads the result |
+| `verprax init git` | A pre-push hook: unproven commits do not leave your machine, whoever wrote them |
+| `verprax init ci` | A GitHub Actions workflow that checks every pull request |
+
+A note in `AGENTS.md` asks the agent nicely. A stop hook, the pre-push hook and CI do not ask.
+
+<details>
+<summary><b>🛂 How the stop hook behaves</b></summary>
+
+- When a session starts it records the commit, so work the agent commits or pushes is still checked.
+- It sends the agent back at most three times in a row, so it cannot loop.
+- Work it has already accepted, or that has not changed since the last check, is not run again.
+- It stays quiet where there is no repository or no test command.
+- When two tools read each other's settings, only one check runs.
+- A change that removes the hook is reported as `SUSPECT`.
+- It stops probing after 8 minutes, inside the 10 the hook files allow.
+
+To pass your own test command, add it after `--hook` in the file `init` wrote, for example
+`verprax --hook -- pytest -q`. To remove Verprax, delete that file or the entry in it.
+
+`opencode run` (OpenCode 1) and `kilo run` exit before a plugin can answer; their apps do not.
+Cursor's print mode, `cursor-agent -p`, does not run stop hooks. Use `verprax init git` there.
+</details>
 
 <details>
 <summary><b>🔁 Run it on pull requests</b></summary>
@@ -316,7 +370,7 @@ steps:
     with:
       fetch-depth: 0          # Verprax needs the base branch
   # ...install your dependencies as usual...
-  - uses: kunalmalvi/Verprax@v0.4.0
+  - uses: kunalmalvi/Verprax@v0.5.0
 ```
 
 The verdict and task list appear in the job summary, and the job fails when the change is
@@ -402,6 +456,21 @@ diff rules and the task list, around the test command you already have.
 </details>
 
 <details>
+<summary><b>My agent's hook never fires.</b></summary>
+
+Check that `verprax` is on the `PATH` the agent starts with (an editor opened from the desktop may
+have a shorter one), start a new session, and look at the trust step in the
+[tables above](#-works-with-your-agent).
+</details>
+
+<details>
+<summary><b>Do I need an MCP server?</b></summary>
+
+No. Every coding agent has a shell, so it can run `verprax` itself, and hooks make it where they
+can. There is nothing to keep running.
+</details>
+
+<details>
 <summary><b>Is there a web dashboard?</b></summary>
 
 No, and it does not need one. There is no server to run or secure. The proof map is a single
@@ -428,6 +497,7 @@ build and test.
 Good places to help:
 
 - 🪟 A one-command installer for Windows
+- 🤖 Trying a tool from the "set up from documentation" table and reporting what happened
 - 🎯 "Relevant tests first" for more test runners
 - 🐛 More kinds of planted bugs
 - 🧭 Trying it on your codebase and [reporting what it got wrong](https://github.com/kunalmalvi/Verprax/issues/new)

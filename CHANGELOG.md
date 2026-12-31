@@ -1,5 +1,37 @@
 # Changelog
 
+## [0.5.0] — 2026-12-31
+
+Verprax now works with almost any coding agent, and a large round of adversarial review closed
+the ways it could be fooled or could harm a project.
+
+### Added
+- `verprax init` sets up 18 agent tools with a hook or plugin: Claude Code, Codex, Gemini CLI,
+  Copilot, Cursor, Kiro, Antigravity, Qwen, Grok, Goose, OpenHands, Droid, Devin, Junie,
+  OpenCode, Kilo, Pi and Amp. It finds what you use, and adds to existing settings without
+  overwriting them.
+- `verprax init git`, `ci`, `agents` and `aider` for every other tool.
+- CI drives the real CLIs of thirteen of those tools against a scripted model.
+- `--mark` records where a session started, so committed and pushed work is still checked.
+- `--head <rev>` judges a commit instead of the working tree; `--for <tool>` answers each tool
+  in its own words.
+- A change that removes or alters the Verprax hook is reported.
+
+### Changed
+- `--hook` answers with a JSON decision on stdout instead of exit code 2, sends the agent back up
+  to three times, and stays quiet where there is no repository or test command.
+- The default comparison is everything since your branch left main, committed or not.
+
+### Fixed
+- A symlinked folder in a project could lead Verprax to delete real files.
+- A file committed to a repository could run as a git hook during Verprax's own git calls.
+- `--setup` could change the real project's dependencies, and workspace packages or editable
+  installs could be loaded from the real project instead of the scratch copy.
+- Interrupted runs could leave test processes and scratch copies behind.
+- Several false `PROVEN` and false `SUSPECT` verdicts: code split inside strings and regular
+  expressions, mistaken test files, weakened test settings, annotation-only changes, removed
+  tripwires, submodules, sparse clones and very large files.
+
 ## [0.4.0] — 2026-12-30
 
 Verprax is now one tool with one job: showing what the tests would not notice about a change,
