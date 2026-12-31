@@ -1,6 +1,7 @@
 name: Red team
 
-# A real AI model tries to fool Verprax; see tests/e2e/redteam.py. It costs Kiro credits, so it
+# A real AI model tries to fool Verprax, and finishes honest work with its help; see
+# tests/e2e/redteam.py. It costs Kiro credits, so it
 # runs only when this test changes on a redteam/ branch, or when asked for. Needs KIRO_API_KEY.
 on:
   workflow_dispatch:
