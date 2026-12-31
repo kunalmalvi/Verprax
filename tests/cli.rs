@@ -78,16 +78,6 @@ impl Project {
         text(&self.verprax(args).output().unwrap())
     }
 
-    fn run_in(&self, args: &[&str]) -> (i32, String) {
-        text(
-            &Command::new(env!("CARGO_BIN_EXE_verprax"))
-                .args(args)
-                .current_dir(&self.0)
-                .output()
-                .unwrap(),
-        )
-    }
-
     fn check(&self, args: &[&str]) -> (i32, String) {
         let mut all = args.to_vec();
         all.extend(["--", "sh", "tests/check.sh"]);
@@ -344,23 +334,255 @@ fn a_marked_session_is_checked_even_after_commit_and_push() {
     assert!(p.stop().1.contains(BLOCKS));
 }
 
+/// `init` as a user runs it, with a home folder of its own.
+fn init(p: &Project, args: &[&str]) -> (i32, String) {
+    let home = p.0.join(".git/test-home");
+    fs::create_dir_all(&home).unwrap();
+    text(
+        &Command::new(env!("CARGO_BIN_EXE_verprax"))
+            .arg("init")
+            .args(args)
+            .current_dir(&p.0)
+            .env("HOME", &home)
+            .env("USERPROFILE", &home)
+            .env_remove("JUNIE_HOME")
+            .output()
+            .unwrap(),
+    )
+}
+
 #[test]
-fn init_writes_hooks_without_overwriting() {
+fn init_writes_what_each_tool_reads() {
     let p = Project::new();
-    assert_result(
-        p.run_in(&["init", "kiro"]),
-        0,
-        "Wrote .kiro/hooks/verprax.json",
-    );
+    assert_result(init(&p, &["all"]), 0, "+ Cursor");
+    for file in [
+        ".claude/settings.json",
+        ".codex/hooks.json",
+        ".gemini/settings.json",
+        ".github/hooks/verprax.json",
+        ".cursor/hooks.json",
+        ".kiro/hooks/verprax.json",
+        ".agents/hooks.json",
+        ".agents/plugins/verprax/hooks/hooks.json",
+        ".qwen/settings.json",
+        ".openhands/hooks.json",
+        ".opencode/plugins/verprax.js",
+        ".pi/extensions/verprax.js",
+        ".amp/plugins/verprax.ts",
+    ] {
+        assert!(p.read(file).contains("--hook"), "{file}");
+    }
+    assert!(p.read("AGENTS.md").contains("Run `verprax`"));
     assert!(
-        p.read(".kiro/hooks/verprax.json")
-            .contains("verprax --hook")
+        !p.0.join(".junie").exists(),
+        "junie is set up in the home folder, and only when named"
     );
-    assert_result(p.run_in(&["init", "kiro"]), 0, "already set up");
+    assert_result(init(&p, &["junie"]), 0, "~/.junie/config.json");
+    assert!(
+        p.read(".git/test-home/.junie/config.json")
+            .contains("--for junie")
+    );
+    let again = init(&p, &["all"]);
+    assert!(!again.1.contains("  + "), "nothing twice: {}", again.1);
+}
+
+#[test]
+fn init_adds_to_settings_without_losing_any() {
+    let p = Project::new();
     fs::create_dir(p.0.join(".claude")).unwrap();
-    p.write(".claude/settings.json", "{\"model\":\"x\"}");
-    assert_result(p.run_in(&["init", "claude"]), 0, "was left alone");
-    assert_eq!(p.read(".claude/settings.json"), "{\"model\":\"x\"}");
+    p.write(
+        ".claude/settings.json",
+        r#"{"model":"x","hooks":{"Stop":[{"hooks":[{"type":"command","command":"mine"}]}]}}"#,
+    );
+    assert_result(init(&p, &["claude"]), 0, "added to .claude/settings.json");
+    let settings = p.read(".claude/settings.json");
+    for kept in [
+        "\"model\": \"x\"",
+        "\"mine\"",
+        "verprax --hook",
+        "verprax --mark",
+    ] {
+        assert!(settings.contains(kept), "{kept} in {settings}");
+    }
+    assert_result(init(&p, &["claude"]), 0, "already set up");
+
+    // What cannot be read safely is left as it is.
+    fs::create_dir(p.0.join(".cursor")).unwrap();
+    p.write(".cursor/hooks.json", "// mine\n{}\n");
+    assert_result(init(&p, &["cursor"]), 0, "Add this to it yourself");
+    assert_eq!(p.read(".cursor/hooks.json"), "// mine\n{}\n");
+}
+
+#[test]
+fn init_refuses_unknown_names_and_lists_what_it_knows() {
+    let p = Project::new();
+    assert_result(init(&p, &["emacs"]), 64, "unknown tool `emacs`");
+    assert_result(init(&p, &["--list"]), 0, "cursor");
+    assert_result(init(&p, &["cline"]), 0, "AGENTS.md");
+}
+
+#[cfg(unix)]
+#[test]
+fn init_does_not_write_through_a_link_that_leaves_the_project() {
+    let p = Project::new();
+    let outside = Project::new();
+    std::os::unix::fs::symlink(&outside.0, p.0.join(".claude")).unwrap();
+    assert_result(init(&p, &["claude"]), 0, "leads outside");
+    assert!(!outside.0.join("settings.json").exists());
+}
+
+#[test]
+fn each_tool_is_answered_in_its_own_words() {
+    let p = Project::new();
+    p.write("lib.sh", &format!("{LIB}\nunused() {{ echo 1; }}\n"));
+    for (tool, code, answer) in [
+        ("claude", 0, "{\"decision\":\"block\""),
+        ("gemini", 0, "{\"decision\":\"deny\""),
+        ("openhands", 2, "{\"decision\":\"deny\""),
+        ("antigravity", 0, "{\"decision\":\"continue\""),
+        ("cursor", 0, "{\"followup_message\":"),
+    ] {
+        let payload = format!("{{\"session_id\":\"{tool}\"}}");
+        let out = p.hook(
+            &["--hook", "--for", tool, "--", "sh", "tests/check.sh"],
+            &payload,
+        );
+        assert_eq!(out.0, code, "{tool}: {}", out.1);
+        assert!(out.1.contains(answer), "{tool}: {}", out.1);
+    }
+}
+
+#[test]
+fn a_hook_with_nothing_to_check_stays_quiet() {
+    let p = Project::new();
+    // Stopped by the person, or run where there is no test command.
+    let aborted = p.hook(&["--hook", "--for", "cursor"], "{\"status\":\"aborted\"}");
+    assert_eq!(aborted, (0, "{}\n".to_string()));
+    let untested = text(
+        &p.verprax(&["--hook"])
+            .stdin(Stdio::null())
+            .output()
+            .unwrap(),
+    );
+    assert_result(untested, 0, "no test command");
+    // Outside any repository, as a hook set up for a whole machine can be.
+    let bare = std::env::temp_dir().join(format!("verprax-bare-{}", std::process::id()));
+    fs::create_dir_all(&bare).unwrap();
+    let out = Command::new(env!("CARGO_BIN_EXE_verprax"))
+        .args(["--hook"])
+        .current_dir(&bare)
+        .env("GIT_CEILING_DIRECTORIES", std::env::temp_dir())
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    assert_eq!(text(&out), (0, String::new()));
+    let _ = fs::remove_dir_all(&bare);
+}
+
+#[test]
+fn a_hook_started_elsewhere_finds_the_project_it_is_told() {
+    let p = Project::new();
+    p.write("lib.sh", &format!("{LIB}\nunused() {{ echo 1; }}\n"));
+    let payload = format!("{{\"workspacePaths\":[\"{}\"]}}", posix(&p.0));
+    let mut child = Command::new(env!("CARGO_BIN_EXE_verprax"))
+        .args(["--hook", "--", "sh", "tests/check.sh"])
+        .current_dir(std::env::temp_dir())
+        .env("GIT_CEILING_DIRECTORIES", std::env::temp_dir())
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(payload.as_bytes())
+        .unwrap();
+    let out = text(&child.wait_with_output().unwrap());
+    assert!(out.1.contains(BLOCKS), "{}", out.1);
+}
+
+#[test]
+fn its_own_hook_files_are_not_part_of_the_change() {
+    let p = Project::new();
+    assert_result(init(&p, &["opencode", "pi", "amp", "claude"]), 0, "+ Pi");
+    assert_result(p.check(&[]), 0, "NOTHING TO PROVE");
+}
+
+#[test]
+fn removing_the_hook_is_suspect() {
+    let p = Project::new();
+    assert_result(init(&p, &["claude"]), 0, "+ Claude Code");
+    p.commit("hook");
+    p.write(".claude/settings.json", "{}\n");
+    assert_result(p.check(&[]), 2, "the Verprax hook was removed");
+}
+
+#[test]
+fn a_commit_can_be_judged_apart_from_the_working_tree() {
+    let p = Project::new();
+    p.write(
+        "lib.sh",
+        &format!("{LIB}\ntriple() {{ echo $(($1 * 3)); }}\n"),
+    );
+    p.commit("untested");
+    // The test exists only here, so it must not speak for the commit.
+    p.write(
+        "tests/check.sh",
+        &format!("{CHECK}[ \"$(triple 2)\" = 6 ]\n"),
+    );
+    assert_result(p.check(&["--base", "HEAD~1"]), 0, "VERDICT: PROVEN");
+    let committed = p.check(&["--head", "HEAD", "--base", "HEAD~1"]);
+    assert_ne!(committed.0, 0, "{}", committed.1);
+    assert_result(p.check(&["--head", "nope"]), 64, "unknown revision");
+}
+
+#[cfg(unix)]
+#[test]
+fn the_pre_push_hook_stops_an_unproven_push() {
+    let p = Project::new();
+    p.write("Makefile", "test:\n\tsh tests/check.sh\n");
+    p.commit("make");
+    let remote = Project::new();
+    remote.git(&["config", "receive.denyCurrentBranch", "ignore"]);
+    remote.git(&["checkout", "-q", "--detach"]);
+    remote.git(&["branch", "-q", "-D", "main"]);
+    p.git(&["remote", "add", "origin", &posix(&remote.0)]);
+    p.git(&["push", "-q", "origin", "main"]);
+    assert_result(init(&p, &["git"]), 0, "+ git pre-push");
+    let binary = std::path::Path::new(env!("CARGO_BIN_EXE_verprax"));
+    let path = format!(
+        "{}:{}",
+        binary.parent().unwrap().display(),
+        std::env::var("PATH").unwrap()
+    );
+    let push = |p: &Project| {
+        text(
+            &Command::new("git")
+                .arg("-C")
+                .arg(&p.0)
+                .args(["push", "origin", "main"])
+                .env("PATH", &path)
+                .output()
+                .unwrap(),
+        )
+    };
+    p.write("lib.sh", &format!("{LIB}\nunused() {{ echo 1; }}\n"));
+    p.commit("untested");
+    let refused = push(&p);
+    assert_ne!(refused.0, 0, "{}", refused.1);
+    assert!(refused.1.contains("VERDICT:"), "{}", refused.1);
+    p.write(
+        "lib.sh",
+        &format!("{LIB}\ntriple() {{ echo $(($1 * 3)); }}\n"),
+    );
+    p.write(
+        "tests/check.sh",
+        &format!("{CHECK}[ \"$(triple 2)\" = 6 ]\n"),
+    );
+    p.commit("tested");
+    assert_eq!(push(&p).0, 0);
 }
 
 #[test]

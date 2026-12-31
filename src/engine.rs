@@ -21,6 +21,8 @@ use std::time::{Duration, Instant};
 pub struct Options {
     pub dir: PathBuf,
     pub base: Option<String>,
+    /// Judge this commit instead of the working tree.
+    pub head: Option<String>,
     /// Where an agent session started (a commit, or `empty`), from `--mark`.
     pub since: Option<String>,
     pub command: Vec<String>,
@@ -264,7 +266,7 @@ fn parallel<T: Sync, R: Send>(
 /// Picks what to compare against: everything since this branch left the main
 /// one, committed or not; on the main branch, the uncommitted work.
 fn resolve_base(repo: &Repo, options: &Options, head: &str) -> Result<(String, String), String> {
-    let current = repo.commit("HEAD");
+    let current = repo.commit(options.head.as_deref().unwrap_or("HEAD"));
     // Like a pull request: compare with where this branch left `commit`.
     let forked = |commit: String| {
         current
@@ -312,7 +314,10 @@ fn resolve_base(repo: &Repo, options: &Options, head: &str) -> Result<(String, S
     if current_tree != head {
         return Ok((current_tree, "HEAD".to_string()));
     }
-    match repo.commit("HEAD~1").filter(|_| options.last_commit) {
+    match repo
+        .commit(&format!("{current}~1"))
+        .filter(|_| options.last_commit)
+    {
         Some(previous) => Ok((repo.tree_of(&previous)?, "HEAD~1".to_string())),
         None => Ok((current_tree, "HEAD".to_string())),
     }
@@ -866,11 +871,24 @@ fn control(
     Ok((blind, complete))
 }
 
+/// The tree to judge: the working tree as it is, or the commit asked for.
+fn head_tree(repo: &Repo, options: &Options, scratch: &TempDir) -> Result<String, String> {
+    match &options.head {
+        Some(rev) => {
+            let commit = repo
+                .commit(rev)
+                .ok_or_else(|| format!("unknown revision: {rev}"))?;
+            repo.tree_of(&commit)
+        }
+        None => repo.snapshot(&scratch.0),
+    }
+}
+
 /// Where the stop hook keeps its notes, and a description of the state being judged.
 pub fn fingerprint(options: &Options) -> Result<(PathBuf, String), String> {
     let repo = Repo::discover(&options.dir)?;
     let scratch = TempDir::new()?;
-    let head = repo.snapshot(&scratch.0)?;
+    let head = head_tree(&repo, options, &scratch)?;
     let (base, _) = resolve_base(&repo, options, &head)?;
     let state = format!(
         "{}\n{head}\n{base}\n{:?}\n",
@@ -884,7 +902,7 @@ pub fn prove(options: &Options) -> Result<Report, String> {
     let started = Instant::now();
     let repo = Repo::discover(&options.dir)?;
     let scratch = TempDir::new()?;
-    let head = repo.snapshot(&scratch.0)?;
+    let head = head_tree(&repo, options, &scratch)?;
     let (base, base_label) = resolve_base(&repo, options, &head)?;
     let mut test_globs = options.test_globs.clone();
     test_globs.extend(runner_script(&repo, &options.command));

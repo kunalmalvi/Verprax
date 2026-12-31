@@ -1,43 +1,22 @@
-//! Agent hooks, for Claude Code and Kiro.
+//! What the hooks remember between calls.
 //!
 //! `--mark` runs when a session starts and records where it started, so that
 //! work the agent commits or pushes is still checked. `--hook` runs when the
-//! agent is about to stop. It answers with a JSON decision on stdout, which both
-//! tools understand, and sends the agent back at most `ROUNDS` times in a row.
+//! agent is about to stop, and sends it back at most `ROUNDS` times in a row.
 
 use crate::git::Repo;
-use crate::report::quote;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, SystemTime};
 
 const ROUNDS: u32 = 3;
 /// Session notes kept before the oldest are removed.
 const KEPT: usize = 100;
-
-/// The string value of a top-level key, without a full JSON parser.
-pub fn string_field(json: &str, key: &str) -> Option<String> {
-    let after = &json[json.find(&format!("\"{key}\""))? + key.len() + 2..];
-    let after = after.trim_start().strip_prefix(':')?.trim_start();
-    let value = after.strip_prefix('"')?;
-    Some(value[..value.find('"')?].to_string())
-}
-
-/// True when the agent is already continuing because a stop hook asked it to.
-fn already_continued(json: &str) -> bool {
-    let compact: String = json.chars().filter(|c| !c.is_whitespace()).collect();
-    compact.contains("\"stop_hook_active\":true")
-}
-
-/// A session id that is safe to use as a file name; the input is untrusted.
-fn session(payload: &str) -> String {
-    let id: String = string_field(payload, "session_id")
-        .unwrap_or_default()
-        .chars()
-        .filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
-        .take(80)
-        .collect();
-    if id.is_empty() { "default".into() } else { id }
-}
+/// How often a working hook shows that it is alive, and when it counts as dead.
+const BEAT: Duration = Duration::from_millis(500);
+const DEAD: Duration = Duration::from_secs(30);
 
 fn prune(folder: &Path) {
     let Ok(entries) = fs::read_dir(folder) else {
@@ -55,18 +34,28 @@ fn prune(folder: &Path) {
 }
 
 /// `--mark`: remember the commit this session started from. The first mark of a
-/// session stays, since tools report a session start again after compaction.
-pub fn mark(dir: &Path, payload: &str) -> Result<(), String> {
+/// session stays, since tools report a session start again after compaction and
+/// some are asked at every prompt.
+pub fn mark(dir: &Path, id: &str) -> Result<(), String> {
     let repo = Repo::discover(dir)?;
     let folder = repo.git_path("verprax")?;
     fs::create_dir_all(&folder).map_err(|e| e.to_string())?;
-    let file = folder.join(format!("{}.base", session(payload)));
-    if !file.exists() {
+    let file = folder.join(format!("{id}.base"));
+    // Without a session id, one mark cannot be told from the next session's.
+    if !file.exists() || id == "default" {
         let commit = repo.commit("HEAD").unwrap_or_else(|| "empty".into());
         fs::write(&file, commit).map_err(|e| e.to_string())?;
     }
     prune(&folder);
     Ok(())
+}
+
+/// Where the session started, if `--mark` ran.
+pub fn since(dir: &Path, id: &str) -> Option<String> {
+    let folder = Repo::discover(dir).ok()?.git_path("verprax").ok()?;
+    let text = fs::read_to_string(folder.join(format!("{id}.base"))).ok()?;
+    let text = text.trim();
+    (!text.is_empty()).then(|| text.to_string())
 }
 
 /// What the hook knows about one session.
@@ -84,12 +73,82 @@ struct Blocked {
     state: String,
 }
 
+/// Held while one hook works on a session. Tools that read each other's settings
+/// can start two at once; the second must not judge the same work again.
+#[derive(Debug)]
+pub struct Lock {
+    path: Option<PathBuf>,
+    alive: Arc<AtomicBool>,
+    beat: Option<std::thread::JoinHandle<()>>,
+}
+
+impl Lock {
+    /// `None` when another hook is at work on this.
+    fn take(path: PathBuf) -> Option<Self> {
+        let alive = Arc::new(AtomicBool::new(true));
+        for _ in 0..2 {
+            match fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&path)
+            {
+                Ok(file) => {
+                    let running = alive.clone();
+                    // Refreshes the open file, so it can never bring back a removed one.
+                    let beat = std::thread::spawn(move || {
+                        while running.load(Ordering::Relaxed) {
+                            let _ = file.set_modified(SystemTime::now());
+                            std::thread::park_timeout(BEAT);
+                        }
+                    });
+                    return Some(Self {
+                        path: Some(path),
+                        alive,
+                        beat: Some(beat),
+                    });
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                    let age = fs::metadata(&path)
+                        .and_then(|m| m.modified())
+                        .ok()
+                        .and_then(|t| t.elapsed().ok());
+                    if age.is_some_and(|a| a < DEAD) {
+                        return None;
+                    }
+                    // Left by a hook that was killed.
+                    let _ = fs::remove_file(&path);
+                }
+                Err(_) => break,
+            }
+        }
+        // Where no lock can be written, checking twice beats not checking.
+        Some(Self {
+            path: None,
+            alive,
+            beat: None,
+        })
+    }
+}
+
+impl Drop for Lock {
+    fn drop(&mut self) {
+        self.alive.store(false, Ordering::Relaxed);
+        if let Some(beat) = self.beat.take() {
+            beat.thread().unpark();
+            let _ = beat.join();
+        }
+        if let Some(path) = &self.path {
+            let _ = fs::remove_file(path);
+        }
+    }
+}
+
 impl Session {
-    pub fn new(folder: PathBuf, payload: &str) -> Self {
+    pub fn new(folder: PathBuf, id: String, continued: bool) -> Self {
         Self {
             folder,
-            id: session(payload),
-            continued: already_continued(payload),
+            id,
+            continued,
         }
     }
 
@@ -97,12 +156,9 @@ impl Session {
         self.folder.join(format!("{}.{kind}", self.id))
     }
 
-    /// Where the session started, if `--mark` ran.
-    pub fn since(dir: &Path, payload: &str) -> Option<String> {
-        let folder = Repo::discover(dir).ok()?.git_path("verprax").ok()?;
-        let text = fs::read_to_string(folder.join(format!("{}.base", session(payload)))).ok()?;
-        let text = text.trim();
-        (!text.is_empty()).then(|| text.to_string())
+    pub fn lock(&self) -> Option<Lock> {
+        let _ = fs::create_dir_all(&self.folder);
+        Lock::take(self.file("running"))
     }
 
     fn blocked(&self) -> Blocked {
@@ -150,89 +206,14 @@ impl Session {
     }
 }
 
-/// The answer that sends the agent back to work, in the form Claude Code and
-/// Kiro both accept.
-pub fn decision(reason: &str) -> String {
-    format!("{{\"decision\":\"block\",\"reason\":{}}}\n", quote(reason))
-}
-
-const CLAUDE: &str = r#"{
-  "hooks": {
-    "SessionStart": [
-      { "hooks": [ { "type": "command", "command": "verprax --mark" } ] }
-    ],
-    "Stop": [
-      { "hooks": [ { "type": "command", "command": "verprax --hook", "timeout": 600 } ] }
-    ]
-  }
-}
-"#;
-
-const KIRO: &str = r#"{
-  "version": "v1",
-  "hooks": [
-    {
-      "name": "verprax-mark",
-      "trigger": "SessionStart",
-      "action": { "type": "command", "command": "verprax --mark" },
-      "timeout": 30
-    },
-    {
-      "name": "verprax-proof",
-      "trigger": "Stop",
-      "action": { "type": "command", "command": "verprax --hook" },
-      "timeout": 600
-    }
-  ]
-}
-"#;
-
-/// `verprax init <tool>`: writes the hook file, never over an existing one.
-pub fn init(dir: &Path, tool: &str) -> Result<String, String> {
-    let repo = Repo::discover(dir)?;
-    let (name, content) = match tool {
-        "claude" => (".claude/settings.json", CLAUDE),
-        "kiro" => (".kiro/hooks/verprax.json", KIRO),
-        other => return Err(format!("unknown tool `{other}`; use `claude` or `kiro`")),
-    };
-    let path = repo.root.join(name);
-    if let Ok(existing) = fs::read_to_string(&path) {
-        return Ok(if existing.contains("verprax --hook") {
-            format!("Verprax is already set up in {name}.\n")
-        } else {
-            format!("{name} exists, so it was left alone. Add this to it:\n\n{content}")
-        });
-    }
-    let fail = |e: std::io::Error| format!("cannot write {name}: {e}");
-    fs::create_dir_all(path.parent().unwrap_or(&repo.root)).map_err(fail)?;
-    fs::write(&path, content).map_err(fail)?;
-    Ok(format!(
-        "Wrote {name}. Start a new {} session here; it now has to satisfy Verprax before it stops.\n",
-        if tool == "kiro" {
-            "Kiro"
-        } else {
-            "Claude Code"
-        }
-    ))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
-    fn reads_hook_payloads() {
-        let p = r#"{ "hook_event_name": "Stop", "session_id" : "ab-1", "stop_hook_active": true }"#;
-        assert_eq!(session(p), "ab-1");
-        assert!(already_continued(p));
-        assert_eq!(session(r#"{"session_id":"../../etc"}"#), "etc");
-        assert_eq!(session("not json"), "default");
-    }
-
-    #[test]
     fn sends_an_agent_back_a_limited_number_of_times() {
         let temp = crate::sandbox::TempDir::new().unwrap();
-        let s = Session::new(temp.0.join("v"), "{}");
+        let s = Session::new(temp.0.join("v"), "one".into(), false);
         assert_eq!(s.settled("a"), None);
         assert!(s.send_back("a"));
         assert!(s.settled("a").is_some(), "unchanged work is not rechecked");
@@ -244,10 +225,24 @@ mod tests {
     }
 
     #[test]
-    fn the_decision_is_valid_json() {
-        assert_eq!(
-            decision("fix \"x\"\n"),
-            "{\"decision\":\"block\",\"reason\":\"fix \\\"x\\\"\\n\"}\n"
-        );
+    fn only_one_hook_works_on_a_session_at_a_time() {
+        let temp = crate::sandbox::TempDir::new().unwrap();
+        let s = Session::new(temp.0.join("v"), "one".into(), false);
+        let first = s.lock().expect("free");
+        assert!(s.lock().is_none(), "taken");
+        drop(first);
+        let again = s.lock().expect("freed");
+        drop(again);
+        assert!(!temp.0.join("v/one.running").exists());
+    }
+
+    #[test]
+    fn a_lock_left_behind_is_taken_over() {
+        let temp = crate::sandbox::TempDir::new().unwrap();
+        let s = Session::new(temp.0.join("v"), "one".into(), false);
+        drop(s.lock());
+        let file = fs::File::create(temp.0.join("v/one.running")).unwrap();
+        file.set_modified(SystemTime::now() - DEAD - BEAT).unwrap();
+        assert!(s.lock().is_some());
     }
 }

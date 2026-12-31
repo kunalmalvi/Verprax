@@ -7,7 +7,10 @@ mod diff;
 mod engine;
 mod focus;
 mod git;
+mod harness;
 mod hook;
+mod install;
+mod json;
 mod mutate;
 mod page;
 mod report;
@@ -31,7 +34,8 @@ USAGE
     verprax                          finds your test command itself
     verprax -- pytest -q             or give one
     verprax --base main --html proof.html
-    verprax init claude|kiro         make your agent run it before it stops
+    verprax init                     make your agents run it before they stop
+    verprax init --list              every tool it plugs into
 
 OPTIONS
     --base <REV>       compare against REV (default: everything since your branch
@@ -39,9 +43,11 @@ OPTIONS
     --html <FILE>      write the interactive proof map
     --md <FILE>        write a Markdown summary
     --json <FILE>      write the full result as JSON
+    --head <REV>       judge that commit instead of the working tree
     --scan-only        apply the diff rules only; run nothing
     --mark             for agent session-start hooks: remember where it began
     --hook             for agent stop hooks: send unfinished work back
+    --for <TOOL>       which agent is asking, so it is answered in its own words
     --min-score <PCT>  exit 0 for a PARTIAL result scoring at least PCT
     --allow-behaviour-change
                        the old tests are expected to fail against the new code
@@ -79,6 +85,14 @@ struct Outputs {
     mark: bool,
     min_score: Option<u8>,
     hook: bool,
+    agent: Option<&'static harness::Tool>,
+}
+
+impl Outputs {
+    /// Claude Code's answers are the ones most tools understand.
+    fn agent(&self) -> &'static harness::Tool {
+        self.agent.unwrap_or(&harness::TOOLS[0])
+    }
 }
 
 enum Parsed {
@@ -90,6 +104,7 @@ fn parse(args: &[String]) -> Result<Parsed, String> {
     let mut o = Options {
         dir: PathBuf::from("."),
         base: None,
+        head: None,
         since: None,
         command: Vec::new(),
         build: None,
@@ -135,6 +150,14 @@ fn parse(args: &[String]) -> Result<Parsed, String> {
                 )));
             }
             "--base" => o.base = Some(value()?),
+            "--head" => o.head = Some(value()?),
+            "--for" => {
+                let tool = value()?;
+                out.agent =
+                    Some(harness::tool(&tool).ok_or_else(|| {
+                        format!("unknown tool `{tool}`; see `verprax init --list`")
+                    })?);
+            }
             "--build" => o.build = Some(value()?),
             "--setup" => o.setup = Some(value()?),
             "--link" => o.links.push(value()?),
@@ -175,7 +198,7 @@ fn save(path: &PathBuf, content: &[u8]) -> Result<(), String> {
 }
 
 /// The hook event an agent tool writes to stdin.
-fn payload() -> String {
+fn stdin_text() -> String {
     let mut text = String::new();
     if !std::io::stdin().is_terminal() {
         let _ = std::io::stdin().take(1 << 20).read_to_string(&mut text);
@@ -198,28 +221,76 @@ fn detect_command(options: &mut Options) -> Result<(), String> {
     Ok(())
 }
 
+/// A hook can be started from the home folder or a tool's own folder. This
+/// finds the project from what the tool sent. `false` when there is none.
+fn find_project(options: &mut Options, payload: &harness::Payload) -> bool {
+    let repo = match git::Repo::discover(&options.dir) {
+        Ok(repo) => Some(repo),
+        Err(_) => payload.workspace().and_then(|folder| {
+            options.dir = folder;
+            git::Repo::discover(&options.dir).ok()
+        }),
+    };
+    let Some(repo) = repo else {
+        return false;
+    };
+    // Antigravity starts hooks in `.agents/`; tests run from the project.
+    if repo.prefix.to_string_lossy().starts_with('.') {
+        options.dir = repo.root;
+    }
+    true
+}
+
 /// The stop hook: check the work and send it back if something is missing.
 fn stop_hook(mut options: Options, outputs: &Outputs) -> Result<u8, String> {
-    let payload = payload();
-    if options.command.is_empty() {
-        detect_command(&mut options)?;
+    let agent = outputs.agent();
+    let payload = harness::Payload::new(&stdin_text());
+    let quiet = || {
+        print!("{}", agent.quiet());
+        Ok(0)
+    };
+    // Hooks set up for a whole machine also run where there is nothing to check.
+    if payload.cut_short(agent) || !find_project(&mut options, &payload) {
+        return quiet();
     }
-    options.since = hook::Session::since(&options.dir, &payload);
+    if options.command.is_empty()
+        && let Err(why) = detect_command(&mut options)
+    {
+        eprintln!("verprax: {why}");
+        return quiet();
+    }
+    let id = payload.session();
+    options.since = hook::since(&options.dir, &id);
     let (folder, state) = engine::fingerprint(&options)?;
-    let session = hook::Session::new(folder, &payload);
+    let session = hook::Session::new(folder, id, payload.continued());
+    let Some(_lock) = session.lock() else {
+        return quiet();
+    };
     if session.settled(&state).is_some() {
-        return Ok(0);
+        return quiet();
     }
     let report = engine::prove(&options)?;
     write_reports(&report, outputs)?;
     if accepted(&report, outputs) || report.only_unfinished() {
         session.accept(&state);
     } else if session.send_back(&state) {
-        print!("{}", hook::decision(&report.instructions()));
+        let (answer, code) = agent.send_back(&report.instructions());
+        print!("{answer}");
+        return Ok(code);
     } else {
         eprintln!("Verprax still has findings; letting the agent stop after repeated attempts.");
     }
-    Ok(0)
+    quiet()
+}
+
+/// The session-start hook. It must never delay or disturb a session.
+fn start_hook(mut options: Options, outputs: &Outputs) -> u8 {
+    let payload = harness::Payload::new(&stdin_text());
+    if find_project(&mut options, &payload) {
+        let _ = hook::mark(&options.dir, &payload.session());
+    }
+    print!("{}", outputs.agent().quiet());
+    0
 }
 
 fn write_reports(report: &report::Report, outputs: &Outputs) -> Result<(), String> {
@@ -243,14 +314,7 @@ fn accepted(report: &report::Report, outputs: &Outputs) -> bool {
 
 fn run(args: &[String]) -> Result<u8, String> {
     if args.first().is_some_and(|a| a == "init") {
-        let tool = args
-            .get(1)
-            .ok_or("use `verprax init claude` or `verprax init kiro`")?;
-        let here = PathBuf::from(".");
-        print!("{}", hook::init(&here, tool)?);
-        if detect::test_command(&here).is_none() {
-            println!("No test command was detected; add `-- <command>` after `verprax --hook`.");
-        }
+        print!("{}", install::run(&PathBuf::from("."), &args[1..])?);
         return Ok(0);
     }
     let (mut options, outputs) = match parse(args)? {
@@ -261,9 +325,7 @@ fn run(args: &[String]) -> Result<u8, String> {
         Parsed::Run(options, outputs) => (options, outputs),
     };
     if outputs.mark {
-        // A session start must never be delayed or disturbed by this.
-        let _ = hook::mark(&options.dir, &payload());
-        return Ok(0);
+        return Ok(start_hook(*options, &outputs));
     }
     if outputs.hook {
         return stop_hook(*options, &outputs);

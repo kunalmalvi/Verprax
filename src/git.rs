@@ -128,6 +128,23 @@ impl Repo {
         Ok(self.root.join(relative))
     }
 
+    /// Where the person's git hooks are, as their own settings say. Every other
+    /// git call here switches hooks off, so this one is made without that.
+    pub fn hooks_dir(&self) -> Result<PathBuf, String> {
+        let mut c = Command::new("git");
+        for var in GIT_ENV {
+            c.env_remove(var);
+        }
+        c.arg("-C").arg(&self.root).args([
+            "-c",
+            "core.fsmonitor=false",
+            "rev-parse",
+            "--git-path",
+            "hooks",
+        ]);
+        Ok(self.root.join(text(c)?))
+    }
+
     pub fn commit(&self, rev: &str) -> Option<String> {
         let spec = format!("{rev}^{{commit}}");
         text(self.git(&[

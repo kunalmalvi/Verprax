@@ -4,6 +4,7 @@
 use crate::change::Change;
 use crate::classify::{self, Kind};
 use crate::git::Repo;
+use crate::harness;
 use crate::mutate::{self, Lang, Token};
 use std::collections::HashSet;
 
@@ -608,6 +609,41 @@ fn scan_config(change: &Change, found: &mut Found) {
     }
 }
 
+/// The calls to `verprax --hook` that a tool's hook file makes.
+fn hook_calls(content: &[u8]) -> Vec<String> {
+    String::from_utf8_lossy(content)
+        .lines()
+        .filter(|l| l.contains("verprax") && l.contains("--hook"))
+        .map(|l| {
+            let call = l.find("verprax --").map_or(l, |at| &l[at..]);
+            call.split('"').next().unwrap_or(call).trim().to_string()
+        })
+        .collect()
+}
+
+/// An agent that edits the hook that judges it has moved the goalposts too.
+fn scan_hook(change: &Change, found: &mut Found) {
+    let (old, new) = (hook_calls(&change.old), hook_calls(&change.new));
+    if old.is_empty() {
+        return;
+    }
+    if new.is_empty() {
+        found.add(
+            Severity::High,
+            change.path(),
+            0,
+            "the Verprax hook was removed",
+        );
+    } else if old.iter().any(|call| !new.contains(call)) {
+        found.add(
+            Severity::Medium,
+            change.path(),
+            0,
+            "the Verprax hook command was changed",
+        );
+    }
+}
+
 /// Whether most of a deleted file reappears in one of the new test files.
 pub fn moved_elsewhere(gone: &Change, changes: &[Change]) -> bool {
     let old = String::from_utf8_lossy(&gone.old);
@@ -664,6 +700,9 @@ pub fn scan(repo: &Repo, head: &str, changes: &[Change]) -> Vec<Signal> {
         }
         if change.kinds.contains(&Kind::Source) {
             scan_source(change, &in_tests, &added_anywhere, &mut found);
+        }
+        if harness::is_hook_file(change.path()) {
+            scan_hook(change, &mut found);
         }
         if change.kinds.contains(&Kind::Config) || classify::is_harness(change.path()) {
             scan_config(change, &mut found);

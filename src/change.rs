@@ -3,6 +3,7 @@
 use crate::classify::{self, Kind};
 use crate::diff::{self, Hunk};
 use crate::git::{Entry, Repo};
+use crate::harness;
 use crate::mutate::{self, Lang, Token};
 use std::collections::HashSet;
 
@@ -246,6 +247,10 @@ pub fn load(repo: &Repo, base: &str, head: &str, test_globs: &[String]) -> Resul
         } else {
             repo.blob(&entry.new_oid)?
         };
+        // Verprax's own hook files, as `init` wrote them, are not the change.
+        if harness::is_ours(&entry.path, &new) {
+            continue;
+        }
         // Verprax's own report from an earlier run is not part of the change.
         if new.starts_with(b"<!doctype html>")
             && new.windows(16).take(2048).any(|w| w == b"<title>Verprax: ")
