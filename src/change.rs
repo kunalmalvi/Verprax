@@ -96,7 +96,7 @@ fn split_block(
     hunk: Hunk,
     old: &[&[u8]],
     new: &[&[u8]],
-    boundary: Option<usize>,
+    boundaries: &[usize],
     states: &[(bool, i32)],
 ) -> Vec<Hunk> {
     if hunk.new_len < 2 {
@@ -134,7 +134,7 @@ fn split_block(
             && states[i].1 == states[first].1
             && !continues(line);
         // Tests appended to a Rust file must stay separable from the code above them.
-        let region = boundary.is_some_and(|b| i + 1 == b && i > first);
+        let region = i > first && boundaries.contains(&(i + 1));
         if (paragraph && has_code) || region {
             cuts.push(i);
             has_code = false;
@@ -177,16 +177,24 @@ fn split_block(
         .collect()
 }
 
-pub fn load(
-    repo: &Repo,
-    base: &str,
-    head: &str,
-    test_globs: &[String],
-) -> Result<Vec<Change>, String> {
+/// Files larger than this are left as they are and named in the report.
+const LARGEST_PROBED: u64 = 2 * 1024 * 1024;
+
+#[derive(Debug, Default)]
+pub struct Loaded {
+    pub changes: Vec<Change>,
+    /// What was deliberately not examined.
+    pub notes: Vec<String>,
+}
+
+pub fn load(repo: &Repo, base: &str, head: &str, test_globs: &[String]) -> Result<Loaded, String> {
     let mut out = Vec::new();
+    let mut large = Vec::new();
+    let mut submodules = Vec::new();
     for entry in repo.changed(base, head)? {
         // Submodules are pointers to other repositories; there is nothing to probe.
         if entry.old_mode == "160000" || entry.new_mode == "160000" {
+            submodules.push(entry.path);
             continue;
         }
         // Caches that a project forgot to ignore are not part of the change.
@@ -196,6 +204,13 @@ pub fn load(
                 .split('/')
                 .any(|s| s == "__pycache__" || s == "node_modules")
         {
+            continue;
+        }
+        let too_big = |oid: &str| repo.blob_size(oid).is_ok_and(|n| n > LARGEST_PROBED);
+        if (!entry.added() && too_big(&entry.old_oid))
+            || (!entry.deleted() && too_big(&entry.new_oid))
+        {
+            large.push(entry.path);
             continue;
         }
         let old = if entry.added() {
@@ -214,7 +229,19 @@ pub fn load(
         {
             continue;
         }
-        let kind = classify::classify(&entry.path, test_globs);
+        let mut kind = classify::classify(&entry.path, test_globs);
+        let content = if entry.deleted() { &old } else { &new };
+        let script = classify::extension(&entry.path).is_empty()
+            && (content.starts_with(b"#!") || entry.new_mode == "100755");
+        if (kind == Kind::Config && script)
+            || (kind == Kind::Test
+                && classify::only_named_like_a_test(&entry.path, content)
+                && !test_globs
+                    .iter()
+                    .any(|g| classify::glob_match(g, &entry.path)))
+        {
+            kind = Kind::Source;
+        }
         let symlink = entry.old_mode == "120000" || entry.new_mode == "120000";
         let mut hunks = if symlink {
             Vec::new()
@@ -223,18 +250,25 @@ pub fn load(
         };
 
         let rust_source = kind == Kind::Source && classify::extension(&entry.path) == "rs";
-        let region_new = rust_source
-            .then(|| classify::rust_test_region(&new))
-            .flatten();
-        let region_old = rust_source
-            .then(|| classify::rust_test_region(&old))
-            .flatten();
+        let regions = |bytes: &[u8]| {
+            if rust_source {
+                classify::rust_test_regions(bytes)
+            } else {
+                Vec::new()
+            }
+        };
+        let (region_old, region_new) = (regions(&old), regions(&new));
+        // Lines where a test module starts or has just ended.
+        let boundaries: Vec<usize> = region_new
+            .iter()
+            .flat_map(|&(from, to)| [from, to + 1])
+            .collect();
         if kind == Kind::Source {
             let (before, after) = (diff::lines(&old), diff::lines(&new));
             let states = line_states(&new, mutate::lang_of(&entry.path));
             hunks = hunks
                 .into_iter()
-                .flat_map(|h| split_block(h, &before, &after, region_new, &states))
+                .flat_map(|h| split_block(h, &before, &after, &boundaries, &states))
                 .collect();
         }
 
@@ -245,13 +279,18 @@ pub fn load(
             hunks
                 .iter()
                 .map(|h| {
+                    let inside = |regions: &[(usize, usize)], line: usize| {
+                        regions
+                            .iter()
+                            .any(|&(from, to)| (from..=to).contains(&line))
+                    };
                     let in_tests = if h.new_len > 0 {
                         let start = h.new_index();
                         let code = (start..start + h.new_len)
                             .find(|&i| new_lines.get(i).is_some_and(|l| indent(l).is_some()));
-                        region_new.is_some_and(|r| code.unwrap_or(start) + 1 >= r)
+                        inside(&region_new, code.unwrap_or(start) + 1)
                     } else {
-                        region_old.is_some_and(|r| h.old_start >= r)
+                        inside(&region_old, h.old_start)
                     };
                     if in_tests { Kind::Test } else { kind }
                 })
@@ -265,7 +304,20 @@ pub fn load(
             kinds,
         });
     }
-    Ok(out)
+    let mut notes = Vec::new();
+    if !large.is_empty() {
+        notes.push(format!("Not probed (over 2 MB): {}", large.join(", ")));
+    }
+    if !submodules.is_empty() {
+        notes.push(format!(
+            "Submodule changes are not probed: {}",
+            submodules.join(", ")
+        ));
+    }
+    Ok(Loaded {
+        changes: out,
+        notes,
+    })
 }
 
 #[cfg(test)]
@@ -282,7 +334,7 @@ mod tests {
             new_start: 1,
             new_len: lines.len(),
         };
-        let parts = split_block(whole, &[], &lines, None, &line_states(new, Lang::Hash));
+        let parts = split_block(whole, &[], &lines, &[], &line_states(new, Lang::Hash));
         assert_eq!(
             parts
                 .iter()
@@ -303,7 +355,7 @@ mod tests {
             new_start: 1,
             new_len: lines.len(),
         };
-        let parts = split_block(whole, &[], &lines, None, &line_states(new, Lang::Hash));
+        let parts = split_block(whole, &[], &lines, &[], &line_states(new, Lang::Hash));
         assert_eq!(
             parts.iter().map(|h| h.new_start).collect::<Vec<_>>(),
             vec![1, 7]
@@ -321,7 +373,7 @@ mod tests {
             new_start: 2,
             new_len: 8,
         };
-        let parts = split_block(hunk, &o, &n, None, &line_states(new, Lang::Hash));
+        let parts = split_block(hunk, &o, &n, &[], &line_states(new, Lang::Hash));
         assert_eq!(parts.len(), 3);
         assert_eq!(parts[1].old_len, 2);
         assert_eq!(diff::splice(old, new, &parts, |_| true), new);

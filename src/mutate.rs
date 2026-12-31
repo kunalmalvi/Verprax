@@ -10,6 +10,10 @@ pub enum Lang {
     Hash,
     /// `--` comments: SQL, Lua, Haskell.
     Dash,
+    /// JavaScript and TypeScript, which also have regular expression literals.
+    Script,
+    /// Go, whose backtick strings have no escapes.
+    Go,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -24,6 +28,10 @@ pub fn lang_of(path: &str) -> Lang {
         "rs" => Lang::Rust,
         "py" | "rb" | "sh" | "bash" | "ex" | "exs" | "r" | "jl" | "ps1" => Lang::Hash,
         "sql" | "lua" | "hs" => Lang::Dash,
+        "js" | "jsx" | "ts" | "tsx" | "mjs" | "cjs" | "mts" | "cts" => Lang::Script,
+        "go" => Lang::Go,
+        // Scripts without an extension almost always use `#` comments.
+        "" => Lang::Hash,
         _ => Lang::CLike,
     }
 }
@@ -38,6 +46,79 @@ pub fn can_mutate(path: &str) -> bool {
     .contains(&extension(path).as_str())
 }
 
+/// True when a `/` at `at` can start a regular expression: nothing before it
+/// could be divided.
+fn regex_may_start(src: &[u8], tokens: &[Token], at: usize) -> bool {
+    let mut i = at;
+    while i > 0 {
+        i -= 1;
+        if tokens[i] == Token::Comment || src[i].is_ascii_whitespace() {
+            continue;
+        }
+        if tokens[i] == Token::Str {
+            return false;
+        }
+        if b"(,=:[!&|?{};+-*%<>~^".contains(&src[i]) {
+            return true;
+        }
+        let start = src[..=i]
+            .iter()
+            .rposition(|&b| !ident(b))
+            .map_or(0, |p| p + 1);
+        return [
+            &b"return"[..],
+            b"typeof",
+            b"case",
+            b"of",
+            b"in",
+            b"delete",
+            b"throw",
+            b"yield",
+            b"await",
+        ]
+        .contains(&&src[start..=i]);
+    }
+    true
+}
+
+/// The end of a regular expression literal that starts at `at`, on one line.
+fn regex_end(src: &[u8], at: usize) -> Option<usize> {
+    let (mut i, mut class) = (at + 1, false);
+    while i < src.len() && src[i] != b'\n' {
+        match src[i] {
+            b'\\' => i += 1,
+            b'[' => class = true,
+            b']' => class = false,
+            b'/' if !class => return Some(i + 1),
+            _ => {}
+        }
+        i += 1;
+    }
+    None
+}
+
+/// A Python string is a docstring when it is the first statement of a module,
+/// class or function; anywhere else it is a value the code uses.
+fn is_docstring(src: &[u8], tokens: &[Token], at: usize) -> bool {
+    let opens_line = src[..at]
+        .iter()
+        .rev()
+        .take_while(|&&b| b != b'\n')
+        .all(u8::is_ascii_whitespace);
+    if !opens_line {
+        return false;
+    }
+    let mut i = at;
+    while i > 0 {
+        i -= 1;
+        if tokens[i] != Token::Comment && !src[i].is_ascii_whitespace() {
+            // `def f():` or `class C:` on the line before.
+            return src[i] == b':' && tokens[i] == Token::Code;
+        }
+    }
+    true
+}
+
 /// Classifies every byte of a file.
 pub fn tokenize(src: &[u8], lang: Lang) -> Vec<Token> {
     let n = src.len();
@@ -48,26 +129,27 @@ pub fn tokenize(src: &[u8], lang: Lang) -> Vec<Token> {
     let mut i = 0;
     while i < n {
         let c = src[i];
+        let slashes = matches!(lang, Lang::CLike | Lang::Rust | Lang::Script | Lang::Go);
         let line_comment = match lang {
-            Lang::CLike | Lang::Rust => at(i, b"//"),
             Lang::Hash => c == b'#',
             Lang::Dash => at(i, b"--"),
+            _ => at(i, b"//"),
         };
         let (end, kind) = if line_comment {
             (
                 (i..n).find(|&j| src[j] == b'\n').unwrap_or(n),
                 Token::Comment,
             )
-        } else if matches!(lang, Lang::CLike | Lang::Rust) && at(i, b"/*") {
+        } else if slashes && at(i, b"/*") {
             (find(i + 2, b"*/"), Token::Comment)
+        } else if lang == Lang::Script
+            && c == b'/'
+            && regex_may_start(src, &out, i)
+            && let Some(end) = regex_end(src, i)
+        {
+            (end, Token::Str)
         } else if lang == Lang::Hash && (at(i, b"\"\"\"") || at(i, b"'''")) {
-            // A triple-quoted string that opens a line is a docstring.
-            let opens_line = src[..i]
-                .iter()
-                .rev()
-                .take_while(|&&b| b != b'\n')
-                .all(u8::is_ascii_whitespace);
-            let kind = if opens_line {
+            let kind = if is_docstring(src, &out, i) {
                 Token::Comment
             } else {
                 Token::Str
@@ -100,11 +182,12 @@ pub fn tokenize(src: &[u8], lang: Lang) -> Vec<Token> {
             }
         } else if c == b'"'
             || (c == b'\'' && lang != Lang::Rust)
-            || (c == b'`' && lang == Lang::CLike)
+            || (c == b'`' && matches!(lang, Lang::CLike | Lang::Script | Lang::Go))
         {
+            let raw = c == b'`' && lang == Lang::Go;
             let mut j = i + 1;
             while j < n && src[j] != c && (c == b'`' || src[j] != b'\n') {
-                j += if src[j] == b'\\' { 2 } else { 1 };
+                j += if src[j] == b'\\' && !raw { 2 } else { 1 };
             }
             ((j + 1).min(n), Token::Str)
         } else {
@@ -131,12 +214,15 @@ fn line_offsets(src: &[u8]) -> Vec<usize> {
     out
 }
 
-/// True when the zero-based line range holds only comments and blank space.
-pub fn only_comments(src: &[u8], tokens: &[Token], first: usize, count: usize) -> bool {
-    let offsets = line_offsets(src);
-    let start = offsets.get(first).copied().unwrap_or(src.len());
-    let end = offsets.get(first + count).copied().unwrap_or(src.len());
-    (start..end).all(|i| src[i].is_ascii_whitespace() || tokens[i] == Token::Comment)
+/// For every line: whether it holds only comments and blank space.
+pub fn blank_lines(src: &[u8], lang: Lang) -> Vec<bool> {
+    let tokens = tokenize(src, lang);
+    line_offsets(src)
+        .windows(2)
+        .map(|line| {
+            (line[0]..line[1]).all(|i| src[i].is_ascii_whitespace() || tokens[i] == Token::Comment)
+        })
+        .collect()
 }
 
 /// What a planted bug changes, which decides the advice when it goes unnoticed.
@@ -226,6 +312,161 @@ const UNCHECKED_BY_DESIGN: &[&str] = &[
     "stacklevel",
 ];
 
+/// The value of a type that says nothing, for the function declared on `line`.
+fn zero_value(line: &str, ext: &str) -> Option<&'static str> {
+    let line = line.trim().trim_end_matches('{').trim_end();
+    let declared = match ext {
+        "go" => {
+            let rest = line.strip_prefix("func ")?;
+            // Skip a method receiver, then take what follows the parameters.
+            let rest = if rest.starts_with('(') {
+                rest.split_once(')')?.1
+            } else {
+                rest
+            };
+            rest.rsplit_once(')')?.1.trim()
+        }
+        "rs" => line.split_once("->")?.1.split(" where").next()?.trim(),
+        "java" | "cs" | "c" | "cc" | "cpp" | "h" | "hpp" => {
+            let head = line.split_once('(')?.0;
+            let mut words = head.split_whitespace().rev();
+            words.next()?;
+            words.next()?
+        }
+        _ => return None,
+    };
+    let number = [
+        "int", "int32", "int64", "uint", "uint32", "uint64", "float32", "float64", "byte", "rune",
+        "long", "short", "double", "float", "size_t", "i8", "i16", "i32", "i64", "isize", "u8",
+        "u16", "u32", "u64", "usize", "f32", "f64",
+    ];
+    if number.contains(&declared) {
+        return Some(if matches!(declared, "f32" | "f64") {
+            "0.0"
+        } else {
+            "0"
+        });
+    }
+    Some(match (ext, declared) {
+        (_, "bool" | "boolean") => "false",
+        ("go", "string") => "\"\"",
+        ("go", t) if t.starts_with(['*', '[']) || t == "error" || t.starts_with("map") => "nil",
+        ("java", "String") => "\"\"",
+        ("cs", "string") => "\"\"",
+        ("rs", "String") => "String::new()",
+        ("java" | "cs", t) if t.starts_with(char::is_uppercase) => "null",
+        _ => return None,
+    })
+}
+
+/// The edit that replaces a returned expression (at `offset`) with `empty`.
+fn lose_result(ext: &str, offset: usize, original: &str, empty: &str) -> (usize, String, String) {
+    let literal = original.starts_with(|c: char| c.is_ascii_digit() || c == '"');
+    if ext == "go" && !literal {
+        // Keep the expression used, or an import or variable becomes an error.
+        (
+            offset - "return ".len(),
+            format!("return {original}"),
+            format!("_ = {original}; return {empty}"),
+        )
+    } else {
+        (offset, original.to_string(), empty.to_string())
+    }
+}
+
+/// `{ return X }` on one line: where X starts and ends, and the header before it.
+fn one_line_return(code: &str) -> Option<(usize, usize, &str)> {
+    let body = code.trim_end().strip_suffix('}')?.trim_end();
+    let body = body.strip_suffix(';').unwrap_or(body).trim_end();
+    let at = body.rfind("{ return ")?;
+    let start = at + "{ return ".len();
+    let value = &body[start..];
+    let balanced = value.matches('{').count() == value.matches('}').count()
+        && value.matches('(').count() == value.matches(')').count();
+    (!value.is_empty() && balanced).then(|| (start, body.len(), &body[..at]))
+}
+
+/// A crash planted at the top of each function in a range, for compiled
+/// languages. If the tests still pass, none of them ever runs that function.
+pub fn tripwires(path: &str, src: &[u8], first: usize, count: usize) -> Vec<Mutant> {
+    let ext = extension(path);
+    // `if (true)` keeps the code after it reachable to the compiler.
+    let crash = match ext.as_str() {
+        "go" => " panic(\"verprax\");",
+        "rs" => " panic!(\"verprax\");",
+        "java" => " if (true) throw new RuntimeException(\"verprax\");",
+        "cs" => " if (true) throw new System.Exception(\"verprax\");",
+        _ => return Vec::new(),
+    };
+    let tokens = tokenize(src, lang_of(path));
+    let offsets = line_offsets(src);
+    let mut out = Vec::new();
+    for line in first..first + count {
+        let (Some(&start), Some(&end)) = (offsets.get(line), offsets.get(line + 1)) else {
+            break;
+        };
+        let code: String = (start..end)
+            .map(|i| match tokens[i] {
+                Token::Code if src[i].is_ascii() => src[i] as char,
+                _ => ' ',
+            })
+            .collect();
+        let code = code.trim_end();
+        let head = code.trim_start();
+        let before = head.split('(').next().unwrap_or_default();
+        let function = match ext.as_str() {
+            "go" => head.starts_with("func "),
+            "rs" => before.split_whitespace().any(|w| w == "fn") && !before.contains("const "),
+            _ => {
+                head.contains('(')
+                    && !head.contains(" = ")
+                    && !head.contains(" new ")
+                    && ![
+                        "if", "for", "while", "switch", "catch", "}", "else", "return",
+                    ]
+                    .iter()
+                    .any(|k| head.starts_with(k))
+                    && before.split_whitespace().count() > 1
+            }
+        };
+        if !function {
+            continue;
+        }
+        // The brace that opens the body: the last one, or the partner of the
+        // closing brace for a one-line function.
+        let brace = if code.ends_with('{') {
+            Some(code.len() - 1)
+        } else if code.ends_with('}') {
+            let mut depth = 0;
+            code.char_indices().rev().find_map(|(i, c)| {
+                depth += i32::from(c == '}') - i32::from(c == '{');
+                (depth == 0 && c == '{').then_some(i)
+            })
+        } else {
+            None
+        };
+        if let Some(brace) = brace {
+            out.push(Mutant {
+                line: line + 1,
+                fault: Fault::Call,
+                from: "{".into(),
+                to: format!("{{{crash}"),
+                offset: start + brace,
+            });
+        }
+    }
+    out
+}
+
+/// Words that open declarations without behaviour of their own.
+fn opens_interface(code: &str) -> bool {
+    let code = code.trim_start().trim_start_matches("export ");
+    code.starts_with("interface ")
+        || (code.starts_with("type ") && code.contains("interface"))
+        || code.starts_with("declare ")
+        || code.starts_with("protocol ")
+}
+
 /// Edits that replace a whole condition, result or statement.
 /// `code` is the line with comments removed and string contents blanked.
 fn line_edits(code: &str, lang: Lang, ext: &str) -> Vec<(usize, usize, String, Fault)> {
@@ -286,7 +527,10 @@ fn line_edits(code: &str, lang: Lang, ext: &str) -> Vec<(usize, usize, String, F
 
     // Lose a result. Typed languages would only fail to compile.
     if !matches!(lang, Lang::Rust | Lang::Dash)
-        && !matches!(ext, "go" | "swift")
+        && !matches!(
+            ext,
+            "go" | "swift" | "java" | "cs" | "c" | "cc" | "cpp" | "h" | "hpp"
+        )
         && let Some(rest) = trimmed.strip_prefix("return ")
     {
         let value = rest.trim_end_matches(';').trim_end();
@@ -344,21 +588,17 @@ fn ident(b: u8) -> bool {
     b.is_ascii_alphanumeric() || b == b'_' || b >= 0x80
 }
 
-/// Up to two mutants per line for the zero-based line range.
-pub fn mutants(
-    path: &str,
-    src: &[u8],
-    tokens: &[Token],
-    first: usize,
-    count: usize,
-) -> Vec<Mutant> {
+/// Up to two mutants per line, for each zero-based line range `(first, count)`.
+/// The file is lexed once for all of them.
+pub fn mutants(path: &str, src: &[u8], ranges: &[(usize, usize)]) -> Vec<Vec<Mutant>> {
     let offsets = line_offsets(src);
     let ext = extension(path);
     let lang = lang_of(path);
+    let tokens = tokenize(src, lang);
     // Code only: comments become spaces and string contents underscores.
     let masked: Vec<u8> = src
         .iter()
-        .zip(tokens)
+        .zip(&tokens)
         .map(|(&b, &t)| match t {
             _ if b == b'\n' => b,
             Token::Comment => b' ',
@@ -376,97 +616,169 @@ pub fn mutants(
             depth += i32::from(b == b'(' || b == b'[') - i32::from(b == b')' || b == b']');
         }
     }
-    let mut out = Vec::new();
-    for line in first..first + count {
-        let (Some(&start), Some(&end)) = (offsets.get(line), offsets.get(line + 1)) else {
-            break;
-        };
-        let code = std::str::from_utf8(&masked[start..end])
-            .unwrap_or("")
-            .trim_end_matches(['\n', '\r']);
-        if UNCHECKED_BY_DESIGN.iter().any(|p| code.contains(p)) {
-            continue;
+    // Lines inside an interface body declare; they do not do anything.
+    let mut interface = vec![false; offsets.len()];
+    let (mut braces, mut since) = (0i32, None);
+    for (line, pair) in offsets.windows(2).enumerate() {
+        let code = String::from_utf8_lossy(&masked[pair[0]..pair[1]]);
+        if since.is_none() && opens_interface(&code) {
+            since = Some(braces);
         }
-        let mut found: Vec<Mutant> = Vec::new();
-        let mut push = |offset: usize, from: &str, to: String, fault: Fault| {
-            found.push(Mutant {
-                line: line + 1,
-                fault,
-                from: from.to_string(),
-                to,
-                offset,
+        interface[line] = since.is_some();
+        braces += code.matches('{').count() as i32 - code.matches('}').count() as i32;
+        if since.is_some_and(|depth| braces <= depth && code.contains('}')) {
+            since = None;
+        }
+    }
+    // For typed languages: the zero value of the function each line belongs to.
+    let mut zero = vec![None; offsets.len()];
+    let mut current = None;
+    for (line, pair) in offsets.windows(2).enumerate() {
+        let code = String::from_utf8_lossy(&masked[pair[0]..pair[1]]);
+        let trimmed = code.trim_end();
+        if trimmed.ends_with('{') && trimmed.contains('(') && !trimmed.contains(" = ") {
+            let head = trimmed.trim_start();
+            let control = ["if", "for", "while", "switch", "match", "}", "else"]
+                .iter()
+                .any(|k| head.starts_with(k));
+            if !control {
+                current = zero_value(trimmed, &ext);
+            }
+        }
+        zero[line] = current;
+    }
+    let in_range = |&(first, count): &(usize, usize)| {
+        let mut out = Vec::new();
+        for line in first..first + count {
+            let (Some(&start), Some(&end)) = (offsets.get(line), offsets.get(line + 1)) else {
+                break;
+            };
+            let code = std::str::from_utf8(&masked[start..end])
+                .unwrap_or("")
+                .trim_end_matches(['\n', '\r']);
+            let excluded = UNCHECKED_BY_DESIGN.iter().any(|p| {
+                code.match_indices(p)
+                    .any(|(at, _)| at == 0 || !ident(code.as_bytes()[at - 1]))
             });
-        };
-        if depths.get(line) == Some(&0) {
-            for (at, len, template, fault) in line_edits(code, lang, &ext) {
-                let Ok(original) = std::str::from_utf8(&src[start + at..start + at + len]) else {
-                    continue;
-                };
-                push(
-                    start + at,
-                    original,
-                    template.replace("{}", original),
+            if excluded || interface[line] {
+                continue;
+            }
+            let mut found: Vec<Mutant> = Vec::new();
+            let mut push = |offset: usize, from: &str, to: String, fault: Fault| {
+                found.push(Mutant {
+                    line: line + 1,
                     fault,
-                );
+                    from: from.to_string(),
+                    to,
+                    offset,
+                });
+            };
+            if depths.get(line) == Some(&0)
+                && let Some(empty) = zero[line]
+                && let Some(rest) = code.trim().strip_prefix("return ")
+            {
+                let value = rest.trim_end_matches(';').trim_end();
+                let opens = value.ends_with(['{', '(', '[', ',']);
+                let at = code.len() - code.trim_start().len() + 7;
+                if !opens
+                    && value != empty
+                    && !["nil", "null", "true", "false"].contains(&value)
+                    && let Ok(original) =
+                        std::str::from_utf8(&src[start + at..start + at + value.len()])
+                {
+                    let (offset, from, to) = lose_result(&ext, start + at, original, empty);
+                    push(offset, &from, to, Fault::Return);
+                }
             }
-        }
-        let mut i = start;
-        while i < end {
-            if tokens[i] != Token::Code {
-                i += 1;
-                continue;
+            if depths.get(line) == Some(&0)
+                && let Some((from, to, header)) = one_line_return(code)
+                && let Some(empty) = zero_value(header, &ext).or(match ext.as_str() {
+                    "js" | "jsx" | "ts" | "tsx" | "mjs" | "cjs" | "php" => Some("null"),
+                    _ => None,
+                })
+                && let Ok(original) = std::str::from_utf8(&src[start + from..start + to])
+                && original != empty
+                && !["nil", "null", "true", "false"].contains(&original)
+            {
+                let (offset, from, to) = lose_result(&ext, start + from, original, empty);
+                push(offset, &from, to, Fault::Return);
             }
-            let rest = &src[i..end];
-            let spaced = i > 0 && src[i - 1] == b' ';
-            if let Some((from, to, fault)) = OPERATORS.iter().find(|(from, _, _)| {
-                spaced && rest.starts_with(from.as_bytes()) && rest.get(from.len()) == Some(&b' ')
-            }) {
-                push(i, from, (*to).to_string(), *fault);
-                i += from.len();
-                continue;
+            if depths.get(line) == Some(&0) {
+                for (at, len, template, fault) in line_edits(code, lang, &ext) {
+                    let Ok(original) = std::str::from_utf8(&src[start + at..start + at + len])
+                    else {
+                        continue;
+                    };
+                    push(
+                        start + at,
+                        original,
+                        template.replace("{}", original),
+                        fault,
+                    );
+                }
             }
-            let word_start = i == 0 || (!ident(src[i - 1]) && src[i - 1] != b'.');
-            if word_start {
-                if let Some((from, to)) = WORDS.iter().find(|(from, _)| {
-                    rest.starts_with(from.as_bytes())
-                        && !rest.get(from.len()).copied().is_some_and(ident)
+            let mut i = start;
+            while i < end {
+                if tokens[i] != Token::Code {
+                    i += 1;
+                    continue;
+                }
+                let rest = &src[i..end];
+                let spaced = i > 0 && src[i - 1] == b' ';
+                if let Some((from, to, fault)) = OPERATORS.iter().find(|(from, _, _)| {
+                    spaced
+                        && rest.starts_with(from.as_bytes())
+                        && rest.get(from.len()) == Some(&b' ')
                 }) {
-                    push(i, from, (*to).to_string(), Fault::Constant);
+                    push(i, from, (*to).to_string(), *fault);
                     i += from.len();
                     continue;
                 }
-                let digits = rest.iter().take_while(|b| b.is_ascii_digit()).count();
-                if digits > 0 {
-                    let decimals = if rest.get(digits) == Some(&b'.') {
-                        let n = rest[digits + 1..]
-                            .iter()
-                            .take_while(|b| b.is_ascii_digit())
-                            .count();
-                        if n > 0 { n + 1 } else { 0 }
-                    } else {
-                        0
-                    };
-                    let len = digits + decimals;
-                    let after = rest.get(len).copied();
-                    let whole = std::str::from_utf8(&rest[..digits]).unwrap_or("");
-                    let text = std::str::from_utf8(&rest[..len]).unwrap_or("");
-                    if !after.is_some_and(|b| ident(b) || b == b'.')
-                        && let Some(next) = whole.parse::<u64>().ok().and_then(|v| v.checked_add(1))
-                    {
-                        let to = format!("{next}{}", &text[digits..]);
-                        push(i, text, to, Fault::Constant);
+                let word_start = i == 0 || (!ident(src[i - 1]) && src[i - 1] != b'.');
+                if word_start {
+                    if let Some((from, to)) = WORDS.iter().find(|(from, _)| {
+                        rest.starts_with(from.as_bytes())
+                            && !rest.get(from.len()).copied().is_some_and(ident)
+                    }) {
+                        push(i, from, (*to).to_string(), Fault::Constant);
+                        i += from.len();
+                        continue;
                     }
-                    i += len;
-                    continue;
+                    let digits = rest.iter().take_while(|b| b.is_ascii_digit()).count();
+                    if digits > 0 {
+                        let decimals = if rest.get(digits) == Some(&b'.') {
+                            let n = rest[digits + 1..]
+                                .iter()
+                                .take_while(|b| b.is_ascii_digit())
+                                .count();
+                            if n > 0 { n + 1 } else { 0 }
+                        } else {
+                            0
+                        };
+                        let len = digits + decimals;
+                        let after = rest.get(len).copied();
+                        let whole = std::str::from_utf8(&rest[..digits]).unwrap_or("");
+                        let text = std::str::from_utf8(&rest[..len]).unwrap_or("");
+                        if !after.is_some_and(|b| ident(b) || b == b'.')
+                            && let Some(next) =
+                                whole.parse::<u64>().ok().and_then(|v| v.checked_add(1))
+                        {
+                            let to = format!("{next}{}", &text[digits..]);
+                            push(i, text, to, Fault::Constant);
+                        }
+                        i += len;
+                        continue;
+                    }
                 }
+                i += 1;
             }
-            i += 1;
+            found.sort_by_key(|m| m.fault.priority());
+            found.truncate(2);
+            out.extend(found);
         }
-        found.sort_by_key(|m| m.fault.priority());
-        found.truncate(2);
-        out.extend(found);
-    }
-    out
+        out
+    };
+    ranges.iter().map(in_range).collect()
 }
 
 #[cfg(test)]
@@ -474,9 +786,8 @@ mod tests {
     use super::*;
 
     fn all(path: &str, src: &str) -> Vec<(String, String)> {
-        let lang = lang_of(path);
-        let tokens = tokenize(src.as_bytes(), lang);
-        mutants(path, src.as_bytes(), &tokens, 0, src.lines().count())
+        mutants(path, src.as_bytes(), &[(0, src.lines().count())])
+            .remove(0)
             .into_iter()
             .map(|m| (m.from, m.to))
             .collect()
@@ -528,17 +839,86 @@ mod tests {
     #[test]
     fn applies_a_mutant_at_the_right_byte() {
         let src = b"a = 1\nb = x >= 2\n";
-        let tokens = tokenize(src, Lang::Hash);
-        let m = mutants("a.py", src, &tokens, 1, 1);
+        let m = mutants("a.py", src, &[(1, 1)]).remove(0);
         assert_eq!(m[0].line, 2);
         assert_eq!(m[0].apply(src), b"a = 1\nb = x > 2\n");
     }
 
     #[test]
-    fn recognises_comment_only_ranges() {
+    fn regular_expressions_are_not_comments_or_strings() {
+        for src in [
+            "s = s.replace(/\\/*$/, \"\");\nif (a == b) {}\n",
+            "s = s.replace(/\"/g, \"q\");\nif (a == b) {}\n",
+            "return /[/]\"/.test(x);\nif (a == b) {}\n",
+        ] {
+            let tokens = tokenize(src.as_bytes(), Lang::Script);
+            let at = src.find("==").unwrap();
+            assert_eq!(tokens[at], Token::Code, "{src}");
+        }
+        // Division is still division.
+        let src = b"x = a / b; // 1 / 2\ny = \"s\";\n";
+        let tokens = tokenize(src, Lang::Script);
+        assert_eq!(tokens[6], Token::Code);
+        assert_eq!(tokens[13], Token::Comment);
+    }
+
+    #[test]
+    fn raw_strings_and_docstrings() {
+        let go = b"a := `\\`\nif a == b {}\n";
+        let at = go.windows(2).position(|w| w == b"==").unwrap();
+        assert_eq!(tokenize(go, Lang::Go)[at], Token::Code);
+        let py = b"x = f(\n    \"\"\"value\"\"\"\n)\ndef g():\n    \"\"\"doc\"\"\"\n";
+        let tokens = tokenize(py, Lang::Hash);
+        let value = py.windows(5).position(|w| w == b"value").unwrap();
+        let doc = py.windows(3).rposition(|w| w == b"doc").unwrap();
+        assert_eq!((tokens[value], tokens[doc]), (Token::Str, Token::Comment));
+    }
+
+    #[test]
+    fn typed_languages_get_typed_zero_values() {
+        assert_eq!(
+            all(
+                "a.go",
+                "func Slug(s string) string {\n    return clean(s)\n}\n"
+            ),
+            vec![pair("return clean(s)", "_ = clean(s); return \"\"")]
+        );
+        assert_eq!(
+            all(
+                "a.java",
+                "static int total(int a) {\n    return sum(a);\n}\n"
+            ),
+            vec![pair("sum(a)", "0")]
+        );
+        assert_eq!(
+            all("a.py", "    return catalog.stock(item)\n"),
+            vec![pair("catalog.stock(item)", "None")]
+        );
+        assert_eq!(all("a.ts", "interface A {\n  flush(): void\n}\n"), vec![]);
+    }
+
+    #[test]
+    fn one_line_functions_and_tripwires() {
+        assert_eq!(
+            all("a.go", "func (s *S) Len() int { return len(s.items) }\n"),
+            vec![pair("return len(s.items)", "_ = len(s.items); return 0")]
+        );
+        let src = b"func A() error { return nil }\nfunc B() {\n}\n";
+        let wires = tripwires("a.go", src, 0, 3);
+        assert_eq!(wires.len(), 2);
+        assert_eq!(
+            wires[0].apply(src),
+            b"func A() error { panic(\"verprax\"); return nil }\nfunc B() {\n}\n"
+        );
+        assert!(tripwires("a.py", b"def a():\n    pass\n", 0, 2).is_empty());
+    }
+
+    #[test]
+    fn recognises_comment_only_lines() {
         let src = b"# note\n\"\"\"doc\nmore\n\"\"\"\nx = 1\n";
-        let t = tokenize(src, Lang::Hash);
-        assert!(only_comments(src, &t, 0, 4));
-        assert!(!only_comments(src, &t, 4, 1));
+        assert_eq!(
+            blank_lines(src, Lang::Hash),
+            vec![true, true, true, true, false]
+        );
     }
 }

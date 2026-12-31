@@ -1,7 +1,7 @@
 //! Runs a test or build command with a timeout and captured output.
 
 use crate::git::GIT_ENV;
-use crate::sandbox::Sandbox;
+use crate::sandbox::{self, Sandbox};
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
 use std::path::Path;
@@ -13,6 +13,8 @@ pub struct Outcome {
     pub passed: bool,
     pub code: Option<i32>,
     pub timed_out: bool,
+    /// Stopped by the time budget, not by the command's own limit.
+    pub cut: bool,
     pub tail: String,
     pub duration: Duration,
 }
@@ -23,8 +25,18 @@ impl Outcome {
             passed: false,
             code: None,
             timed_out: false,
+            cut: false,
             tail,
             duration: Duration::ZERO,
+        }
+    }
+
+    /// Not started because the budget was already spent.
+    pub fn cut() -> Self {
+        Self {
+            timed_out: true,
+            cut: true,
+            ..Self::failed(String::new())
         }
     }
 }
@@ -48,10 +60,14 @@ fn environment(command: &mut Command, sandbox: &Sandbox) {
     command.env_remove("CARGO_BUILD_TARGET_DIR");
     // Put the scratch copy ahead of any installed copy of the project, and do not
     // let Python reuse bytecode from an earlier experiment.
-    let mut paths = vec![sandbox.dir.clone()];
-    if sandbox.dir.join("src").is_dir() {
-        paths.push(sandbox.dir.join("src"));
+    let mut paths = sandbox.python_paths.clone();
+    for base in [&sandbox.cwd, &sandbox.dir] {
+        paths.push(base.clone());
+        if base.join("src").is_dir() {
+            paths.push(base.join("src"));
+        }
     }
+    paths.dedup();
     if let Some(existing) = std::env::var_os("PYTHONPATH") {
         paths.extend(std::env::split_paths(&existing));
     }
@@ -91,6 +107,20 @@ fn process_table() -> Vec<(u32, u32)> {
         })
         .collect()
 }
+
+/// Stops whatever is left of a command's process group, so that nothing a test
+/// started outlives it.
+#[cfg(unix)]
+fn end_group(id: u32) {
+    let _ = Command::new("sh")
+        .args(["-c", "kill -s KILL -- \"-$1\" 2>/dev/null", "sh"])
+        .arg(id.to_string())
+        .stdin(Stdio::null())
+        .status();
+}
+
+#[cfg(not(unix))]
+fn end_group(_id: u32) {}
 
 /// Kills the command and everything it started.
 fn kill_tree(child: &mut Child) {
@@ -147,6 +177,8 @@ pub fn run(argv: &[String], sandbox: &Sandbox, timeout: Duration) -> Result<Outc
             .stdout(log)
             .stderr(errors);
         environment(&mut command, sandbox);
+        #[cfg(unix)]
+        std::os::unix::process::CommandExt::process_group(&mut command, 0);
         command.spawn()
     };
     let started = Instant::now();
@@ -158,28 +190,28 @@ pub fn run(argv: &[String], sandbox: &Sandbox, timeout: Duration) -> Result<Outc
         other => other,
     }
     .map_err(|e| format!("cannot run `{program}`: {e}"))?;
+    let id = child.id();
+    sandbox::track_group(id, true);
     let mut nap = Duration::from_millis(2);
-    loop {
+    let (status, timed_out) = loop {
         if let Some(status) = child.try_wait().map_err(|e| e.to_string())? {
-            return Ok(Outcome {
-                passed: status.success(),
-                code: status.code(),
-                timed_out: false,
-                tail: tail(sandbox),
-                duration: started.elapsed(),
-            });
+            break (Some(status), false);
         }
         if started.elapsed() >= timeout {
             kill_tree(&mut child);
-            return Ok(Outcome {
-                passed: false,
-                code: None,
-                timed_out: true,
-                tail: tail(sandbox),
-                duration: started.elapsed(),
-            });
+            break (None, true);
         }
         std::thread::sleep(nap);
         nap = (nap * 2).min(Duration::from_millis(50));
-    }
+    };
+    end_group(id);
+    sandbox::track_group(id, false);
+    Ok(Outcome {
+        passed: status.is_some_and(|s| s.success()),
+        code: status.and_then(|s| s.code()),
+        timed_out,
+        cut: false,
+        tail: tail(sandbox),
+        duration: started.elapsed(),
+    })
 }
