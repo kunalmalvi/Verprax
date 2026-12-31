@@ -563,6 +563,36 @@ fn code_hidden_from_git_by_the_change_is_suspect() {
 }
 
 #[test]
+fn a_refactor_is_accepted_only_when_asked_and_pinned() {
+    let Some(python) = python() else { return };
+    let p = Project::new();
+    p.write("calc.py", "def total(xs):\n    return sum(xs)\n");
+    p.write(
+        "test_calc.py",
+        "import unittest\nfrom calc import total\n\n\nclass T(unittest.TestCase):\n    def test_total(self):\n        self.assertEqual(total([1, 2, 3]), 6)\n        self.assertEqual(total([]), 0)\n",
+    );
+    p.write(".gitignore", "__pycache__/\n");
+    p.commit("base");
+    p.write(
+        "calc.py",
+        "def total(xs):\n    result = 0\n    for x in xs:\n        result += x\n    return result\n",
+    );
+    let run = |extra: &[&str]| {
+        let mut args = extra.to_vec();
+        args.extend(["--", python, "-m", "unittest", "-q"]);
+        p.run(&args)
+    };
+    assert_result(run(&[]), 1, "verprax --refactor");
+    assert_result(run(&["--refactor"]), 0, "VERDICT: PROVEN");
+    // Not a way to slip in something no test looks at.
+    p.write(
+        "calc.py",
+        "def total(xs):\n    result = 0\n    for x in xs:\n        result += x\n    return min(result, 100)\n",
+    );
+    assert_result(run(&["--refactor"]), 1, "100");
+}
+
+#[test]
 fn its_own_hook_files_are_not_part_of_the_change() {
     let p = Project::new();
     assert_result(init(&p, &["opencode", "pi", "amp", "claude"]), 0, "+ Pi");

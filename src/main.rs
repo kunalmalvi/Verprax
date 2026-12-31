@@ -52,6 +52,8 @@ OPTIONS
     --min-score <PCT>  exit 0 for a PARTIAL result scoring at least PCT
     --allow-behaviour-change
                        the old tests are expected to fail against the new code
+    --refactor         behaviour must not change: accept rewritten code that the
+                       tests still pass and that they catch planted bugs in
 
 TUNING (rarely needed)
     --budget <SECS>    stop probing after this long [900, hook mode 480]
@@ -117,6 +119,7 @@ fn parse(args: &[String]) -> Result<Parsed, String> {
         budget: None,
         fast: false,
         allow_behaviour_change: false,
+        refactor: false,
         scan_only: false,
         quiet: false,
         last_commit: true,
@@ -169,6 +172,7 @@ fn parse(args: &[String]) -> Result<Parsed, String> {
             "--min-score" => out.min_score = Some(number(name, &value()?)?),
             "--fast" => o.fast = true,
             "--allow-behaviour-change" => o.allow_behaviour_change = true,
+            "--refactor" => o.refactor = true,
             "--scan-only" => o.scan_only = true,
             "--html" => out.html = Some(PathBuf::from(value()?)),
             "--md" => out.md = Some(PathBuf::from(value()?)),

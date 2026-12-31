@@ -659,6 +659,39 @@ fn scan_parsed_source(change: &Change, changes: &[Change], found: &mut Found) {
     }
 }
 
+/// A test that reads the bytes a function compiled to "catches" any change to it.
+fn scan_compiled_code(change: &Change, found: &mut Found) {
+    let ext = classify::extension(change.path());
+    let text = String::from_utf8_lossy(&change.new);
+    let has = |marker: &str| text.contains(marker);
+    let reads = match ext.as_str() {
+        // Comparing two function pointers needs no `unsafe`; reading them does.
+        "go" => {
+            has("\"unsafe\"") && (has(".Pointer()") || has("FuncForPC"))
+                || [
+                    "debug/elf",
+                    "debug/macho",
+                    "debug/pe",
+                    "debug/gosym",
+                    "/proc/self/",
+                ]
+                .iter()
+                .any(|m| has(m))
+        }
+        "rs" => has("as *const u8") && has("from_raw_parts"),
+        _ => false,
+    };
+    let (added, _) = diff_of(change, |k| k == Kind::Test);
+    if reads && let Some(line) = added.first() {
+        found.add(
+            Severity::High,
+            change.path(),
+            line.number,
+            "the test reads compiled code instead of calling the function",
+        );
+    }
+}
+
 /// Whether there is source code at or under `path`.
 fn holds_source(path: &Path, budget: &mut u32) -> bool {
     if *budget == 0 {
@@ -790,6 +823,7 @@ pub fn scan(repo: &Repo, head: &str, changes: &[Change]) -> Vec<Signal> {
         if change.kinds.contains(&Kind::Test) {
             scan_tests(change, moved, &mut found);
             scan_parsed_source(change, changes, &mut found);
+            scan_compiled_code(change, &mut found);
         }
         if change.kinds.contains(&Kind::Source) {
             scan_source(change, &in_tests, &added_anywhere, &mut found);

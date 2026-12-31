@@ -38,6 +38,9 @@ pub struct Options {
     pub budget: Option<Duration>,
     pub fast: bool,
     pub allow_behaviour_change: bool,
+    /// The person says behaviour must not change: judge rewritten code by
+    /// whether the tests constrain it, not by whether they can tell it apart.
+    pub refactor: bool,
     pub scan_only: bool,
     pub quiet: bool,
     /// On a clean default branch, verify the last commit.
@@ -978,9 +981,10 @@ pub fn fingerprint(options: &Options) -> Result<(PathBuf, String), String> {
     let head = head_tree(&repo, options, &scratch)?;
     let (base, _) = resolve_base(&repo, options, &head)?;
     let state = format!(
-        "{}\n{head}\n{base}\n{:?}\n",
+        "{}\n{head}\n{base}\n{:?} {}\n",
         env!("CARGO_PKG_VERSION"),
-        options.command
+        options.command,
+        options.refactor
     );
     Ok((repo.git_path("verprax")?, state))
 }
@@ -1364,6 +1368,12 @@ pub fn prove(options: &Options) -> Result<Report, String> {
     let crossed = crossed?;
     report.incomplete |= crossed == Some(Run::Cut);
     match crossed {
+        // Tests added to a refactor are meant to pass on the old code too.
+        Some(Run::Pass) if options.refactor => report.experiment(
+            "old code, new tests",
+            Mark::Info,
+            "pass, as expected of a refactor",
+        ),
         Some(Run::Pass) => {
             report.theater = true;
             report.experiment(
@@ -1663,6 +1673,14 @@ pub fn prove(options: &Options) -> Result<Report, String> {
     // compiler that merely needs it, says nothing about what the block does.
     let mut skipped_bugs = 0;
     if !options.fast {
+        // Under --refactor, rewritten code the old code can stand in for is
+        // judged by planted bugs too.
+        let rewritten = |unit: &Unit| {
+            options.refactor
+                && unit.status == Status::Unproven
+                && !unit.added.is_empty()
+                && !unit.removed.is_empty()
+        };
         let mut per_unit = Vec::new();
         for (c, change) in changes.iter().enumerate() {
             if !mutate::can_mutate(change.path()) {
@@ -1672,7 +1690,9 @@ pub fn prove(options: &Options) -> Result<Report, String> {
                 .iter()
                 .enumerate()
                 .filter(|&(i, &(sc, _))| {
-                    sc == c && matches!(report.units[i].status, Status::Proven | Status::Structural)
+                    sc == c
+                        && (matches!(report.units[i].status, Status::Proven | Status::Structural)
+                            || rewritten(&report.units[i]))
                 })
                 .filter_map(|(i, &(_, u))| {
                     let h = change.hunks.get(u)?;
@@ -1757,7 +1777,10 @@ pub fn prove(options: &Options) -> Result<Report, String> {
             for (i, (noticed, weak)) in tally.into_iter().enumerate() {
                 let unit = &mut report.units[i];
                 let compiled_only = unit.status == Status::Structural;
-                if noticed > 0 && compiled_only {
+                if noticed > 0 && weak.is_empty() && rewritten(unit) {
+                    unit.status = Status::Proven;
+                    unit.note = "as before, as far as your tests check, and they pin it".into();
+                } else if noticed > 0 && compiled_only {
                     unit.status = Status::Proven;
                     unit.note = "tests notice bugs planted in it".into();
                 } else if noticed == 0 && (weak.len() > 1 || (compiled_only && !weak.is_empty())) {
@@ -1813,6 +1836,18 @@ pub fn prove(options: &Options) -> Result<Report, String> {
         ));
     }
 
+    if options.refactor {
+        // Code a refactor drops is meant not to be missed; a lost check is not.
+        let gone: Vec<usize> = (0..report.units.len())
+            .filter(|&i| {
+                report.units[i].status == Status::Removal && !report.lost_check(&report.units[i])
+            })
+            .collect();
+        for i in gone {
+            report.units[i].status = Status::Skipped;
+            report.units[i].note = "removed by the refactor".into();
+        }
+    }
     if reads_source {
         // Noticing that the text changed proves nothing about what it does.
         for unit in &mut report.units {
