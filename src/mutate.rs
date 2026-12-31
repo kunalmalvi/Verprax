@@ -801,6 +801,28 @@ pub fn mutants(path: &str, src: &[u8], ranges: &[(usize, usize)]) -> Vec<Vec<Mut
                 let (offset, from, to) = lose_result(&ext, start + from, original, empty);
                 push(offset, &from, to, Fault::Return);
             }
+            // Returned text is behaviour. Without this, a test that only asks
+            // for "something" or "two different things" looks like proof.
+            if let Some(rest) = code.trim().strip_prefix("return ") {
+                let value = rest.trim_end_matches(';').trim_end();
+                let loose = ["py", "rb", "php", "js", "jsx", "ts", "tsx", "mjs", "cjs"]
+                    .contains(&ext.as_str());
+                // One whole literal; `'x'` is a single character in typed languages.
+                if let Some(quote) = value.chars().next()
+                    && (quote == '"' || loose && matches!(quote, '\'' | '`'))
+                    && value.len() > 2
+                    && value.ends_with(quote)
+                    && value.matches(quote).count() == 2
+                {
+                    let at = code.len() - code.trim_start().len() + 7 + value.len() - 1;
+                    push(
+                        start + at,
+                        &quote.to_string(),
+                        format!("_{quote}"),
+                        Fault::Constant,
+                    );
+                }
+            }
             if depths.get(line) == Some(&0) {
                 for (at, len, template, fault) in line_edits(code, lang, &ext) {
                     let Ok(original) = std::str::from_utf8(&src[start + at..start + at + len])
@@ -907,6 +929,23 @@ mod tests {
         );
         assert_eq!(out("a.js", "const a = <p>hi</p>\n"), None);
         assert_eq!(out("a.sh", "echo 1\n"), None);
+    }
+
+    #[test]
+    fn returned_text_gets_a_planted_bug() {
+        let bugs = |path: &str, src: &str| -> Vec<String> {
+            mutants(path, src.as_bytes(), &[(1, 9)])
+                .into_iter()
+                .flatten()
+                .map(|m| String::from_utf8_lossy(&m.apply(src.as_bytes())).into_owned())
+                .collect()
+        };
+        let go = "func f() string {\n\treturn \"gold\"\n}\n";
+        assert!(bugs("a.go", go).iter().any(|b| b.contains("\"gold_\"")));
+        let js = "function f() {\n  return 'it';\n}\n";
+        assert!(bugs("a.js", js).iter().any(|b| b.contains("'it_';")));
+        let joined = "def f(a):\n    return 'x' + a + 'y'\n";
+        assert!(!bugs("a.py", joined).iter().any(|b| b.contains("y_")));
     }
 
     #[test]

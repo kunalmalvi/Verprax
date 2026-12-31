@@ -10,6 +10,7 @@
   - A function moved into `name_test.go` or `name.test.js` counted as a test.
   - A test pinning Python bytecode passed as proof.
   - A default value that is thrown away was reported as an untested bug.
+  - Returned text had no planted bug, so a test that only compared results with each other passed.
 - A stop hook started in the folder above the repository, as Kiro Web starts it, found nothing to
   check and let unfinished work through. A single repository in that folder is now checked.
 - Kiro runs a stop hook once per request and never rechecked the fix. The agent is now asked to
