@@ -299,7 +299,7 @@ proves the change and, if something is missing, sends the task list straight bac
 
 ### Tested with the real CLI
 
-On every change to Verprax, CI installs each of these agents, runs `verprax init`, and gives it a
+Whenever Verprax's code changes, and once a week, CI installs each of these agents, runs `verprax init`, and gives it a
 model that writes a function and no test. The job passes only if the agent is sent back, writes the
 test, and is then let go. The model is scripted; the agent and its hooks are the real ones.
 
@@ -327,7 +327,7 @@ These need an account to run, so CI cannot drive them. Please
 | Agent | `verprax init …` |
 |---|---|
 | Cursor | `cursor` |
-| Kiro | `kiro` |
+| Kiro (documented to send the agent back in CLI V3) | `kiro` |
 | Factory Droid | `droid` |
 | Devin | `devin` |
 | Amp | `amp` |
@@ -351,7 +351,8 @@ A note in `AGENTS.md` asks the agent nicely. A stop hook, the pre-push hook and 
 - Work it has already accepted, or that has not changed since the last check, is not run again.
 - It stays quiet where there is no repository or no test command.
 - When two tools read each other's settings, only one check runs.
-- A change that removes the hook is reported as `SUSPECT`.
+- A change that removes, weakens or switches off the hook is reported as `SUSPECT`.
+- With no test command left, the diff rules still apply, so deleting the tests is not a way out.
 - It stops probing after 8 minutes, inside the 10 the hook files allow.
 
 To pass your own test command, add it after `--hook` in the file `init` wrote, for example

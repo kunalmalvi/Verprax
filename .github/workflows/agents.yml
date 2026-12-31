@@ -4,6 +4,9 @@ name: Agents
 # Versions are pinned where the source allows it; raise them here and see what a release changed.
 on:
   workflow_dispatch:
+  # Agents release often; a weekly run notices when one stops calling its hooks.
+  schedule:
+    - cron: "17 6 * * 1"
   pull_request:
     paths:
       - .github/workflows/agents.yml
