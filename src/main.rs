@@ -21,7 +21,7 @@ mod scan;
 use engine::Options;
 use report::Verdict;
 use std::io::{IsTerminal, Read};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::time::Duration;
 
@@ -222,16 +222,38 @@ fn detect_command(options: &mut Options) -> Result<(), String> {
     Ok(())
 }
 
-/// A hook can be started from the home folder or a tool's own folder. This
-/// finds the project from what the tool sent. `false` when there is none.
+/// Some tools open a workspace that holds the repository one level down. With
+/// several there is no telling which was worked on, and a home folder is not a
+/// workspace.
+fn only_repository_in(folder: &Path) -> Option<PathBuf> {
+    let real = |p: &Path| std::fs::canonicalize(p).ok();
+    let home = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE"));
+    if home.is_some_and(|h| real(Path::new(&h)) == real(folder)) {
+        return None;
+    }
+    let mut found = std::fs::read_dir(folder)
+        .ok()?
+        .filter_map(Result::ok)
+        .map(|e| e.path())
+        .filter(|p| p.join(".git").exists());
+    let first = found.next()?;
+    found.next().is_none().then_some(first)
+}
+
+/// A hook can be started from the home folder, a tool's own folder or above the
+/// repository. This finds the project from there and from what the tool sent.
+/// `false` when there is none.
 fn find_project(options: &mut Options, payload: &harness::Payload) -> bool {
-    let repo = match git::Repo::discover(&options.dir) {
-        Ok(repo) => Some(repo),
-        Err(_) => payload.workspace().and_then(|folder| {
-            options.dir = folder;
+    let repo = git::Repo::discover(&options.dir)
+        .ok()
+        .or_else(|| {
+            options.dir = payload.workspace()?;
             git::Repo::discover(&options.dir).ok()
-        }),
-    };
+        })
+        .or_else(|| {
+            options.dir = only_repository_in(&options.dir)?;
+            git::Repo::discover(&options.dir).ok()
+        });
     let Some(repo) = repo else {
         return false;
     };
