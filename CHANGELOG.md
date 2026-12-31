@@ -31,6 +31,10 @@ the ways it could be fooled or could harm a project.
 - Several false `PROVEN` and false `SUSPECT` verdicts: code split inside strings and regular
   expressions, mistaken test files, weakened test settings, annotation-only changes, removed
   tripwires, submodules, sparse clones and very large files.
+- Command links in `node_modules/.bin` and `vendor/` could let tests run, and overwrite, the
+  real project's files.
+- Removing a decorator, a pointer write or a ternary branch could be skipped as harmless.
+- Deleting the tests got past the stop and push hooks.
 
 ## [0.4.0] — 2026-12-30
 

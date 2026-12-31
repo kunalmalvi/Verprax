@@ -16,7 +16,7 @@ const ROUNDS: u32 = 3;
 const KEPT: usize = 100;
 /// How often a working hook shows that it is alive, and when it counts as dead.
 const BEAT: Duration = Duration::from_millis(500);
-const DEAD: Duration = Duration::from_secs(30);
+const DEAD: Duration = Duration::from_secs(5);
 
 fn prune(folder: &Path) {
     let Ok(entries) = fs::read_dir(folder) else {
@@ -101,6 +101,7 @@ impl Lock {
                             std::thread::park_timeout(BEAT);
                         }
                     });
+                    crate::sandbox::remove_when_gone(Some(&path));
                     return Some(Self {
                         path: Some(path),
                         alive,
@@ -139,6 +140,7 @@ impl Drop for Lock {
         }
         if let Some(path) = &self.path {
             let _ = fs::remove_file(path);
+            crate::sandbox::remove_when_gone(None);
         }
     }
 }

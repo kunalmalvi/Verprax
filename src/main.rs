@@ -208,7 +208,8 @@ fn stdin_text() -> String {
 
 /// Fills in the test command, moving to the folder it belongs to.
 fn detect_command(options: &mut Options) -> Result<(), String> {
-    let (folder, command) = detect::test_command(&options.dir)
+    let (folder, command) = engine::command_of_commit(options)
+        .or_else(|| detect::test_command(&options.dir))
         .ok_or("no test command found; pass one after `--`, for example `verprax -- pytest -q`")?;
     if !options.quiet {
         eprintln!(
@@ -256,8 +257,9 @@ fn stop_hook(mut options: Options, outputs: &Outputs) -> Result<u8, String> {
     if options.command.is_empty()
         && let Err(why) = detect_command(&mut options)
     {
+        // Deleting the tests must not be a way out: the diff rules still apply.
         eprintln!("verprax: {why}");
-        return quiet();
+        options.scan_only = true;
     }
     let id = payload.session();
     options.since = hook::since(&options.dir, &id);
@@ -271,7 +273,10 @@ fn stop_hook(mut options: Options, outputs: &Outputs) -> Result<u8, String> {
     }
     let report = engine::prove(&options)?;
     write_reports(&report, outputs)?;
-    if accepted(&report, outputs) || report.only_unfinished() {
+    if report.only_unfinished() {
+        eprintln!("Verprax ran out of time before checking everything; run `verprax` to finish.");
+        session.accept(&state);
+    } else if accepted(&report, outputs) {
         session.accept(&state);
     } else if session.send_back(&state) {
         let (answer, code) = agent.send_back(&report.instructions());
@@ -330,10 +335,21 @@ fn run(args: &[String]) -> Result<u8, String> {
     if outputs.hook {
         return stop_hook(*options, &outputs);
     }
-    if options.command.is_empty() && !options.scan_only {
-        detect_command(&mut options)?;
+    let mut missing = None;
+    if options.command.is_empty()
+        && !options.scan_only
+        && let Err(why) = detect_command(&mut options)
+    {
+        options.scan_only = true;
+        missing = Some(why);
     }
     let report = engine::prove(&options)?;
+    // Without tests to run, only the diff rules can still refuse the change.
+    if let Some(why) = missing
+        && report.verdict != Verdict::Suspect
+    {
+        return Err(why);
+    }
     write_reports(&report, &outputs)?;
     let color = std::io::stdout().is_terminal() && std::env::var_os("NO_COLOR").is_none();
     print!("{}", report.terminal(color));

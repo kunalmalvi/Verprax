@@ -145,6 +145,12 @@ impl Repo {
         Ok(self.root.join(text(c)?))
     }
 
+    /// The git directory that all worktrees of this repository share.
+    pub fn common_dir(&self) -> Result<PathBuf, String> {
+        let relative = text(self.git(&["rev-parse", "--git-common-dir"]))?;
+        Ok(self.root.join(relative))
+    }
+
     pub fn commit(&self, rev: &str) -> Option<String> {
         let spec = format!("{rev}^{{commit}}");
         text(self.git(&[

@@ -314,6 +314,10 @@ fn resolve_base(repo: &Repo, options: &Options, head: &str) -> Result<(String, S
     if current_tree != head {
         return Ok((current_tree, "HEAD".to_string()));
     }
+    // Asked about a commit with nothing to compare it with, judge all of it.
+    if options.head.is_some() && options.last_commit {
+        return Ok((repo.empty_tree()?, "empty tree".to_string()));
+    }
     match repo
         .commit(&format!("{current}~1"))
         .filter(|_| options.last_commit)
@@ -590,11 +594,30 @@ fn declares_only(lines: &[String]) -> bool {
         .iter()
         .skip(1)
         .all(|l| l.starts_with([' ', '\t']) || l.starts_with('}'));
-    let import = |l: &&str| {
-        let l = l.trim();
-        starts_any(l, IMPORTS) && !(l.starts_with("using ") && l.contains(['(', '=']))
-    };
-    entry_point || types || code.iter().all(import)
+    entry_point || types || code.iter().all(|l| is_import(l))
+}
+
+/// An import, and not a statement that merely starts with the same word, such as
+/// `package = item` or `using (var x = open())`.
+fn is_import(line: &str) -> bool {
+    let line = line.trim();
+    if starts_any(line, &["export type ", "__all__"]) {
+        return true;
+    }
+    if !starts_any(line, IMPORTS) || line.contains(" = ") {
+        return false;
+    }
+    let rest = line.split_once(' ').map_or("", |(_, rest)| rest.trim());
+    match line.split(' ').next().unwrap_or_default() {
+        "package" => rest
+            .trim_end_matches(';')
+            .chars()
+            .all(|c| c.is_alphanumeric() || "._".contains(c)),
+        "from" => rest.contains(" import ") || rest.starts_with(['"', '\'']),
+        "require" | "require_relative" => rest.starts_with(['"', '\'', '_', '(']),
+        "using" => !rest.contains(['(', '=']),
+        _ => true,
+    }
 }
 
 /// A function signature without its type annotations.
@@ -671,6 +694,10 @@ fn only_annotations(path: &str, removed: &[String], added: &[String]) -> bool {
     }
     let signature = |line: &str| {
         let line = line.trim();
+        // A colon after `?` chooses between values; it names no type.
+        if line.replace("?:", "").replace("?.", "").contains('?') {
+            return false;
+        }
         if ext == "py" {
             starts_any(line, &["def ", "async def "])
         } else {
@@ -680,11 +707,7 @@ fn only_annotations(path: &str, removed: &[String], added: &[String]) -> bool {
     let code = |lines: &[String]| -> Vec<String> {
         lines
             .iter()
-            .filter(|l| {
-                !l.trim().is_empty()
-                    && !starts_any(l.trim(), IMPORTS)
-                    && !l.starts_with("interface")
-            })
+            .filter(|l| !l.trim().is_empty() && !is_import(l) && !l.starts_with("interface"))
             .cloned()
             .collect()
     };
@@ -699,16 +722,30 @@ fn only_annotations(path: &str, removed: &[String], added: &[String]) -> bool {
 /// Removed lines that were a whole definition or imports: dead code leaving is
 /// not a change in behaviour that a test could miss.
 fn removes_only_definitions(lines: &[String]) -> bool {
+    let mut comment = false;
     let code: Vec<&str> = lines
         .iter()
         .map(String::as_str)
         .filter(|l| {
             let t = l.trim();
-            !t.is_empty() && !starts_any(t, &["//", "#", "@", "/*", "*"])
+            // `*` continues a comment only inside one; elsewhere it writes
+            // through a pointer.
+            if comment || t.starts_with("/*") {
+                comment = !t.contains("*/");
+                return false;
+            }
+            let line_comment = t.starts_with("//") || t.starts_with('#') && !t.starts_with("#[");
+            !t.is_empty() && !line_comment
         })
         .collect();
-    let Some(first) = code.first() else {
+    if code.is_empty() {
         return true;
+    }
+    // A decorator or attribute goes with what it decorates. Removed by itself,
+    // it takes behaviour with it.
+    let decoration = |l: &&&str| starts_any(l.trim_start(), &["@", "#["]);
+    let Some(first) = code.iter().find(|l| !decoration(l)) else {
+        return false;
     };
     let indent = |l: &str| l.len() - l.trim_start().len();
     let definition = starts_any(
@@ -739,7 +776,7 @@ fn removes_only_definitions(lines: &[String]) -> bool {
         && !first.trim_start().starts_with("if");
     // Everything removed belongs to that definition or starts another one.
     let whole = definition && code.iter().all(|l| indent(l) >= indent(first));
-    whole || code.iter().all(|l| starts_any(l.trim(), IMPORTS))
+    whole || code.iter().all(|l| is_import(l))
 }
 
 /// Describes a unit and settles the cases that need no test run.
@@ -809,7 +846,13 @@ fn prepare(
     ignored: &[String],
     timeout: Duration,
 ) -> Result<Sandbox, String> {
-    let sandbox = Sandbox::create(repo, head, &options.links, automatic)?;
+    let sandbox = Sandbox::create(
+        repo,
+        head,
+        &options.links,
+        automatic,
+        options.head.is_some(),
+    )?;
     sandbox.adopt(&repo.root, ignored)?;
     if let Some(setup) = &options.setup {
         let out = runner::run(&runner::shell(setup), &sandbox, timeout)?;
@@ -882,6 +925,24 @@ fn head_tree(repo: &Repo, options: &Options, scratch: &TempDir) -> Result<String
         }
         None => repo.snapshot(&scratch.0),
     }
+}
+
+/// The test command of the commit being judged, whatever is checked out.
+pub fn command_of_commit(options: &Options) -> Option<(PathBuf, Vec<String>)> {
+    let rev = options.head.as_deref()?;
+    let repo = Repo::discover(&options.dir).ok()?;
+    let tree = repo.tree_of(&repo.commit(rev)?).ok()?;
+    let scratch = TempDir::new().ok()?;
+    let copy = scratch.0.join("w");
+    std::fs::create_dir(&copy).ok()?;
+    repo.export(&tree, &copy, &scratch.0).ok()?;
+    let start = copy.join(&repo.prefix);
+    std::fs::create_dir_all(&start).ok()?;
+    let copy = std::fs::canonicalize(&copy).ok()?;
+    let (folder, command) = crate::detect::test_command(&start)?;
+    let folder = std::fs::canonicalize(folder).ok()?;
+    let folder = repo.root.join(folder.strip_prefix(&copy).ok()?);
+    Some((if folder.is_dir() { folder } else { repo.root }, command))
 }
 
 /// Where the stop hook keeps its notes, and a description of the state being judged.
@@ -1428,10 +1489,28 @@ pub fn prove(options: &Options) -> Result<Report, String> {
             baseline.duration.as_secs_f64()
         ));
     }
+    // Removed imports are put back for every probe. Without its import, restoring
+    // other removed code fails for a reason that says nothing about the tests.
+    let imports: Vec<(usize, usize)> = sources
+        .iter()
+        .zip(&report.units)
+        .filter(|(_, unit)| {
+            unit.added.is_empty()
+                && !unit.removed.is_empty()
+                && unit
+                    .removed
+                    .iter()
+                    .all(|l| l.trim().is_empty() || is_import(l))
+        })
+        .map(|(&source, _)| source)
+        .collect();
     let counter = AtomicUsize::new(0);
     let results = parallel(&sandboxes, &queue, |sandbox, blocks| {
         let withheld: Vec<(usize, usize)> = blocks.iter().map(|&i| sources[i]).collect();
-        let without = |c: usize, u: usize| !withheld.contains(&(c, u));
+        let without = |c: usize, u: usize| {
+            !withheld.contains(&(c, u))
+                && !imports.iter().any(|&i| i == (c, u) && c == withheld[0].0)
+        };
         let variant = Variant::of(&without);
         let (mut run, outcome) = lab.probe(sandbox, &variant)?;
         let mut flaky = false;
@@ -1701,6 +1780,13 @@ mod tests {
             "a.ts"
         ));
         assert!(!one("const x = {a: One};", "const x = {a: Two};", "a.ts"));
+        // A ternary's colon chooses a value; optional parameters are fine.
+        assert!(!one(
+            "r(open ? Role.Guest : Role.Admin, (q) => {",
+            "r(open ? Role.Guest : Role.Anyone, (q) => {",
+            "a.ts"
+        ));
+        assert!(one("function f(a?: A) {", "function f(a?: B) {", "a.ts"));
     }
 
     #[test]
@@ -1712,6 +1798,22 @@ mod tests {
         )));
         assert!(!declares_only(&lines(
             "using (var f = Open()) { f.Write(x); }"
+        )));
+        for statement in [
+            "    package = items[-1] * 1000",
+            "from = start",
+            "require = false",
+        ] {
+            assert!(!declares_only(&lines(statement)), "{statement}");
+        }
+        assert!(declares_only(&lines(
+            "package main\nrequire 'json'\nfrom . import x"
+        )));
+        for behaviour in ["@admin_only", "#[must_use]", "  *n = *n + 1;"] {
+            assert!(!removes_only_definitions(&lines(behaviour)), "{behaviour}");
+        }
+        assert!(removes_only_definitions(&lines(
+            "/**\n * Adds.\n */\n@cache\ndef add(a):\n    return a"
         )));
         assert!(!declares_only(&lines(
             "if __name__ == \"__main__\":\n    x = 1\n    run(x)"

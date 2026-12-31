@@ -43,6 +43,40 @@ pub struct Tool {
     pub folders: &'static [&'static str],
 }
 
+/// The git hook `init git` writes.
+pub const PRE_PUSH: &str = r#"#!/bin/sh
+# verprax: nothing leaves this machine unproven. Written by `verprax init git`.
+# Skip it once with `git push --no-verify`.
+if ! command -v verprax >/dev/null 2>&1; then
+  echo "verprax is not installed, so this push was not checked" >&2
+  exit 0
+fi
+result=0
+while read -r local_ref local_sha remote_ref remote_sha; do
+  case "$remote_ref" in refs/tags/*) continue ;; esac
+  case "$local_sha" in *[!0]*) ;; *) continue ;; esac
+  base=
+  case "$remote_sha" in
+    *[!0]*) git cat-file -e "$remote_sha^{commit}" 2>/dev/null && base="--base $remote_sha" ;;
+  esac
+  if [ -z "$base" ]; then
+    # A new branch: everything that no remote has yet.
+    oldest=$(git rev-list --reverse --topo-order "$local_sha" --not --remotes | head -n 1)
+    [ -n "$oldest" ] || continue
+    git rev-parse -q --verify "$oldest~1" >/dev/null && base="--base $oldest~1"
+  fi
+  status=0
+  # shellcheck disable=SC2086
+  verprax --head "$local_sha" $base </dev/null || status=$?
+  case $status in
+    0) ;;
+    4 | 64) echo "verprax could not judge this push; letting it through" >&2 ;;
+    *) result=$status ;;
+  esac
+done
+exit $result
+"#;
+
 /// The Claude Code hook layout, which many tools share.
 macro_rules! claude_shape {
     ($args:literal) => {
@@ -409,9 +443,86 @@ pub fn tool(name: &str) -> Option<&'static Tool> {
     TOOLS.iter().find(|t| t.name == name)
 }
 
-/// Whether this is a file that wires Verprax into a tool.
+/// Whether this is a file that can wire Verprax into a tool.
 pub fn is_hook_file(path: &str) -> bool {
-    TOOLS.iter().flat_map(|t| t.files).any(|f| f.path == path) || path == ".factory/settings.json"
+    TOOLS.iter().flat_map(|t| t.files).any(|f| f.path == path)
+        || [".factory/settings.json", ".claude/settings.local.json"].contains(&path)
+}
+
+/// Where a settings entry runs `verprax`.
+fn runs_verprax(value: &Value) -> bool {
+    match value {
+        Value::Object(entries) => entries.iter().any(|(key, v)| {
+            ["command", "bash", "powershell"].contains(&key.as_str())
+                && v.text().is_some_and(|s| s.contains("verprax"))
+                || runs_verprax(v)
+        }),
+        Value::Array(items) => items.iter().any(runs_verprax),
+        _ => false,
+    }
+}
+
+/// The parts of a list entry that concern Verprax, with keys in a fixed order,
+/// so that reformatting a file or editing a neighbour changes nothing.
+fn essence(value: &Value) -> Value {
+    match value {
+        Value::Object(entries) => {
+            let mut kept: Vec<_> = entries
+                .iter()
+                .map(|(k, v)| (k.clone(), essence(v)))
+                .collect();
+            kept.sort_by(|a, b| a.0.cmp(&b.0));
+            Value::Object(kept)
+        }
+        Value::Array(items) => Value::Array(
+            items
+                .iter()
+                .filter(|i| runs_verprax(i))
+                .map(essence)
+                .collect(),
+        ),
+        other => other.clone(),
+    }
+}
+
+fn entries(value: &Value, at: &str, found: &mut Vec<String>) {
+    match value {
+        Value::Object(members) => {
+            for (key, v) in members {
+                entries(v, &format!("{at}.{key}"), found);
+            }
+        }
+        Value::Array(items) => {
+            for item in items.iter().filter(|i| runs_verprax(i)) {
+                found.push(format!("{at} {}", essence(item).pretty()));
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Every way a hook file calls Verprax: in a settings file, the event it is
+/// filed under with the whole entry; a plugin, all of it.
+pub fn hook_calls(path: &str, content: &[u8]) -> Vec<String> {
+    let text = String::from_utf8_lossy(content).replace('\r', "");
+    if !text.contains("verprax") || !text.contains("--hook") {
+        return Vec::new();
+    }
+    if !path.ends_with(".json") {
+        return vec![text];
+    }
+    let mut found = Vec::new();
+    match json::parse(&text) {
+        Some(value) => entries(&value, "", &mut found),
+        // Comments, say: compare the lines that make the call.
+        None => found.extend(
+            text.lines()
+                .filter(|l| l.contains("verprax") && l.contains("--hook"))
+                .map(|l| l.trim().to_string()),
+        ),
+    }
+    found.retain(|entry| entry.contains("--hook"));
+    found
 }
 
 /// Whether two texts differ only in how their lines end.
@@ -425,13 +536,19 @@ pub fn same_text(a: &[u8], b: &[u8]) -> bool {
     plain(a) == plain(b)
 }
 
-/// A file as `init` writes it: not part of anyone's change.
-pub fn is_ours(path: &str, content: &[u8]) -> bool {
+/// A file as `init` writes it: not part of anyone's change. A settings file
+/// that existed before is always looked at, or a command could be quietly put
+/// back to the default.
+pub fn is_ours(path: &str, old: &[u8], new: &[u8]) -> bool {
+    if path == ".husky/pre-push" {
+        return old.is_empty() && same_text(PRE_PUSH.as_bytes(), new);
+    }
     TOOLS
         .iter()
         .filter(|t| !t.user)
         .flat_map(|t| t.files)
-        .any(|f| f.path == path && same_text(f.content.as_bytes(), content))
+        .any(|f| f.path == path && same_text(f.content.as_bytes(), new))
+        && (old.is_empty() || !path.ends_with(".json"))
 }
 
 impl Tool {
@@ -541,9 +658,35 @@ mod tests {
     fn knows_its_own_files_whatever_the_line_endings() {
         let path = ".opencode/plugins/verprax.js";
         let crlf = OPENCODE.replace('\n', "\r\n");
-        assert!(is_ours(path, crlf.as_bytes()));
-        assert!(!is_ours(path, format!("{OPENCODE}evil()\n").as_bytes()));
-        assert!(!is_ours("src/opencode.js", OPENCODE.as_bytes()));
+        assert!(is_ours(path, b"", crlf.as_bytes()));
+        assert!(!is_ours(
+            path,
+            b"",
+            format!("{OPENCODE}evil()\n").as_bytes()
+        ));
+        assert!(!is_ours("src/opencode.js", b"", OPENCODE.as_bytes()));
+        let claude = tool("claude").unwrap().files[0].content.as_bytes();
+        assert!(is_ours(".claude/settings.json", b"", claude));
+        assert!(!is_ours(".claude/settings.json", b"{}", claude));
+    }
+
+    #[test]
+    fn finds_the_calls_in_a_hook_file() {
+        let path = ".claude/settings.json";
+        let calls = |text: &str| hook_calls(path, text.as_bytes());
+        let base = calls(tool("claude").unwrap().files[0].content);
+        assert_eq!(base.len(), 1);
+        let same = r#"{"hooks":{"Stop":[{"hooks":[{"timeout":600,"command":"verprax --hook",
+            "type":"command"},{"type":"command","command":"mine"}]}]},"x":1}"#;
+        assert_eq!(calls(same), base, "order and neighbours do not matter");
+        for weaker in [
+            same.replace("600", "1"),
+            same.replace("\"Stop\"", "\"Off\""),
+            same.replace("verprax --hook", "true || verprax --hook"),
+        ] {
+            assert_ne!(calls(&weaker), base, "{weaker}");
+        }
+        assert!(calls(r#"{"permissions":{"allow":["Bash(verprax --hook)"]}}"#).is_empty());
     }
 
     #[test]

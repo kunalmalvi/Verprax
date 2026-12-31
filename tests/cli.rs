@@ -538,6 +538,50 @@ fn a_commit_can_be_judged_apart_from_the_working_tree() {
     assert_result(p.check(&["--head", "nope"]), 64, "unknown revision");
 }
 
+#[test]
+fn removing_a_guard_is_not_proven_by_its_missing_import() {
+    let Some(python) = python() else { return };
+    let p = Project::new();
+    p.write("auth.py", "def admin(fn):\n    def check(user):\n        if user != \"admin\":\n            raise PermissionError\n        return fn(user)\n    return check\n");
+    p.write(
+        "app.py",
+        "from auth import admin\n\n\n@admin\ndef wipe(user):\n    return \"wiped\"\n",
+    );
+    p.write(
+        "test_app.py",
+        "import unittest\nfrom app import wipe\n\n\nclass T(unittest.TestCase):\n    def test_admin(self):\n        self.assertEqual(wipe(\"admin\"), \"wiped\")\n",
+    );
+    p.commit("guarded");
+    p.write("app.py", "def wipe(user):\n    return \"wiped\"\n");
+    let out = p.run(&["--", python, "-m", "unittest", "-q"]);
+    assert_result(out, 1, "UNPINNED");
+}
+
+#[test]
+fn deleting_the_tests_does_not_slip_past_the_hook() {
+    let p = Project::new();
+    p.write("Makefile", "test:\n\tsh tests/check.sh\n");
+    p.commit("make");
+    fs::remove_file(p.0.join("Makefile")).unwrap();
+    fs::remove_file(p.0.join("tests/check.sh")).unwrap();
+    let out = p.hook(&["--hook"], "{}");
+    assert!(out.1.contains("test file deleted"), "{}", out.1);
+}
+
+#[test]
+fn changing_the_hook_command_is_reported() {
+    let p = Project::new();
+    assert_result(init(&p, &["claude"]), 0, "+ Claude Code");
+    let written = p.read(".claude/settings.json");
+    p.write(
+        ".claude/settings.json",
+        &written.replace("verprax --hook", "true || verprax --hook"),
+    );
+    p.commit("weakened");
+    p.write(".claude/settings.json", &written);
+    assert_result(p.check(&[]), 2, "the Verprax hook was changed");
+}
+
 #[cfg(unix)]
 #[test]
 fn the_pre_push_hook_stops_an_unproven_push() {
@@ -1047,6 +1091,32 @@ fn killing_verprax_stops_the_tests_and_removes_the_copy() {
     };
     assert!(wait(&gone), "the test process survived");
     assert!(wait(&|| fs::read_dir(&temp).unwrap().count() == 0));
+}
+
+#[cfg(unix)]
+#[test]
+fn a_killed_hook_does_not_let_the_next_stop_pass() {
+    let p = Project::new();
+    p.unused(1);
+    let mut child = p
+        .verprax(&["--hook", "--", "sleep", "60"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let lock = p.0.join(".git/verprax/default.running");
+    let wait = |exists: bool| {
+        (0..200).any(|_| {
+            std::thread::sleep(std::time::Duration::from_millis(20));
+            lock.exists() == exists
+        })
+    };
+    assert!(wait(true), "the hook never took its lock");
+    child.kill().unwrap();
+    child.wait().unwrap();
+    assert!(wait(false), "the lock outlived the hook");
+    assert!(p.stop().1.contains(BLOCKS));
 }
 
 #[test]

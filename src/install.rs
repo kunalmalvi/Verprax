@@ -4,38 +4,11 @@
 
 use crate::detect;
 use crate::git::Repo;
-use crate::harness::{self, TOOLS, Tool};
+use crate::harness::{self, PRE_PUSH, TOOLS, Tool};
 use crate::json::{self, Value};
 use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
-
-const PRE_PUSH: &str = r#"#!/bin/sh
-# verprax: nothing leaves this machine unproven. Written by `verprax init git`.
-# Skip it once with `git push --no-verify`.
-if ! command -v verprax >/dev/null 2>&1; then
-  echo "verprax is not installed, so this push was not checked" >&2
-  exit 0
-fi
-result=0
-while read -r local_ref local_sha remote_ref remote_sha; do
-  case "$local_ref" in refs/tags/*) continue ;; esac
-  case "$local_sha" in *[!0]*) ;; *) continue ;; esac
-  base=
-  case "$remote_sha" in
-    *[!0]*) git cat-file -e "$remote_sha^{commit}" 2>/dev/null && base="--base $remote_sha" ;;
-  esac
-  status=0
-  # shellcheck disable=SC2086
-  verprax --head "$local_sha" $base </dev/null || status=$?
-  case $status in
-    0) ;;
-    4 | 64) echo "verprax could not judge this push; letting it through" >&2 ;;
-    *) result=$status ;;
-  esac
-done
-exit $result
-"#;
 
 const WORKFLOW: &str = concat!(
     r#"# Written by `verprax init ci`. Put the steps your tests need before Verprax.
@@ -191,6 +164,15 @@ fn stays_inside(base: &Path, file: &Path) -> bool {
     let Ok(base) = fs::canonicalize(base) else {
         return false;
     };
+    if !file.starts_with(&base) && !file.parent().is_some_and(|p| p.exists()) {
+        // Nothing to follow yet; only a path under `base` can be trusted.
+        if !file
+            .ancestors()
+            .any(|a| fs::canonicalize(a).is_ok_and(|a| a == base))
+        {
+            return false;
+        }
+    }
     for existing in file.ancestors() {
         if existing.symlink_metadata().is_ok() {
             // A link that leads nowhere cannot be followed, so it is refused.
@@ -274,7 +256,7 @@ fn put(base: &Path, file: &Path, content: &'static str) -> Result<Done, String> 
         write(file, content)?;
         return Ok(Done::Wrote);
     }
-    if existing.contains("verprax") && existing.contains("--hook") {
+    if !harness::hook_calls(&file.to_string_lossy(), existing.as_bytes()).is_empty() {
         return Ok(Done::Already);
     }
     if !name.ends_with(".json") {
@@ -319,7 +301,7 @@ fn executable(file: &Path) -> Result<(), String> {
 }
 
 fn pre_push(place: &mut Place, repo: &Repo) -> Result<(), String> {
-    let mut hooks = repo.hooks_dir()?;
+    let (mut hooks, shared) = (repo.hooks_dir()?, repo.common_dir()?);
     // Husky rewrites its own folder; people's hooks live one level up.
     if hooks.ends_with(".husky/_") {
         hooks.pop();
@@ -330,17 +312,25 @@ fn pre_push(place: &mut Place, repo: &Repo) -> Result<(), String> {
         .unwrap_or(&file)
         .display()
         .to_string();
-    let done = match read(&file)? {
-        None => {
-            write(&file, PRE_PUSH)?;
-            executable(&file)?;
-            Done::Wrote
+    let by_hand = "verprax --head HEAD || exit 1   # before the other checks\n";
+    let runs = |text: &str| {
+        text.lines()
+            .any(|l| !l.trim_start().starts_with('#') && l.contains("verprax --"))
+    };
+    // A hooks folder set for every repository is not this project's to change.
+    let ours = stays_inside(&place.root, &file) || stays_inside(&shared, &file);
+    let done = if !ours {
+        Done::Left("is shared beyond this repository", by_hand)
+    } else {
+        match read(&file)? {
+            None => {
+                write(&file, PRE_PUSH)?;
+                executable(&file)?;
+                Done::Wrote
+            }
+            Some(text) if runs(&text) => Done::Already,
+            Some(_) => Done::Left("exists", by_hand),
         }
-        Some(text) if text.contains("verprax") => Done::Already,
-        Some(_) => Done::Left(
-            "exists",
-            "verprax --head HEAD || exit 1   # before the other checks\n",
-        ),
     };
     place.report(
         "git pre-push",

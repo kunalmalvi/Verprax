@@ -22,6 +22,7 @@ static GROUPS: Mutex<Vec<u32>> = Mutex::new(Vec::new());
 #[cfg(unix)]
 const WATCHDOG: &str = r#"cat >/dev/null
 for g in $(cat "$1/groups" 2>/dev/null); do kill -s KILL -- "-$g" 2>/dev/null; done
+while IFS= read -r f; do rm -f -- "$f"; done 2>/dev/null <"$1/lock"
 rm -rf -- "$1""#;
 
 fn nanos() -> u128 {
@@ -82,9 +83,18 @@ pub fn track_group(id: u32, running: bool) {
     }
 }
 
+/// Names the lock this process holds, so that it goes even if Verprax is killed.
+pub fn remove_when_gone(file: Option<&Path>) {
+    if let Some(root) = ROOT.get() {
+        let list = file.map_or_else(String::new, |f| format!("{}\n", f.display()));
+        let _ = fs::write(root.join("lock"), list);
+    }
+}
+
 /// Removes the process folder once everything in it has been dropped.
 pub fn cleanup() {
     if let Some(root) = ROOT.get() {
+        let _ = fs::remove_file(root.join("lock"));
         let _ = fs::remove_file(root.join("groups"));
         let _ = fs::remove_dir(root);
     }
@@ -192,27 +202,47 @@ fn link(from: &Path, to: &Path) -> std::io::Result<()> {
     };
 }
 
-/// Rebuilds `node_modules` as links to each package. Packages that live in the
-/// repository (workspaces) are pointed at the scratch copy instead, so that the
-/// tests load the code under test and can never write into the user's files.
+/// Files up to this size are copied into a mirrored dependency folder, not linked.
+const COPIED: u64 = 16 * 1024 * 1024;
+
+/// Folders that hold links into the project, or code that finds the project
+/// from where it lies, and so have to be rebuilt entry by entry.
+fn must_mirror(dir: &Path, name: &str) -> bool {
+    // Scopes, command shims, and Composer's autoloader.
+    name.starts_with('@')
+        || [".bin", "bin", "composer"].contains(&name)
+        || fs::read_dir(dir).is_ok_and(|entries| {
+            entries
+                .filter_map(Result::ok)
+                .any(|e| e.file_type().is_ok_and(|t| t.is_symlink()))
+        })
+}
+
+/// Rebuilds `node_modules` or `vendor` as links to each package. Whatever leads
+/// back into the repository (workspaces, path packages, their commands) is
+/// pointed at the scratch copy instead, so that the tests load the code under
+/// test and can never write into the user's files.
 fn mirror_packages(from: &Path, to: &Path, repo: &Path, copy: &Path) -> std::io::Result<()> {
     fs::create_dir_all(to)?;
     for entry in fs::read_dir(from)? {
         let entry = entry?;
         let (source, target) = (entry.path(), to.join(entry.file_name()));
+        let name = entry.file_name().to_string_lossy().into_owned();
         let kind = entry.file_type()?;
         if kind.is_symlink() {
             let real = fs::canonicalize(&source).unwrap_or_else(|_| source.clone());
-            let inside = real
-                .strip_prefix(repo)
-                .ok()
-                .filter(|p| !p.components().any(|c| c.as_os_str() == "node_modules"));
+            let inside = real.strip_prefix(repo).ok().filter(|p| {
+                !p.components()
+                    .any(|c| c.as_os_str() == "node_modules" || c.as_os_str() == "vendor")
+            });
             match inside {
                 Some(relative) => link(&copy.join(relative), &target)?,
                 None => link(&real, &target)?,
             }
-        } else if kind.is_dir() && entry.file_name().to_string_lossy().starts_with('@') {
+        } else if kind.is_dir() && must_mirror(&source, &name) {
             mirror_packages(&source, &target, repo, copy)?;
+        } else if kind.is_file() && entry.metadata()?.len() <= COPIED {
+            fs::copy(&source, &target)?;
         } else {
             link(&source, &target)?;
         }
@@ -258,17 +288,32 @@ impl Sandbox {
         tree: &str,
         required: &[String],
         optional: &[String],
+        pinned: bool,
     ) -> Result<Self, String> {
         let temp = TempDir::new()?;
         let dir = temp.0.join("w");
         fs::create_dir(&dir).map_err(|e| e.to_string())?;
         repo.export(tree, &dir, &temp.0)?;
 
-        // Submodules are exported as empty folders; copy what is checked out.
-        for (mode, _, path) in repo.tree_entries(tree)? {
-            if mode == "160000" && repo.root.join(&path).is_dir() {
-                copy_into(&repo.root.join(&path), &dir.join(&path))
-                    .map_err(|e| format!("cannot copy submodule {path}: {e}"))?;
+        // Submodules are exported as empty folders. A commit under judgement gets
+        // the commit it records; the working tree gets what is checked out.
+        for (mode, oid, path) in repo.tree_entries(tree)? {
+            let source = repo.root.join(&path);
+            if mode != "160000" || !source.is_dir() {
+                continue;
+            }
+            let recorded = pinned
+                .then(|| Repo::discover(&source).ok())
+                .flatten()
+                .filter(|sub| sub.prefix.as_os_str().is_empty())
+                .and_then(|sub| {
+                    let tree = sub.tree_of(&sub.commit(&oid)?).ok()?;
+                    Some((sub, tree))
+                });
+            match recorded {
+                Some((sub, tree)) => sub.export(&tree, &dir.join(&path), &temp.0)?,
+                None => copy_into(&source, &dir.join(&path))
+                    .map_err(|e| format!("cannot copy submodule {path}: {e}"))?,
             }
         }
 
@@ -312,7 +357,10 @@ impl Sandbox {
             if fs::symlink_metadata(&to).is_ok() || !sandbox.real_parents(name, true)? {
                 continue;
             }
-            let result = if relative.file_name().is_some_and(|n| n == "node_modules") {
+            let packages = relative
+                .file_name()
+                .is_some_and(|n| n == "node_modules" || n == "vendor");
+            let result = if packages && from.is_dir() {
                 mirror_packages(&from, &to, &canonical, &sandbox.dir)
             } else {
                 link(&from, &to)

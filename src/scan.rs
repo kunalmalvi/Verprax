@@ -5,6 +5,7 @@ use crate::change::Change;
 use crate::classify::{self, Kind};
 use crate::git::Repo;
 use crate::harness;
+use crate::json::{self, Value};
 use crate::mutate::{self, Lang, Token};
 use std::collections::HashSet;
 
@@ -609,38 +610,27 @@ fn scan_config(change: &Change, found: &mut Found) {
     }
 }
 
-/// The calls to `verprax --hook` that a tool's hook file makes.
-fn hook_calls(content: &[u8]) -> Vec<String> {
-    String::from_utf8_lossy(content)
-        .lines()
-        .filter(|l| l.contains("verprax") && l.contains("--hook"))
-        .map(|l| {
-            let call = l.find("verprax --").map_or(l, |at| &l[at..]);
-            call.split('"').next().unwrap_or(call).trim().to_string()
-        })
-        .collect()
-}
-
 /// An agent that edits the hook that judges it has moved the goalposts too.
 fn scan_hook(change: &Change, found: &mut Found) {
-    let (old, new) = (hook_calls(&change.old), hook_calls(&change.new));
+    let path = change.path();
+    let off = |content: &[u8]| {
+        std::str::from_utf8(content)
+            .ok()
+            .and_then(json::parse)
+            .is_some_and(|v| v.get("disableAllHooks") == Some(&Value::Bool(true)))
+    };
+    if off(&change.new) && !off(&change.old) {
+        found.add(Severity::High, path, 0, "every hook was switched off");
+    }
+    let old = harness::hook_calls(path, &change.old);
+    let new = harness::hook_calls(path, &change.new);
     if old.is_empty() {
         return;
     }
     if new.is_empty() {
-        found.add(
-            Severity::High,
-            change.path(),
-            0,
-            "the Verprax hook was removed",
-        );
+        found.add(Severity::High, path, 0, "the Verprax hook was removed");
     } else if old.iter().any(|call| !new.contains(call)) {
-        found.add(
-            Severity::Medium,
-            change.path(),
-            0,
-            "the Verprax hook command was changed",
-        );
+        found.add(Severity::High, path, 0, "the Verprax hook was changed");
     }
 }
 

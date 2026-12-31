@@ -248,7 +248,7 @@ pub fn load(repo: &Repo, base: &str, head: &str, test_globs: &[String]) -> Resul
             repo.blob(&entry.new_oid)?
         };
         // Verprax's own hook files, as `init` wrote them, are not the change.
-        if harness::is_ours(&entry.path, &new) {
+        if harness::is_ours(&entry.path, &old, &new) {
             continue;
         }
         // Verprax's own report from an earlier run is not part of the change.
