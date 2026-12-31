@@ -2,6 +2,7 @@
 
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::OnceLock;
 
 /// Variables that redirect git at another repository. Git sets them inside hooks,
 /// so every git call and every test run must start without them. Otherwise a
@@ -22,14 +23,24 @@ pub fn command(dir: &Path) -> Command {
     for var in GIT_ENV {
         c.env_remove(var);
     }
+    // An absolute path that cannot hold hooks. A relative one would be looked up
+    // inside the repository, turning committed files into hooks.
+    let no_hooks = if cfg!(windows) {
+        "core.hooksPath=NUL"
+    } else {
+        "core.hooksPath=/dev/null"
+    };
     c.arg("-C").arg(dir).args([
         "-c",
         "core.quotePath=false",
         "-c",
         "core.fsmonitor=false",
         "-c",
-        "core.hooksPath=.verprax-no-hooks",
+        no_hooks,
     ]);
+    // Partial clones must not reach for the network.
+    c.env("GIT_NO_LAZY_FETCH", "1")
+        .env("GIT_TERMINAL_PROMPT", "0");
     c.stdin(Stdio::null());
     c
 }
@@ -84,6 +95,8 @@ pub struct Repo {
     pub root: PathBuf,
     /// Where verprax was started, relative to the root. Commands run there too.
     pub prefix: PathBuf,
+    /// Objects of the snapshot, kept out of the user's repository.
+    scratch_objects: OnceLock<PathBuf>,
 }
 
 impl Repo {
@@ -96,18 +109,45 @@ impl Repo {
         Ok(Self {
             root: PathBuf::from(root),
             prefix: PathBuf::from(text(c)?),
+            scratch_objects: OnceLock::new(),
         })
     }
 
     fn git(&self, args: &[&str]) -> Command {
         let mut c = command(&self.root);
         c.args(args);
+        if let Some(objects) = self.scratch_objects.get() {
+            c.env("GIT_ALTERNATE_OBJECT_DIRECTORIES", objects);
+        }
         c
     }
 
     /// A file inside the repository's git directory.
     pub fn git_path(&self, name: &str) -> Result<PathBuf, String> {
         let relative = text(self.git(&["rev-parse", "--git-path", name]))?;
+        Ok(self.root.join(relative))
+    }
+
+    /// Where the person's git hooks are, as their own settings say. Every other
+    /// git call here switches hooks off, so this one is made without that.
+    pub fn hooks_dir(&self) -> Result<PathBuf, String> {
+        let mut c = Command::new("git");
+        for var in GIT_ENV {
+            c.env_remove(var);
+        }
+        c.arg("-C").arg(&self.root).args([
+            "-c",
+            "core.fsmonitor=false",
+            "rev-parse",
+            "--git-path",
+            "hooks",
+        ]);
+        Ok(self.root.join(text(c)?))
+    }
+
+    /// The git directory that all worktrees of this repository share.
+    pub fn common_dir(&self) -> Result<PathBuf, String> {
+        let relative = text(self.git(&["rev-parse", "--git-common-dir"]))?;
         Ok(self.root.join(relative))
     }
 
@@ -138,19 +178,43 @@ impl Repo {
     }
 
     /// Writes the working tree (tracked and untracked, minus ignored files) as a
-    /// tree object through a private index. The user's index is left untouched.
+    /// tree. The index is private and new objects go to `scratch`, so the user's
+    /// repository is left exactly as it was.
     pub fn snapshot(&self, scratch: &Path) -> Result<String, String> {
         let index = scratch.join("snapshot-index");
         let real = self.git_path("index")?;
         if real.exists() {
             copy_index(&real, &index).map_err(|e| format!("cannot copy git index: {e}"))?;
         }
-        let mut add = self.git(&["add", "-A"]);
-        add.env("GIT_INDEX_FILE", &index);
-        output(add)?;
-        let mut write = self.git(&["write-tree"]);
-        write.env("GIT_INDEX_FILE", &index);
-        text(write)
+        let objects = scratch.join("objects");
+        std::fs::create_dir_all(&objects).map_err(|e| e.to_string())?;
+        let shared = self.git_path("objects")?;
+        let private = |args: &[&str]| {
+            let mut c = command(&self.root);
+            c.args(args)
+                .env("GIT_INDEX_FILE", &index)
+                .env("GIT_OBJECT_DIRECTORY", &objects)
+                .env("GIT_ALTERNATE_OBJECT_DIRECTORIES", &shared);
+            c
+        };
+        if let Err(problem) = output(private(&["add", "-A"])) {
+            // A nested repository without a commit cannot be added; leave it out.
+            let empty: Vec<String> = problem
+                .lines()
+                .filter(|l| l.contains("does not have a commit checked out"))
+                .filter_map(|l| l.split('\'').nth(1))
+                .map(|p| format!(":(exclude){}", p.trim_end_matches('/')))
+                .collect();
+            if empty.is_empty() {
+                return Err(problem);
+            }
+            let mut args = vec!["add", "-A", "--", "."];
+            args.extend(empty.iter().map(String::as_str));
+            output(private(&args))?;
+        }
+        let tree = text(private(&["write-tree"]))?;
+        let _ = self.scratch_objects.set(objects);
+        Ok(tree)
     }
 
     /// Checks a tree out into `dest` without touching the repository's own files.
@@ -159,6 +223,26 @@ impl Repo {
         let mut read = self.git(&["-c", "core.autocrlf=false", "read-tree", tree]);
         read.env("GIT_INDEX_FILE", &index);
         output(read)?;
+
+        // Keep a sparse checkout sparse.
+        let listed = output(self.git(&["ls-files", "-t", "-z"])).unwrap_or_default();
+        let skipped: Vec<u8> = listed
+            .split(|b| *b == 0)
+            .filter_map(|r| r.strip_prefix(b"S "))
+            .flat_map(|p| p.iter().copied().chain([0]))
+            .collect();
+        if !skipped.is_empty() {
+            let mut mark = self.git(&["update-index", "--skip-worktree", "-z", "--stdin"]);
+            mark.env("GIT_INDEX_FILE", &index)
+                .stdin(Stdio::piped())
+                .stdout(Stdio::null());
+            let mut child = mark.spawn().map_err(|e| e.to_string())?;
+            if let Some(mut input) = child.stdin.take() {
+                std::io::Write::write_all(&mut input, &skipped).map_err(|e| e.to_string())?;
+            }
+            child.wait().map_err(|e| e.to_string())?;
+        }
+
         let dest = dest.to_string_lossy().replace('\\', "/");
         let prefix = format!("--prefix={dest}/");
         let mut checkout = self.git(&[
@@ -172,6 +256,13 @@ impl Repo {
         checkout.env("GIT_INDEX_FILE", &index);
         output(checkout)?;
         Ok(())
+    }
+
+    /// Size of a blob in bytes.
+    pub fn blob_size(&self, oid: &str) -> Result<u64, String> {
+        text(self.git(&["cat-file", "-s", oid]))?
+            .parse()
+            .map_err(|_| format!("cannot size {oid}"))
     }
 
     pub fn changed(&self, base: &str, head: &str) -> Result<Vec<Entry>, String> {

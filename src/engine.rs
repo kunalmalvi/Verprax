@@ -21,6 +21,10 @@ use std::time::{Duration, Instant};
 pub struct Options {
     pub dir: PathBuf,
     pub base: Option<String>,
+    /// Judge this commit instead of the working tree.
+    pub head: Option<String>,
+    /// Where an agent session started (a commit, or `empty`), from `--mark`.
+    pub since: Option<String>,
     pub command: Vec<String>,
     pub build: Option<String>,
     pub setup: Option<String>,
@@ -53,6 +57,8 @@ enum Run {
     Pass,
     Fail,
     BuildFail,
+    /// Stopped by the time budget: says nothing either way.
+    Cut,
 }
 
 /// What happened when the old tests met the new code.
@@ -61,6 +67,8 @@ struct Goalposts {
     flaky: bool,
     nothing_ran: bool,
     passed_before: bool,
+    /// Test settings that had to be restored for the old tests to fail again.
+    weakened: Vec<String>,
     output: String,
 }
 
@@ -85,7 +93,11 @@ struct Lab<'a> {
     /// The relevant tests only, run first when the runner allows it.
     first: Option<Vec<String>>,
     build: Option<Vec<String>>,
+    /// Compiles the tests without running them, for compiled languages: a test
+    /// that stops compiling is not a test that noticed a behaviour.
+    test_build: Option<Vec<String>>,
     timeout: Duration,
+    deadline: Option<Instant>,
     runs: AtomicUsize,
     /// Probes share the machine; a confirmation gets it to itself.
     gate: RwLock<()>,
@@ -124,15 +136,32 @@ impl Lab<'_> {
         Ok(true)
     }
 
+    /// Runs a command within both its own timeout and the time budget.
+    fn bounded(&self, sandbox: &Sandbox, argv: &[String]) -> Result<Outcome, String> {
+        let left = self
+            .deadline
+            .map(|d| d.saturating_duration_since(Instant::now()));
+        if left.is_some_and(|l| l.is_zero()) {
+            return Ok(Outcome::cut());
+        }
+        let limit = left.map_or(self.timeout, |l| l.min(self.timeout));
+        let mut outcome = runner::run(argv, sandbox, limit)?;
+        outcome.cut = outcome.timed_out && limit < self.timeout;
+        Ok(outcome)
+    }
+
     fn execute(&self, sandbox: &Sandbox, argv: &[String]) -> Result<Outcome, String> {
         self.runs.fetch_add(1, Ordering::Relaxed);
-        runner::run(argv, sandbox, self.timeout)
+        self.bounded(sandbox, argv)
     }
 
     /// Builds (when we know how) and tests the current content of the sandbox.
     fn test(&self, sandbox: &Sandbox, command: &[String]) -> Result<(Run, Outcome), String> {
         if let Some(build) = &self.build {
-            let built = runner::run(build, sandbox, self.timeout)?;
+            let built = self.bounded(sandbox, build)?;
+            if built.cut {
+                return Ok((Run::Cut, built));
+            }
             if !built.passed && !built.timed_out {
                 return Ok((Run::BuildFail, built));
             }
@@ -143,7 +172,24 @@ impl Lab<'_> {
             Err(e) if command[0].contains('/') => Outcome::failed(e),
             other => other?,
         };
-        let run = if outcome.passed { Run::Pass } else { Run::Fail };
+        let mut run = if outcome.cut {
+            Run::Cut
+        } else if outcome.passed {
+            Run::Pass
+        } else {
+            Run::Fail
+        };
+        if run == Run::Fail
+            && !outcome.timed_out
+            && let Some(compile) = &self.test_build
+        {
+            let compiled = self.bounded(sandbox, compile)?;
+            if compiled.cut {
+                run = Run::Cut;
+            } else if !compiled.passed {
+                run = Run::BuildFail;
+            }
+        }
         Ok((run, outcome))
     }
 
@@ -177,9 +223,12 @@ impl Lab<'_> {
 
     /// Repeats a failure with nothing else running, so that neither a flaky test
     /// nor a clash between parallel runs can pass for proof.
-    fn fails_again(&self, sandbox: &Sandbox, v: &Variant) -> Result<bool, String> {
+    fn fails_again(&self, sandbox: &Sandbox, v: &Variant) -> Result<Option<bool>, String> {
         let _alone = self.gate.write().map_err(|_| "a worker panicked")?;
-        Ok(self.quickest(sandbox, v)?.0 != Run::Pass)
+        Ok(match self.quickest(sandbox, v)?.0 {
+            Run::Cut => None,
+            run => Some(run != Run::Pass),
+        })
     }
 }
 
@@ -214,33 +263,38 @@ fn parallel<T: Sync, R: Send>(
     done.into_iter().map(|(_, r)| r).collect()
 }
 
-/// Picks what to compare against: uncommitted work, else the branch's own commits.
-fn resolve_base(
-    repo: &Repo,
-    explicit: Option<&str>,
-    head: &str,
-    last_commit: bool,
-) -> Result<(String, String), String> {
-    if let Some(rev) = explicit {
-        let mut commit = repo
+/// Picks what to compare against: everything since this branch left the main
+/// one, committed or not; on the main branch, the uncommitted work.
+fn resolve_base(repo: &Repo, options: &Options, head: &str) -> Result<(String, String), String> {
+    let current = repo.commit(options.head.as_deref().unwrap_or("HEAD"));
+    // Like a pull request: compare with where this branch left `commit`.
+    let forked = |commit: String| {
+        current
+            .as_ref()
+            .and_then(|c| repo.merge_base(&commit, c))
+            .unwrap_or(commit)
+    };
+    if let Some(rev) = &options.base {
+        let commit = repo
             .commit(rev)
             .ok_or_else(|| format!("unknown revision: {rev}"))?;
-        // Like a pull request: compare with where this branch left `rev`.
-        if let Some(fork) = repo
-            .commit("HEAD")
-            .and_then(|current| repo.merge_base(&commit, &current))
-        {
-            commit = fork;
-        }
-        return Ok((repo.tree_of(&commit)?, rev.to_string()));
+        return Ok((repo.tree_of(&forked(commit))?, rev.clone()));
     }
-    let Some(current) = repo.commit("HEAD") else {
+    if let Some(mark) = &options.since {
+        if mark == "empty" {
+            return Ok((repo.empty_tree()?, "the start of this session".into()));
+        }
+        // A mark that history no longer has is ignored.
+        if let Some(commit) = repo.commit(mark) {
+            return Ok((
+                repo.tree_of(&forked(commit))?,
+                "the start of this session".into(),
+            ));
+        }
+    }
+    let Some(current) = current.clone() else {
         return Ok((repo.empty_tree()?, "empty tree".to_string()));
     };
-    let current_tree = repo.tree_of(&current)?;
-    if current_tree != head {
-        return Ok((current_tree, "HEAD".to_string()));
-    }
     for name in [
         "origin/HEAD",
         "origin/main",
@@ -253,10 +307,21 @@ fn resolve_base(
             .and_then(|c| repo.merge_base(&c, &current))
             && base != current
         {
-            return Ok((repo.tree_of(&base)?, format!("merge-base with {name}")));
+            return Ok((repo.tree_of(&base)?, format!("where this left {name}")));
         }
     }
-    match repo.commit("HEAD~1").filter(|_| last_commit) {
+    let current_tree = repo.tree_of(&current)?;
+    if current_tree != head {
+        return Ok((current_tree, "HEAD".to_string()));
+    }
+    // Asked about a commit with nothing to compare it with, judge all of it.
+    if options.head.is_some() && options.last_commit {
+        return Ok((repo.empty_tree()?, "empty tree".to_string()));
+    }
+    match repo
+        .commit(&format!("{current}~1"))
+        .filter(|_| options.last_commit)
+    {
         Some(previous) => Ok((repo.tree_of(&previous)?, "HEAD~1".to_string())),
         None => Ok((current_tree, "HEAD".to_string())),
     }
@@ -295,19 +360,72 @@ fn detect_build(command: &[String]) -> Option<Vec<String>> {
     }
 }
 
+/// The same test command, told to compile the tests and run none of them.
+fn detect_test_build(command: &[String]) -> Option<Vec<String>> {
+    let program = command.first()?.as_str();
+    let sub = command.get(1)?.as_str();
+    let mut out = command.to_vec();
+    match (program, sub) {
+        ("cargo", "test" | "t") => {
+            let at = out.iter().position(|a| a == "--").unwrap_or(out.len());
+            out.insert(at, "--no-run".into());
+        }
+        ("go", "test") if !out.iter().any(|a| a == "-args") => out.push("-run=^$".into()),
+        _ => return None,
+    }
+    Some(out)
+}
+
+/// Settings files that choose which tests run. Restoring them shows whether the
+/// selection was narrowed to get a pass.
+const TEST_SETTINGS: &[&str] = &[
+    "package.json",
+    "pyproject.toml",
+    "setup.cfg",
+    "tox.ini",
+    "Makefile",
+    "composer.json",
+];
+
+fn test_settings(changes: &[Change]) -> Vec<usize> {
+    changes
+        .iter()
+        .enumerate()
+        .filter(|(_, c)| {
+            let name = c.path().rsplit('/').next().unwrap_or_default();
+            !c.entry.added() && c.kinds == [Kind::Config]
+                || c.kinds.iter().all(|k| *k == Kind::Config)
+                    && !c.entry.added()
+                    && TEST_SETTINGS.contains(&name)
+        })
+        .filter(|(_, c)| TEST_SETTINGS.contains(&c.path().rsplit('/').next().unwrap_or_default()))
+        .map(|(i, _)| i)
+        .collect()
+}
+
 fn relative(repo: &Repo, argument: &str) -> Option<String> {
     let joined = repo.prefix.join(argument.trim_start_matches("./"));
     Some(joined.to_str()?.replace('\\', "/"))
 }
 
 /// The script that runs the tests, when the command names one inside the
-/// repository. It belongs to the tests, not to the code they check.
+/// repository (`./run.sh`, `node test.js`). It belongs to the tests.
 fn runner_script(repo: &Repo, command: &[String]) -> Option<String> {
     let program = command.first()?;
-    let script = if program.contains('/') {
+    let name = program.rsplit(['/', '\\']).next().unwrap_or(program);
+    let interpreter = name.starts_with("python")
+        || [
+            "sh", "bash", "zsh", "node", "ruby", "php", "perl", "bun", "deno",
+        ]
+        .contains(&name);
+    let script = if interpreter {
+        // `-m module` runs a tool, and what follows are its arguments.
+        if command.iter().any(|a| a == "-m" || a == "-c") {
+            return None;
+        }
+        command.iter().skip(1).find(|a| !a.starts_with('-'))?
+    } else if program.contains('/') {
         program
-    } else if ["sh", "bash", "zsh"].contains(&program.as_str()) {
-        command.get(1).filter(|a| !a.starts_with('-'))?
     } else {
         return None;
     };
@@ -393,8 +511,8 @@ fn source_units(changes: &[Change]) -> Vec<(usize, usize)> {
         .collect()
 }
 
-fn text_lines(bytes: &[u8], first: usize, count: usize) -> Vec<String> {
-    diff::lines(bytes)
+fn text_lines(lines: &[&[u8]], first: usize, count: usize) -> Vec<String> {
+    lines
         .iter()
         .skip(first)
         .take(count.min(200))
@@ -406,8 +524,263 @@ fn text_lines(bytes: &[u8], first: usize, count: usize) -> Vec<String> {
         .collect()
 }
 
+/// A changed file split and lexed once, however many blocks it has.
+struct View<'a> {
+    old: Vec<&'a [u8]>,
+    new: Vec<&'a [u8]>,
+    old_blank: Vec<bool>,
+    new_blank: Vec<bool>,
+}
+
+impl<'a> View<'a> {
+    fn of(change: &'a Change) -> Self {
+        let lang = mutate::lang_of(change.path());
+        Self {
+            old: diff::lines(&change.old),
+            new: diff::lines(&change.new),
+            old_blank: mutate::blank_lines(&change.old, lang),
+            new_blank: mutate::blank_lines(&change.new, lang),
+        }
+    }
+}
+
+fn starts_any(line: &str, words: &[&str]) -> bool {
+    words.iter().any(|w| line.starts_with(w))
+}
+
+const IMPORTS: &[&str] = &[
+    "import ",
+    "from ",
+    "use ",
+    "pub use ",
+    "require ",
+    "require_relative ",
+    "#include",
+    "package ",
+    "using ",
+    "export {",
+    "export * ",
+    "export type ",
+    "__all__",
+];
+
+/// Added lines that only declare: nothing a test could be expected to check.
+fn declares_only(lines: &[String]) -> bool {
+    let code: Vec<&str> = lines
+        .iter()
+        .map(String::as_str)
+        .filter(|l| {
+            let t = l.trim();
+            !t.is_empty() && !t.starts_with("//") && !t.starts_with('#')
+                || t.starts_with("#include")
+        })
+        .collect();
+    let Some(first) = code.first().map(|l| l.trim()) else {
+        return false;
+    };
+    let entry_point = first.starts_with("if __name__ ==")
+        && code.len() == 2
+        && code[1].starts_with([' ', '\t'])
+        && code[1].trim_end().ends_with(')');
+    let types = starts_any(
+        first,
+        &[
+            "interface ",
+            "export interface ",
+            "declare ",
+            "export declare ",
+        ],
+    ) && code
+        .iter()
+        .skip(1)
+        .all(|l| l.starts_with([' ', '\t']) || l.starts_with('}'));
+    entry_point || types || code.iter().all(|l| is_import(l))
+}
+
+/// An import, and not a statement that merely starts with the same word, such as
+/// `package = item` or `using (var x = open())`.
+fn is_import(line: &str) -> bool {
+    let line = line.trim();
+    if starts_any(line, &["export type ", "__all__"]) {
+        return true;
+    }
+    if !starts_any(line, IMPORTS) || line.contains(" = ") {
+        return false;
+    }
+    let rest = line.split_once(' ').map_or("", |(_, rest)| rest.trim());
+    match line.split(' ').next().unwrap_or_default() {
+        "package" => rest
+            .trim_end_matches(';')
+            .chars()
+            .all(|c| c.is_alphanumeric() || "._".contains(c)),
+        "from" => rest.contains(" import ") || rest.starts_with(['"', '\'']),
+        "require" | "require_relative" => rest.starts_with(['"', '\'', '_', '(']),
+        "using" => !rest.contains(['(', '=']),
+        _ => true,
+    }
+}
+
+/// A function signature without its type annotations.
+fn without_types(line: &str) -> String {
+    const PRIMITIVES: &[&str] = &[
+        "number",
+        "string",
+        "boolean",
+        "void",
+        "any",
+        "unknown",
+        "never",
+        "null",
+        "undefined",
+        "object",
+        "bigint",
+        "symbol",
+        "int",
+        "str",
+        "float",
+        "bool",
+        "bytes",
+        "dict",
+        "list",
+        "tuple",
+        "set",
+        "None",
+    ];
+    let mut out = String::new();
+    let mut rest = line;
+    while let Some(at) = [rest.find(':'), rest.find("->")]
+        .into_iter()
+        .flatten()
+        .min()
+    {
+        let marker = if rest[at..].starts_with("->") { 2 } else { 1 };
+        let after = rest[at + marker..].trim_start();
+        let name: String = after
+            .chars()
+            .take_while(|c| c.is_alphanumeric() || *c == '_' || *c == '.')
+            .collect();
+        // Inside `{...}` a colon belongs to a value, such as a default object.
+        let inside_value = |text: &str| text.matches('{').count() > text.matches('}').count();
+        let is_type = (name.starts_with(char::is_uppercase) || PRIMITIVES.contains(&name.as_str()))
+            && !["True", "False"].contains(&name.as_str())
+            && !inside_value(&line[..line.len() - rest.len() + at]);
+        if !is_type {
+            out.push_str(&rest[..at + marker]);
+            rest = &rest[at + marker..];
+            continue;
+        }
+        out.push_str(&rest[..at]);
+        // Skip the whole type, including `<..>`, `[..]` and unions.
+        let tail = &after[name.len()..];
+        let mut depth = 0;
+        let end = tail
+            .char_indices()
+            .find(|&(_, c)| {
+                depth += i32::from(c == '<' || c == '[') - i32::from(c == '>' || c == ']');
+                depth < 0 || depth == 0 && !"<>[]| ".contains(c) && !c.is_alphanumeric()
+            })
+            .map_or(tail.len(), |(i, _)| i);
+        rest = &tail[end..];
+    }
+    out.push_str(rest);
+    out.chars().filter(|c| !c.is_whitespace()).collect()
+}
+
+/// Only the types in function signatures changed, which no test can notice.
+fn only_annotations(path: &str, removed: &[String], added: &[String]) -> bool {
+    let ext = classify::extension(path);
+    if !matches!(ext.as_str(), "ts" | "tsx" | "mts" | "cts" | "py") {
+        return false;
+    }
+    let signature = |line: &str| {
+        let line = line.trim();
+        // A colon after `?` chooses between values; it names no type.
+        if line.replace("?:", "").replace("?.", "").contains('?') {
+            return false;
+        }
+        if ext == "py" {
+            starts_any(line, &["def ", "async def "])
+        } else {
+            line.contains("function ") || line.contains('(') && line.ends_with("=> {")
+        }
+    };
+    let code = |lines: &[String]| -> Vec<String> {
+        lines
+            .iter()
+            .filter(|l| !l.trim().is_empty() && !is_import(l) && !l.starts_with("interface"))
+            .cloned()
+            .collect()
+    };
+    let (removed, added) = (code(removed), code(added));
+    !removed.is_empty()
+        && removed.len() == added.len()
+        && removed.iter().zip(&added).all(|(a, b)| {
+            a == b || signature(a) && signature(b) && without_types(a) == without_types(b)
+        })
+}
+
+/// Removed lines that were a whole definition or imports: dead code leaving is
+/// not a change in behaviour that a test could miss.
+fn removes_only_definitions(lines: &[String]) -> bool {
+    let mut comment = false;
+    let code: Vec<&str> = lines
+        .iter()
+        .map(String::as_str)
+        .filter(|l| {
+            let t = l.trim();
+            // `*` continues a comment only inside one; elsewhere it writes
+            // through a pointer.
+            if comment || t.starts_with("/*") {
+                comment = !t.contains("*/");
+                return false;
+            }
+            let line_comment = t.starts_with("//") || t.starts_with('#') && !t.starts_with("#[");
+            !t.is_empty() && !line_comment
+        })
+        .collect();
+    if code.is_empty() {
+        return true;
+    }
+    // A decorator or attribute goes with what it decorates. Removed by itself,
+    // it takes behaviour with it.
+    let decoration = |l: &&&str| starts_any(l.trim_start(), &["@", "#["]);
+    let Some(first) = code.iter().find(|l| !decoration(l)) else {
+        return false;
+    };
+    let indent = |l: &str| l.len() - l.trim_start().len();
+    let definition = starts_any(
+        first.trim_start(),
+        &[
+            "def ",
+            "async def ",
+            "class ",
+            "fn ",
+            "pub fn ",
+            "pub(crate) fn ",
+            "async fn ",
+            "pub async fn ",
+            "function ",
+            "async function ",
+            "export function ",
+            "export async function ",
+            "export class ",
+            "func ",
+            "struct ",
+            "pub struct ",
+            "enum ",
+            "pub enum ",
+            "interface ",
+            "export interface ",
+        ],
+    ) || first.trim_end().ends_with("() {")
+        && !first.trim_start().starts_with("if");
+    // Everything removed belongs to that definition or starts another one.
+    let whole = definition && code.iter().all(|l| indent(l) >= indent(first));
+    whole || code.iter().all(|l| is_import(l))
+}
+
 /// Describes a unit and settles the cases that need no test run.
-fn describe(change: &Change, u: usize) -> Unit {
+fn describe(change: &Change, view: &View, u: usize) -> Unit {
     let mut unit = Unit {
         path: change.path().to_string(),
         label: "whole file".into(),
@@ -427,24 +800,29 @@ fn describe(change: &Change, u: usize) -> Unit {
     };
     unit.label = h.label();
     unit.start = h.new_start;
-    unit.added = text_lines(&change.new, h.new_index(), h.new_len);
-    unit.removed = text_lines(&change.old, h.old_index(), h.old_len);
-    let lang = mutate::lang_of(change.path());
-    let blank = |bytes: &[u8], first: usize, count: usize| {
-        count == 0 || mutate::only_comments(bytes, &mutate::tokenize(bytes, lang), first, count)
+    unit.added = text_lines(&view.new, h.new_index(), h.new_len);
+    unit.removed = text_lines(&view.old, h.old_index(), h.old_len);
+    let blank = |lines: &[bool], first: usize, count: usize| {
+        lines.iter().skip(first).take(count).all(|b| *b)
     };
-    if blank(&change.new, h.new_index(), h.new_len) && blank(&change.old, h.old_index(), h.old_len)
+    if blank(&view.new_blank, h.new_index(), h.new_len)
+        && blank(&view.old_blank, h.old_index(), h.old_len)
     {
         unit.status = Status::Skipped;
         unit.note = "comments or blank lines".into();
+    } else if h.old_len == 0 && declares_only(&unit.added) {
+        unit.status = Status::Skipped;
+        unit.note = "declarations only".into();
+    } else if only_annotations(change.path(), &unit.removed, &unit.added) {
+        unit.status = Status::Skipped;
+        unit.note = "type annotations only".into();
     }
     unit
 }
 
-/// Progress on stderr, with the time budget.
+/// Progress on stderr.
 struct Progress {
     quiet: bool,
-    deadline: Option<Instant>,
 }
 
 impl Progress {
@@ -452,10 +830,6 @@ impl Progress {
         if !self.quiet {
             eprintln!("  · {}", report::clean(message));
         }
-    }
-
-    fn out_of_time(&self) -> bool {
-        self.deadline.is_some_and(|d| Instant::now() >= d)
     }
 }
 
@@ -472,7 +846,13 @@ fn prepare(
     ignored: &[String],
     timeout: Duration,
 ) -> Result<Sandbox, String> {
-    let sandbox = Sandbox::create(repo, head, &options.links, automatic)?;
+    let sandbox = Sandbox::create(
+        repo,
+        head,
+        &options.links,
+        automatic,
+        options.head.is_some(),
+    )?;
     sandbox.adopt(&repo.root, ignored)?;
     if let Some(setup) = &options.setup {
         let out = runner::run(&runner::shell(setup), &sandbox, timeout)?;
@@ -484,22 +864,22 @@ fn prepare(
     Ok(sandbox)
 }
 
-/// Destroys changed files and returns those whose destruction nothing notices.
-/// Files of one kind are first destroyed together, which settles a whole group
-/// of untested files with one run.
+/// Destroys changed files and returns those whose destruction nothing notices,
+/// and whether the budget allowed every one to be tried. Files of one kind are
+/// first destroyed together, which settles a group of untested files in one run.
 fn control(
     lab: &Lab,
     sandboxes: &[Sandbox],
     targets: &[usize],
     progress: &Progress,
-) -> Result<Vec<usize>, String> {
+) -> Result<(Vec<usize>, bool), String> {
     let all = |_: usize, _: usize| true;
-    let destroy = |sandbox: &Sandbox, files: &[usize]| -> Result<bool, String> {
+    let destroy = |sandbox: &Sandbox, files: &[usize]| -> Result<Run, String> {
         let variant = Variant {
             applied: &all,
             replace: files.iter().map(|&c| (c, CANARY)).collect(),
         };
-        Ok(lab.probe(sandbox, &variant)?.0 == Run::Pass)
+        Ok(lab.probe(sandbox, &variant)?.0)
     };
     let mut groups: BTreeMap<String, Vec<usize>> = BTreeMap::new();
     for &c in targets {
@@ -515,59 +895,92 @@ fn control(
     let mut blind = Vec::new();
     let mut single = Vec::new();
     for files in groups.into_values() {
-        if files.len() > 2 && destroy(&sandboxes[0], &files)? {
+        if files.len() > 2 && destroy(&sandboxes[0], &files)? == Run::Pass {
             blind.extend(files);
         } else {
             single.extend(files);
         }
     }
-    let unnoticed = parallel(sandboxes, &single, |sandbox, &c| destroy(sandbox, &[c]))?;
+    let runs = parallel(sandboxes, &single, |sandbox, &c| destroy(sandbox, &[c]))?;
+    let complete = !runs.contains(&Run::Cut);
     blind.extend(
         single
             .iter()
-            .zip(unnoticed)
-            .filter(|(_, passed)| *passed)
+            .zip(runs)
+            .filter(|(_, run)| *run == Run::Pass)
             .map(|(&c, _)| c),
     );
     blind.sort_unstable();
-    Ok(blind)
+    Ok((blind, complete))
 }
 
-/// Where the stop hook remembers what it accepted, and the state being judged.
+/// The tree to judge: the working tree as it is, or the commit asked for.
+fn head_tree(repo: &Repo, options: &Options, scratch: &TempDir) -> Result<String, String> {
+    match &options.head {
+        Some(rev) => {
+            let commit = repo
+                .commit(rev)
+                .ok_or_else(|| format!("unknown revision: {rev}"))?;
+            repo.tree_of(&commit)
+        }
+        None => repo.snapshot(&scratch.0),
+    }
+}
+
+/// The test command of the commit being judged, whatever is checked out.
+pub fn command_of_commit(options: &Options) -> Option<(PathBuf, Vec<String>)> {
+    let rev = options.head.as_deref()?;
+    let repo = Repo::discover(&options.dir).ok()?;
+    let tree = repo.tree_of(&repo.commit(rev)?).ok()?;
+    let scratch = TempDir::new().ok()?;
+    let copy = scratch.0.join("w");
+    std::fs::create_dir(&copy).ok()?;
+    repo.export(&tree, &copy, &scratch.0).ok()?;
+    let start = copy.join(&repo.prefix);
+    std::fs::create_dir_all(&start).ok()?;
+    let copy = std::fs::canonicalize(&copy).ok()?;
+    let (folder, command) = crate::detect::test_command(&start)?;
+    let folder = std::fs::canonicalize(folder).ok()?;
+    let folder = repo.root.join(folder.strip_prefix(&copy).ok()?);
+    Some((if folder.is_dir() { folder } else { repo.root }, command))
+}
+
+/// Where the stop hook keeps its notes, and a description of the state being judged.
 pub fn fingerprint(options: &Options) -> Result<(PathBuf, String), String> {
     let repo = Repo::discover(&options.dir)?;
     let scratch = TempDir::new()?;
-    let head = repo.snapshot(&scratch.0)?;
-    let (base, _) = resolve_base(&repo, options.base.as_deref(), &head, options.last_commit)?;
+    let head = head_tree(&repo, options, &scratch)?;
+    let (base, _) = resolve_base(&repo, options, &head)?;
     let state = format!(
         "{}\n{head}\n{base}\n{:?}\n",
         env!("CARGO_PKG_VERSION"),
         options.command
     );
-    Ok((repo.git_path("verprax-accepted")?, state))
+    Ok((repo.git_path("verprax")?, state))
 }
 
 pub fn prove(options: &Options) -> Result<Report, String> {
     let started = Instant::now();
     let repo = Repo::discover(&options.dir)?;
     let scratch = TempDir::new()?;
-    let head = repo.snapshot(&scratch.0)?;
-    let (base, base_label) =
-        resolve_base(&repo, options.base.as_deref(), &head, options.last_commit)?;
+    let head = head_tree(&repo, options, &scratch)?;
+    let (base, base_label) = resolve_base(&repo, options, &head)?;
     let mut test_globs = options.test_globs.clone();
     test_globs.extend(runner_script(&repo, &options.command));
-    let changes = change::load(&repo, &base, &head, &test_globs)?;
+    let change::Loaded { changes, notes } = change::load(&repo, &base, &head, &test_globs)?;
 
     let mut report = Report::new(base_label, options.command.clone());
     report.files = changes.len();
+    report.notes = notes;
     report.signals = scan::scan(&repo, &head, &changes);
 
     let sources = source_units(&changes);
     let has_tests = changes.iter().any(|c| c.kinds.contains(&Kind::Test));
+    let views: Vec<View> = changes.iter().map(View::of).collect();
     report.units = sources
         .iter()
         .map(|&(c, u)| {
-            let mut unit = describe(&changes[c], u);
+            let mut unit = describe(&changes[c], &views[c], u);
             if changes[c].entry.deleted() && scan::moved_elsewhere(&changes[c], &changes) {
                 unit.status = Status::Skipped;
                 unit.note = "moved to another file".into();
@@ -575,7 +988,10 @@ pub fn prove(options: &Options) -> Result<Report, String> {
             unit
         })
         .collect();
-    let needs_runs = has_tests || report.units.iter().any(|u| u.status != Status::Skipped);
+    // Anything but prose can break the tests.
+    let needs_runs = changes
+        .iter()
+        .any(|c| c.kinds.iter().any(|k| *k != Kind::Doc));
 
     if options.scan_only || changes.is_empty() || !needs_runs {
         report.verdict = if report.signals.iter().any(|s| s.severity == Severity::High) {
@@ -592,11 +1008,16 @@ pub fn prove(options: &Options) -> Result<Report, String> {
         return Err("no test command given; use: verprax -- <command>".into());
     }
 
-    let mut progress = Progress {
+    let progress = Progress {
         quiet: options.quiet,
-        deadline: None,
     };
     let mut automatic = repo.ignored_dependency_dirs();
+    // `--setup` installs into the copy. `node_modules` is rebuilt there as
+    // per-package links, which an install replaces; other folders are shared
+    // whole, so an install would change the user's own.
+    if options.setup.is_some() {
+        automatic.retain(|d| d.rsplit('/').next() == Some("node_modules"));
+    }
     automatic.retain(|d| !options.links.contains(d));
 
     let mut lab = Lab {
@@ -608,7 +1029,9 @@ pub fn prove(options: &Options) -> Result<Report, String> {
             .as_deref()
             .map(runner::shell)
             .or_else(|| detect_build(&options.command)),
+        test_build: detect_test_build(&options.command).filter(|_| !options.fast),
         timeout: options.timeout.unwrap_or(Duration::from_secs(1800)),
+        deadline: options.budget.map(|b| started + b),
         runs: AtomicUsize::new(0),
         gate: RwLock::new(()),
     };
@@ -645,6 +1068,15 @@ pub fn prove(options: &Options) -> Result<Report, String> {
             }
         }
     }
+    if baseline.cut {
+        report.experiment(
+            "baseline",
+            Mark::Bad,
+            "the tests did not finish within --budget",
+        );
+        report.verdict = Verdict::Inconclusive;
+        return finish(report, &lab, started);
+    }
     if !baseline.passed {
         report.experiment(
             "baseline",
@@ -670,8 +1102,8 @@ pub fn prove(options: &Options) -> Result<Report, String> {
     };
     if let Some(build) = lab.build.clone() {
         lab.materialize(&sandboxes[0], &Variant::of(&all))?;
-        let built = runner::run(&build, &sandboxes[0], lab.timeout)?;
-        if !built.passed {
+        let built = lab.bounded(&sandboxes[0], &build)?;
+        if !built.passed && !built.cut {
             if options.build.is_some() {
                 report.experiment("baseline", Mark::Bad, "--build fails on your change");
                 report.failure_output = Some(built.tail);
@@ -737,7 +1169,8 @@ pub fn prove(options: &Options) -> Result<Report, String> {
             lab.materialize(sandbox, &Variant::of(&all))?;
             lab.execute(sandbox, &options.command)
         })?;
-        if let Some(failed) = together.into_iter().find(|o| !o.passed) {
+        report.incomplete |= together.iter().any(|o| o.cut);
+        if let Some(failed) = together.into_iter().find(|o| !o.passed && !o.cut) {
             lab.materialize(&sandboxes[0], &Variant::of(&all))?;
             let alone = lab.execute(&sandboxes[0], &options.command)?;
             if sandboxes.len() == 1 || !alone.passed {
@@ -751,7 +1184,6 @@ pub fn prove(options: &Options) -> Result<Report, String> {
         }
     }
     let jobs = sandboxes.len();
-    progress.deadline = options.budget.map(|b| started + b);
     let first = &sandboxes[0];
 
     // Experiment 2, the control: destroy each changed file and expect a failure.
@@ -765,7 +1197,8 @@ pub fn prove(options: &Options) -> Result<Report, String> {
                     .any(|(&(uc, _), unit)| uc == c && unit.status != Status::Skipped)
         })
         .collect();
-    let blind = control(&lab, &sandboxes, &targets, &progress)?;
+    let (blind, controlled) = control(&lab, &sandboxes, &targets, &progress)?;
+    report.incomplete |= !controlled;
     let code: Vec<usize> = targets
         .iter()
         .copied()
@@ -779,7 +1212,9 @@ pub fn prove(options: &Options) -> Result<Report, String> {
                 first.write(&path, Some(CANARY), &mode)?;
             }
         }
-        if lab.test(first, &lab.command)?.0 == Run::Pass {
+        let every = lab.test(first, &lab.command)?.0;
+        report.incomplete |= every == Run::Cut;
+        if every == Run::Pass {
             report.experiment(
                 "control",
                 Mark::Bad,
@@ -800,7 +1235,7 @@ pub fn prove(options: &Options) -> Result<Report, String> {
         .filter(|p| !classify::is_markup(p))
         .collect();
     if untested.is_empty() {
-        if !targets.is_empty() {
+        if !targets.is_empty() && controlled {
             report.experiment(
                 "control",
                 Mark::Good,
@@ -832,23 +1267,40 @@ pub fn prove(options: &Options) -> Result<Report, String> {
         let only_tests = |c: usize, u: usize| changes[c].kinds[u] != Kind::Source;
         Ok(Some(lab.probe(sandbox, &Variant::of(&only_tests))?.0))
     };
+    let settings = test_settings(&changes);
     let goalposts = |sandbox: &Sandbox| -> Result<Option<Goalposts>, String> {
-        if !has_tests {
+        if !has_tests && settings.is_empty() {
             return Ok(None);
         }
+        let fails_twice = |variant: &Variant| -> Result<(Run, bool, Outcome), String> {
+            let (run, outcome) = lab.probe_with(sandbox, variant, &old_command)?;
+            if run == Run::Fail
+                && !options.fast
+                && lab.probe_with(sandbox, variant, &old_command)?.0 == Run::Pass
+            {
+                return Ok((Run::Pass, true, outcome));
+            }
+            Ok((run, false, outcome))
+        };
         let only_code = |c: usize, u: usize| changes[c].kinds[u] != Kind::Test;
-        let variant = Variant::of(&only_code);
-        let (mut run, outcome) = lab.probe_with(sandbox, &variant, &old_command)?;
-        let mut flaky = false;
-        if run == Run::Fail
-            && !options.fast
-            && lab.probe_with(sandbox, &variant, &old_command)?.0 == Run::Pass
-        {
-            run = Run::Pass;
-            flaky = true;
+        let (mut run, flaky, mut outcome) = fails_twice(&Variant::of(&only_code))?;
+        // The same again with the old test settings, in case the new ones
+        // simply stopped running the test that would fail.
+        let mut weakened = Vec::new();
+        if run == Run::Pass && !settings.is_empty() && !options.allow_behaviour_change {
+            let restored =
+                |c: usize, u: usize| changes[c].kinds[u] != Kind::Test && !settings.contains(&c);
+            let again = fails_twice(&Variant::of(&restored))?;
+            if matches!(again.0, Run::Fail | Run::Cut) {
+                (run, outcome) = (again.0, again.2);
+                weakened = settings
+                    .iter()
+                    .map(|&c| changes[c].path().to_string())
+                    .collect();
+            }
         }
         let nothing_ran = could_not_run(&old_command, &outcome);
-        let passed_before = run != Run::Pass && !nothing_ran && {
+        let passed_before = matches!(run, Run::Fail | Run::BuildFail) && !nothing_ran && {
             let none = |_: usize, _: usize| false;
             lab.probe_with(sandbox, &Variant::of(&none), &old_command)?
                 .0
@@ -859,6 +1311,7 @@ pub fn prove(options: &Options) -> Result<Report, String> {
             flaky,
             nothing_ran,
             passed_before,
+            weakened,
             output: outcome.tail,
         }))
     };
@@ -879,7 +1332,9 @@ pub fn prove(options: &Options) -> Result<Report, String> {
     } else {
         (theater(first), goalposts(first))
     };
-    match crossed? {
+    let crossed = crossed?;
+    report.incomplete |= crossed == Some(Run::Cut);
+    match crossed {
         Some(Run::Pass) => {
             report.theater = true;
             report.experiment(
@@ -903,7 +1358,7 @@ pub fn prove(options: &Options) -> Result<Report, String> {
             Mark::Info,
             "this change adds or edits no tests",
         ),
-        None => {}
+        Some(Run::Cut) | None => {}
     }
     if let Some(g) = held? {
         const NAME: &str = "new code, old tests";
@@ -914,43 +1369,42 @@ pub fn prove(options: &Options) -> Result<Report, String> {
                 "the old tests failed once and then passed",
             );
         }
-        // Did the edit remove or rewrite anything the old tests said?
-        let rewritten = changes.iter().any(|ch| {
-            ch.kinds.iter().enumerate().any(|(u, k)| {
-                *k == Kind::Test
-                    && (ch.entry.deleted() || ch.hunks.get(u).is_none_or(|h| h.old_len > 0))
-                    && !ch.entry.added()
-            })
-        });
-        if g.nothing_ran {
+        if g.run == Run::Cut {
+            report.incomplete = true;
+        } else if g.nothing_ran {
             report.experiment(
                 NAME,
                 Mark::Info,
                 "skipped: your command found no older tests to run",
             );
         } else if g.run == Run::Pass {
-            report.experiment(NAME, Mark::Good, "pass: existing behaviour is intact");
+            if has_tests {
+                report.experiment(NAME, Mark::Good, "pass: existing behaviour is intact");
+            }
         } else if options.allow_behaviour_change {
             report.experiment(
                 NAME,
                 Mark::Info,
                 "fail: expected, you allowed the behaviour change",
             );
-        } else if g.passed_before || rewritten {
+        } else {
+            // The change passes, so only the edits to tests or their settings
+            // can be hiding this failure.
             report.behaviour_changed = true;
-            let detail = if g.passed_before {
+            let detail = if !g.weakened.is_empty() {
+                format!(
+                    "FAIL: the old tests fail once the old settings in {} are restored",
+                    g.weakened.join(", ")
+                )
+            } else if g.passed_before {
                 "FAIL: behaviour changed and the tests were edited to match; confirm that is intended"
+                    .into()
             } else {
                 "FAIL: the old tests still fail on your code; they pass only because they were edited"
+                    .into()
             };
-            report.experiment(NAME, Mark::Bad, detail);
+            report.experiment(NAME, Mark::Bad, &detail);
             report.failure_output = Some(g.output);
-        } else {
-            report.experiment(
-                NAME,
-                Mark::Info,
-                "skipped: the old tests already failed on the old code",
-            );
         }
     }
 
@@ -993,9 +1447,6 @@ pub fn prove(options: &Options) -> Result<Report, String> {
         .filter(|(_, blocks)| slow && blocks.len() >= SHORTCUT_BLOCKS)
         .collect();
     let unneeded = parallel(&sandboxes, &large, |sandbox, (file, _)| {
-        if progress.out_of_time() {
-            return Ok(false);
-        }
         let without = |c: usize, u: usize| c != *file || changes[c].kinds[u] != Kind::Source;
         Ok(lab.probe(sandbox, &Variant::of(&without))?.0 == Run::Pass)
     })?;
@@ -1038,25 +1489,45 @@ pub fn prove(options: &Options) -> Result<Report, String> {
             baseline.duration.as_secs_f64()
         ));
     }
+    // Removed imports are put back for every probe. Without its import, restoring
+    // other removed code fails for a reason that says nothing about the tests.
+    let imports: Vec<(usize, usize)> = sources
+        .iter()
+        .zip(&report.units)
+        .filter(|(_, unit)| {
+            unit.added.is_empty()
+                && !unit.removed.is_empty()
+                && unit
+                    .removed
+                    .iter()
+                    .all(|l| l.trim().is_empty() || is_import(l))
+        })
+        .map(|(&source, _)| source)
+        .collect();
     let counter = AtomicUsize::new(0);
     let results = parallel(&sandboxes, &queue, |sandbox, blocks| {
-        if progress.out_of_time() {
-            return Ok(None);
-        }
         let withheld: Vec<(usize, usize)> = blocks.iter().map(|&i| sources[i]).collect();
-        let without = |c: usize, u: usize| !withheld.contains(&(c, u));
+        let without = |c: usize, u: usize| {
+            !withheld.contains(&(c, u))
+                && !imports.iter().any(|&i| i == (c, u) && c == withheld[0].0)
+        };
         let variant = Variant::of(&without);
         let (mut run, outcome) = lab.probe(sandbox, &variant)?;
         let mut flaky = false;
-        if run == Run::Fail
-            && !options.fast
-            && !outcome.timed_out
-            && !lab.fails_again(sandbox, &variant)?
-        {
-            run = Run::Pass;
-            // Side by side, one failure can be a clash between runs. It is only
-            // the test's fault if it also fails some of the time when alone.
-            flaky = jobs == 1 || lab.fails_again(sandbox, &variant)?;
+        if run == Run::Fail && !options.fast && !outcome.timed_out {
+            match lab.fails_again(sandbox, &variant)? {
+                None => run = Run::Cut,
+                Some(true) => {}
+                Some(false) => {
+                    run = Run::Pass;
+                    // Side by side, one failure can be a clash between runs. It
+                    // is only the test's fault if it also fails when alone.
+                    flaky = jobs == 1 || lab.fails_again(sandbox, &variant)? == Some(true);
+                }
+            }
+        }
+        if run == Run::Cut {
+            return Ok(None);
         }
         let n = counter.fetch_add(1, Ordering::Relaxed) + 1;
         progress.say(&format!(
@@ -1067,6 +1538,7 @@ pub fn prove(options: &Options) -> Result<Report, String> {
                 Run::Pass => "tests still pass",
                 Run::Fail => "tests fail",
                 Run::BuildFail => "does not build",
+                Run::Cut => "stopped",
             }
         ));
         Ok(Some((run, flaky, outcome.timed_out)))
@@ -1097,7 +1569,15 @@ pub fn prove(options: &Options) -> Result<Report, String> {
                     "removed code: no test notices if it comes back".into(),
                 ),
                 Run::Pass => (Status::Unproven, "tests still pass without it".into()),
+                Run::Cut => (Status::NotChecked, report::OUT_OF_TIME.into()),
             };
+        }
+    }
+
+    for unit in &mut report.units {
+        if unit.status == Status::Removal && removes_only_definitions(&unit.removed) {
+            unit.status = Status::Skipped;
+            unit.note = "removed code that nothing else needed".into();
         }
     }
 
@@ -1105,28 +1585,33 @@ pub fn prove(options: &Options) -> Result<Report, String> {
     // compiler that merely needs it, says nothing about what the block does.
     let mut skipped_bugs = 0;
     if !options.fast {
-        let mut beyond_limit = 0;
         let mut per_unit = Vec::new();
-        for (i, &(c, u)) in sources.iter().enumerate() {
-            let change = &changes[c];
-            if !matches!(report.units[i].status, Status::Proven | Status::Structural)
-                || !mutate::can_mutate(change.path())
-            {
+        for (c, change) in changes.iter().enumerate() {
+            if !mutate::can_mutate(change.path()) {
                 continue;
             }
-            let Some(h) = change.hunks.get(u) else {
+            let (wanted, ranges): (Vec<usize>, Vec<(usize, usize)>) = sources
+                .iter()
+                .enumerate()
+                .filter(|&(i, &(sc, _))| {
+                    sc == c && matches!(report.units[i].status, Status::Proven | Status::Structural)
+                })
+                .filter_map(|(i, &(_, u))| {
+                    let h = change.hunks.get(u)?;
+                    Some((i, (h.new_index(), h.new_len)))
+                })
+                .unzip();
+            if wanted.is_empty() {
                 continue;
-            };
-            let tokens = mutate::tokenize(&change.new, mutate::lang_of(change.path()));
-            let found = mutate::mutants(
-                change.path(),
-                &change.new,
-                &tokens,
-                h.new_index(),
-                h.new_len,
+            }
+            let found = mutate::mutants(change.path(), &change.new, &ranges);
+            per_unit.extend(
+                wanted
+                    .into_iter()
+                    .zip(found.into_iter().map(Vec::into_iter)),
             );
-            per_unit.push((i, found.into_iter()));
         }
+        per_unit.sort_by_key(|(i, _)| *i);
         // Take turns between blocks so one large block cannot use up the budget.
         let mut mutants = Vec::new();
         let mut more = true;
@@ -1139,11 +1624,11 @@ pub fn prove(options: &Options) -> Result<Report, String> {
                 }
             }
         }
-        beyond_limit += mutants.len().saturating_sub(MOST_PLANTED_BUGS);
+        let beyond = mutants.len().saturating_sub(MOST_PLANTED_BUGS);
         mutants.truncate(MOST_PLANTED_BUGS);
-        if beyond_limit > 0 {
+        if beyond > 0 {
             report.notes.push(format!(
-                "A sample of {MOST_PLANTED_BUGS} bugs was planted; {beyond_limit} more were possible."
+                "A sample of {MOST_PLANTED_BUGS} bugs was planted; {beyond} more were possible."
             ));
         }
         if !mutants.is_empty() {
@@ -1152,9 +1637,6 @@ pub fn prove(options: &Options) -> Result<Report, String> {
                 mutants.len()
             ));
             let outcomes = parallel(&sandboxes, &mutants, |sandbox, (i, m)| {
-                if progress.out_of_time() {
-                    return Ok(None);
-                }
                 let c = sources[*i].0;
                 let content = m.apply(&changes[c].new);
                 let v = Variant {
@@ -1165,22 +1647,26 @@ pub fn prove(options: &Options) -> Result<Report, String> {
                 // A "caught" bug is a claim of proof. Repeat it when another run
                 // could have caused the failure, or when it upgrades a block.
                 let must_confirm = jobs > 1 || report.units[*i].status == Status::Structural;
-                if run == Run::Fail && must_confirm && !lab.fails_again(sandbox, &v)? {
-                    return Ok(Some(Run::Pass));
+                if run == Run::Fail && must_confirm {
+                    return Ok(match lab.fails_again(sandbox, &v)? {
+                        Some(true) => Run::Fail,
+                        Some(false) => Run::Pass,
+                        None => Run::Cut,
+                    });
                 }
-                Ok(Some(run))
+                Ok(run)
             })?;
             // Per block: bugs noticed, and bugs that slipped through.
             let mut tally = vec![(0usize, Vec::new()); sources.len()];
             for ((i, m), run) in mutants.iter().zip(outcomes) {
                 match run {
-                    None => {
+                    Run::Cut => {
                         skipped_bugs += 1;
                         continue;
                     }
-                    Some(Run::BuildFail) => continue,
-                    Some(Run::Fail) => tally[*i].0 += 1,
-                    Some(Run::Pass) => tally[*i].1.push(Weak {
+                    Run::BuildFail => continue,
+                    Run::Fail => tally[*i].0 += 1,
+                    Run::Pass => tally[*i].1.push(Weak {
                         path: changes[sources[*i].0].path().to_string(),
                         line: m.line,
                         from: m.from.clone(),
@@ -1192,17 +1678,15 @@ pub fn prove(options: &Options) -> Result<Report, String> {
             }
             for (i, (noticed, weak)) in tally.into_iter().enumerate() {
                 let unit = &mut report.units[i];
-                if noticed > 0 && unit.status == Status::Structural {
+                let compiled_only = unit.status == Status::Structural;
+                if noticed > 0 && compiled_only {
                     unit.status = Status::Proven;
                     unit.note = "tests notice bugs planted in it".into();
-                } else if noticed == 0 && weak.len() > 1 {
-                    // One survivor could be harmless; several mean nothing is checked.
-                    unit.note = format!("none of {} planted bugs was noticed", weak.len());
-                    unit.status = if unit.status == Status::Proven {
-                        Status::Unchecked
-                    } else {
-                        Status::Unproven
-                    };
+                } else if noticed == 0 && (weak.len() > 1 || (compiled_only && !weak.is_empty())) {
+                    // For a block the tests run, one survivor could be harmless.
+                    // For one they only compile against, nothing shows a check.
+                    unit.note = format!("none of {} planted bug(s) was noticed", weak.len());
+                    unit.status = Status::Unchecked;
                 }
                 report.weak.extend(weak);
             }
@@ -1210,8 +1694,41 @@ pub fn prove(options: &Options) -> Result<Report, String> {
                 .weak
                 .sort_by(|a, b| (&a.path, a.line).cmp(&(&b.path, b.line)));
         }
+        // A block that only the compiler needs may hold code no test ever
+        // runs. Planting a crash in each of its functions settles it.
+        let mut wires = Vec::new();
+        for (i, &(c, u)) in sources.iter().enumerate() {
+            let change = &changes[c];
+            if report.units[i].status == Status::Structural
+                && let Some(h) = change.hunks.get(u)
+            {
+                let found = mutate::tripwires(change.path(), &change.new, h.new_index(), h.new_len);
+                wires.extend(found.into_iter().map(|w| (i, w)));
+            }
+        }
+        wires.truncate(MOST_PLANTED_BUGS);
+        let outcomes = parallel(&sandboxes, &wires, |sandbox, (i, wire)| {
+            let c = sources[*i].0;
+            let content = wire.apply(&changes[c].new);
+            let v = Variant {
+                applied: &all,
+                replace: vec![(c, &content)],
+            };
+            Ok(lab.probe(sandbox, &v)?.0)
+        })?;
+        for ((i, _), run) in wires.iter().zip(outcomes) {
+            match run {
+                Run::Pass => {
+                    report.units[*i].status = Status::Unproven;
+                    report.units[*i].note = "no test ever runs it".into();
+                }
+                Run::Cut => skipped_bugs += 1,
+                _ => {}
+            }
+        }
     }
     if unchecked_blocks > 0 || skipped_bugs > 0 {
+        report.incomplete = true;
         report.notes.push(format!(
             "The time budget ran out: {unchecked_blocks} block(s) and {skipped_bugs} planted \
              bug(s) were not checked."
@@ -1234,6 +1751,73 @@ mod tests {
 
     fn argv(s: &str) -> Vec<String> {
         s.split_whitespace().map(String::from).collect()
+    }
+
+    #[test]
+    fn annotation_changes_are_not_behaviour() {
+        let one = |a: &str, b: &str, path: &str| {
+            only_annotations(path, &[a.to_string()], &[b.to_string()])
+        };
+        assert!(one(
+            "export function area(s) {",
+            "export function area(s: Size): number {",
+            "a.ts"
+        ));
+        assert!(one(
+            "def f(a, b=1):",
+            "def f(a: int, b: Optional[str]=1) -> str:",
+            "a.py"
+        ));
+        assert!(!one("def f(a, b=1):", "def f(a, b=2):", "a.py"));
+        assert!(!one(
+            "def f(o={\"s\": True}):",
+            "def f(o={\"s\": False}):",
+            "a.py"
+        ));
+        assert!(!one(
+            "function f(a = {x: 1}) {",
+            "function f(a = {x: 2}) {",
+            "a.ts"
+        ));
+        assert!(!one("const x = {a: One};", "const x = {a: Two};", "a.ts"));
+        // A ternary's colon chooses a value; optional parameters are fine.
+        assert!(!one(
+            "r(open ? Role.Guest : Role.Admin, (q) => {",
+            "r(open ? Role.Guest : Role.Anyone, (q) => {",
+            "a.ts"
+        ));
+        assert!(one("function f(a?: A) {", "function f(a?: B) {", "a.ts"));
+    }
+
+    #[test]
+    fn only_real_declarations_are_skipped() {
+        let lines = |text: &str| -> Vec<String> { text.lines().map(String::from).collect() };
+        assert!(declares_only(&lines("import os\nfrom a import b")));
+        assert!(declares_only(&lines(
+            "if __name__ == \"__main__\":\n    main()"
+        )));
+        assert!(!declares_only(&lines(
+            "using (var f = Open()) { f.Write(x); }"
+        )));
+        for statement in [
+            "    package = items[-1] * 1000",
+            "from = start",
+            "require = false",
+        ] {
+            assert!(!declares_only(&lines(statement)), "{statement}");
+        }
+        assert!(declares_only(&lines(
+            "package main\nrequire 'json'\nfrom . import x"
+        )));
+        for behaviour in ["@admin_only", "#[must_use]", "  *n = *n + 1;"] {
+            assert!(!removes_only_definitions(&lines(behaviour)), "{behaviour}");
+        }
+        assert!(removes_only_definitions(&lines(
+            "/**\n * Adds.\n */\n@cache\ndef add(a):\n    return a"
+        )));
+        assert!(!declares_only(&lines(
+            "if __name__ == \"__main__\":\n    x = 1\n    run(x)"
+        )));
     }
 
     #[test]

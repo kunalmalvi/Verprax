@@ -1,0 +1,121 @@
+name: Agents
+
+# `verprax init <tool>` against each agent's real CLI, with a scripted model in place of the API.
+# Versions are pinned where the source allows it; raise them here and see what a release changed.
+on:
+  workflow_dispatch:
+  # Agents release often; a weekly run notices when one stops calling its hooks.
+  schedule:
+    - cron: "17 6 * * 1"
+  pull_request:
+    paths:
+      - .github/workflows/agents.yml
+      - src/**
+      - tests/e2e/**
+
+permissions:
+  contents: read
+
+concurrency:
+  group: agents-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+      - run: cargo build --release --locked
+      - uses: actions/upload-artifact@v7
+        with:
+          name: verprax
+          path: target/release/verprax
+          if-no-files-found: error
+          retention-days: 1
+
+  agent:
+    needs: build
+    name: ${{ matrix.name }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: claude
+            install: npm install -g @anthropic-ai/claude-code
+          - name: codex
+            install: npm install -g @openai/codex
+          - name: gemini
+            install: npm install -g @google/gemini-cli@0.74.1
+          - name: copilot
+            install: npm install -g @github/copilot@1.0.129
+          - name: qwen
+            install: npm install -g @qwen-code/qwen-code@0.33.1
+          - name: antigravity
+            install: >-
+              release google-antigravity/antigravity-cli/releases/download/1.6.4/agy_cli_linux_x64.tar.gz
+              antigravity agy
+          - name: junie
+            install: >-
+              release JetBrains/junie/releases/download/4327.13/junie-eap-4327.13-linux-amd64.zip
+              junie-app/bin/junie junie
+          - name: goose
+            install: >-
+              release aaif-goose/goose/releases/download/v1.64.0/goose-x86_64-unknown-linux-gnu.tar.bz2
+              goose goose
+          - name: grok
+            install: curl -fsSL https://x.ai/cli/install.sh | bash
+          - name: openhands
+            install: >-
+              release OpenHands/OpenHands-CLI/releases/download/1.16.0/openhands-linux-x86_64
+              openhands openhands
+          - name: pi
+            install: release earendil-works/pi/releases/download/v1.12.0/pi-linux-x64.tar.gz pi pi
+          - name: opencode
+            install: >-
+              release anomalyco/opencode/releases/download/v2.6.7/opencode-linux-x64.tar.gz
+              opencode opencode
+          - name: opencode1
+            install: >-
+              release anomalyco/opencode/releases/download/v1.19.6/opencode-linux-x64.tar.gz
+              opencode opencode
+          - name: kilo
+            install: release Kilo-Org/kilocode/releases/download/v7.11.3/kilo-linux-x64.tar.gz kilo kilo
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v8
+        with:
+          name: verprax
+          path: target/release
+      - run: chmod +x target/release/verprax
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24
+      - name: Install ${{ matrix.name }}
+        run: |
+          export TOOLS="$HOME/tools" BIN="$HOME/.local/bin"
+          mkdir -p "$TOOLS" "$BIN"
+          echo "$BIN" >> "$GITHUB_PATH"
+          echo "$HOME/.grok/bin" >> "$GITHUB_PATH"
+          # release <path on github.com> <program inside the archive> <name to run it by>
+          release() {
+            dir="$TOOLS/$3"
+            mkdir -p "$dir"
+            file="$dir/${1##*/}"
+            curl -fsSL --retry 3 "https://github.com/$1" -o "$file"
+            case "$file" in
+              *.tar.gz) tar xzf "$file" -C "$dir" ;;
+              *.tar.bz2) tar xjf "$file" -C "$dir" ;;
+              *.zip) unzip -qo "$file" -d "$dir" ;;
+              *) cp "$file" "$BIN/$3"; chmod +x "$BIN/$3"; return ;;
+            esac
+            program=$(find "$dir" -type f \( -path "*/$2" -o -name "$2" \) | head -1)
+            test -n "$program"
+            chmod +x "$program"
+            ln -s "$program" "$BIN/$3"
+          }
+          ${{ matrix.install }}
+      - name: The agent must be sent back until its change is proven
+        run: VERPRAX_BIN="$PWD/target/release/verprax" python3 -u tests/e2e/agents.py ${{ matrix.name }}

@@ -224,8 +224,12 @@ pub struct Report {
     pub hint: Option<String>,
     pub theater: bool,
     pub behaviour_changed: bool,
+    /// The time budget stopped something from being checked.
+    pub incomplete: bool,
     pub verdict: Verdict,
 }
+
+const RAISE_BUDGET: &str = "Run Verprax again with a larger --budget";
 
 /// Note on a block that was never tried because the budget ran out.
 pub const OUT_OF_TIME: &str = "the time budget ran out";
@@ -261,6 +265,7 @@ impl Report {
             hint: None,
             theater: false,
             behaviour_changed: false,
+            incomplete: false,
             // Replaced by `judge` unless an experiment settles it first.
             verdict: Verdict::Nothing,
         }
@@ -293,40 +298,41 @@ impl Report {
         }
         let proven = self.count(Status::Proven);
         let missed = self.count(Status::Unproven) + self.count(Status::Untested);
-        let probed = self
-            .units
-            .iter()
-            .filter(|u| u.status != Status::Skipped)
-            .count();
-        let medium = self.signals.iter().any(|s| s.severity == Severity::Medium);
+        let unfinished = self.incomplete || self.count(Status::NotChecked) > 0;
+        // Anything here has a task in `next_steps`, so a failing verdict never
+        // leaves the reader with nothing to do.
+        let open = missed > 0
+            || self.count(Status::Unchecked) > 0
+            || self.count(Status::Removal) > 0
+            || !self.weak.is_empty()
+            || self.theater
+            || unfinished
+            || self.signals.iter().any(|s| s.severity == Severity::Medium);
         self.verdict = if self.signals.iter().any(|s| s.severity == Severity::High) {
             Verdict::Suspect
         } else if self.behaviour_changed {
             Verdict::Review
         } else if self.count(Status::Flaky) > 0 {
             Verdict::Inconclusive
-        } else if probed == 0 {
-            if medium {
-                Verdict::Partial
-            } else {
-                Verdict::Nothing
-            }
-        } else if proven == 0 && missed > 0 && self.count(Status::NotChecked) == 0 {
+        } else if proven == 0 && missed > 0 && !unfinished {
             // Claimed only when every block was actually tried.
             Verdict::Unproven
-        } else if missed > 0
-            || proven == 0
-            || self.count(Status::Unchecked) > 0
-            || self.count(Status::NotChecked) > 0
-            || !self.weak.is_empty()
-            || medium
-            || self.units.iter().any(|u| self.lost_check(u))
-            || self.theater
-        {
+        } else if open {
             Verdict::Partial
+        } else if proven == 0 {
+            // Nothing changed that has behaviour of its own.
+            Verdict::Nothing
         } else {
             Verdict::Proven
         };
+    }
+
+    /// True when the only thing wrong is that the budget ran out.
+    pub fn only_unfinished(&self) -> bool {
+        let steps = self.next_steps();
+        (self.incomplete || self.count(Status::NotChecked) > 0)
+            && !self.behaviour_changed
+            && steps.iter().all(|s| s.starts_with(RAISE_BUDGET))
     }
 
     /// Share of the probed new lines that the tests depend on and constrain.
@@ -384,8 +390,8 @@ impl Report {
         }
         if self.behaviour_changed {
             steps.push(
-                "Behaviour changed and old tests were rewritten. Confirm that was asked for; if not, \
-                 restore the old tests and fix the code."
+                "The old tests fail against this change, which passes only because tests or their \
+                 settings were edited. Confirm that was asked for; if not, restore them and fix the code."
                     .into(),
             );
         }
@@ -428,6 +434,9 @@ impl Report {
                 Status::Removal if self.lost_check(u) => steps.push(format!(
                     "A check was removed at {place} and no test misses it. Test it or restore it."
                 )),
+                Status::Removal => steps.push(format!(
+                    "No test misses the lines removed at {place}. Add a test for what they did, or confirm they are not needed."
+                )),
                 _ => {}
             }
         }
@@ -442,14 +451,9 @@ impl Report {
                 steps.push(w.step());
             }
         }
-        let unchecked = self
-            .units
-            .iter()
-            .filter(|u| u.status == Status::NotChecked && u.note == OUT_OF_TIME)
-            .count();
-        if unchecked > 0 {
+        if self.incomplete {
             steps.push(format!(
-                "Run Verprax again with a larger --budget: {unchecked} block(s) were not checked."
+                "{RAISE_BUDGET}: the time budget ran out before everything was checked."
             ));
         }
         steps

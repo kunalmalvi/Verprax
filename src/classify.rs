@@ -1,5 +1,7 @@
 //! Decides whether a changed path is source, a test, configuration or prose.
 
+use crate::mutate::{self, Lang, Token};
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Kind {
     Source,
@@ -27,12 +29,14 @@ const TEST_DIRS: &[&str] = &[
     "__tests__",
     "__snapshots__",
     "__mocks__",
-    "spec",
-    "specs",
     "testdata",
-    "e2e",
     "cypress",
 ];
+
+/// Words that name test folders in some projects and product areas in others
+/// (`src/e2e/` can be end-to-end encryption).
+const AMBIGUOUS_DIRS: &[&str] = &["spec", "specs", "e2e"];
+const CODE_DIRS: &[&str] = &["src", "lib", "app", "internal", "pkg"];
 
 /// Files that configure how tests run. They travel with the tests, so that the
 /// goalpost experiment uses the old configuration together with the old tests.
@@ -67,29 +71,77 @@ pub fn is_harness(path: &str) -> bool {
     HARNESS_NAMES.contains(&name) || HARNESS_PREFIXES.iter().any(|p| name.starts_with(p))
 }
 
-fn is_test(path: &str) -> bool {
-    let mut segments: Vec<&str> = path.split('/').collect();
-    let name = segments.pop().unwrap_or(path);
-    if segments.iter().any(|s| TEST_DIRS.contains(s)) {
-        return true;
-    }
-    if is_harness(path) {
-        return true;
-    }
+fn in_test_dir(folders: &[&str]) -> bool {
+    folders.iter().enumerate().any(|(i, folder)| {
+        TEST_DIRS.contains(folder)
+            || (AMBIGUOUS_DIRS.contains(folder)
+                && !folders[..i].iter().any(|f| CODE_DIRS.contains(f)))
+    })
+}
+
+/// Whether the file name alone says this is a test.
+pub fn named_like_a_test(path: &str) -> bool {
+    let name = path.rsplit('/').next().unwrap_or(path);
     let ext = extension(path);
     if !SOURCE_EXT.contains(&ext.as_str()) {
         return false;
     }
     let stem = name.rsplit_once('.').map_or(name, |(s, _)| s);
+    let whole = stem == "test" || stem == "tests";
     match ext.as_str() {
-        "py" | "sh" | "bash" => stem.starts_with("test_") || stem.ends_with("_test"),
-        "go" | "exs" | "dart" | "c" | "cc" | "cpp" => stem.ends_with("_test"),
-        "rb" => stem.ends_with("_spec") || stem.ends_with("_test"),
+        "py" => whole || stem.starts_with("test_") || stem.ends_with("_test"),
+        "sh" | "bash" | "c" | "cc" | "cpp" => {
+            whole || stem.starts_with("test_") || stem.ends_with("_test")
+        }
+        "go" | "exs" | "dart" => stem.ends_with("_test"),
+        "rb" => {
+            whole
+                || stem.starts_with("test_")
+                || stem.ends_with("_spec")
+                || stem.ends_with("_test")
+                || stem == "spec_helper"
+        }
         "java" | "kt" | "cs" | "swift" | "php" | "scala" => {
             stem.ends_with("Test") || stem.ends_with("Tests") || stem.ends_with("Spec")
         }
-        _ => stem.ends_with(".test") || stem.ends_with(".spec") || stem.ends_with("_test"),
+        "rs" => stem.ends_with("_test"),
+        _ => {
+            whole
+                || stem.starts_with("test-")
+                || stem.ends_with(".test")
+                || stem.ends_with(".spec")
+                || stem.ends_with(".cy")
+                || stem.ends_with("_test")
+        }
     }
+}
+
+fn is_test(path: &str) -> bool {
+    let mut segments: Vec<&str> = path.split('/').collect();
+    segments.pop();
+    in_test_dir(&segments) || is_harness(path) || named_like_a_test(path)
+}
+
+/// True when only the file name, not its folder, marks a Python file as a test
+/// and nothing in it looks like one: `ab_test.py` is a feature, not a test.
+pub fn only_named_like_a_test(path: &str, content: &[u8]) -> bool {
+    let mut folders: Vec<&str> = path.split('/').collect();
+    folders.pop();
+    if extension(path) != "py" || in_test_dir(&folders) || is_harness(path) {
+        return false;
+    }
+    let text = String::from_utf8_lossy(content);
+    !content.trim_ascii().is_empty()
+        && ![
+            "def test",
+            "class Test",
+            "unittest",
+            "pytest",
+            "TestCase",
+            "assert",
+        ]
+        .iter()
+        .any(|marker| text.contains(marker))
 }
 
 /// `*` matches within a segment, `**` across segments, `?` one character.
@@ -122,7 +174,8 @@ pub fn classify(path: &str, test_globs: &[String]) -> Kind {
         || ["LICENSE", "NOTICE", ".gitignore", ".gitattributes"].contains(&name)
     {
         // Fixtures inside test directories still belong to the tests.
-        let in_tests = path.split('/').any(|s| TEST_DIRS.contains(&s));
+        let folders: Vec<&str> = path.split('/').collect();
+        let in_tests = in_test_dir(&folders[..folders.len() - 1]);
         return if in_tests { Kind::Test } else { Kind::Doc };
     }
     if is_test(path) {
@@ -135,20 +188,47 @@ pub fn classify(path: &str, test_globs: &[String]) -> Kind {
     }
 }
 
-/// First line (1-based) of a trailing Rust `#[cfg(test)] mod` block, if any.
-pub fn rust_test_region(content: &[u8]) -> Option<usize> {
-    let text = String::from_utf8_lossy(content);
+/// Line ranges (1-based, inclusive) of every top-level Rust `#[cfg(test)] mod`.
+pub fn rust_test_regions(content: &[u8]) -> Vec<(usize, usize)> {
+    let tokens = mutate::tokenize(content, Lang::Rust);
+    let masked: Vec<u8> = content
+        .iter()
+        .zip(&tokens)
+        .map(|(&b, &t)| {
+            if t == Token::Code || b == b'\n' {
+                b
+            } else {
+                b'_'
+            }
+        })
+        .collect();
+    let text = String::from_utf8_lossy(&masked);
     let lines: Vec<&str> = text.lines().collect();
-    lines.iter().enumerate().find_map(|(i, line)| {
-        if !line.starts_with("#[cfg(test)]") {
-            return None;
+    let mut regions = Vec::new();
+    let mut i = 0;
+    while i < lines.len() {
+        let opens_module = lines[i].starts_with("#[cfg(test)]")
+            && lines[i..].iter().take(4).any(|l| {
+                let l = l.trim_start_matches("#[cfg(test)]").trim_start();
+                (l.starts_with("mod ") || l.starts_with("pub mod ")) && l.contains('{')
+            });
+        if !opens_module {
+            i += 1;
+            continue;
         }
-        let opens_module = lines[i..].iter().take(4).any(|l| {
-            let l = l.trim_start_matches("#[cfg(test)]").trim_start();
-            (l.starts_with("mod ") || l.starts_with("pub mod ")) && l.contains('{')
-        });
-        opens_module.then_some(i + 1)
-    })
+        let (mut depth, mut opened, mut end) = (0i32, false, lines.len() - 1);
+        for (j, line) in lines.iter().enumerate().skip(i) {
+            opened |= line.contains('{');
+            depth += line.matches('{').count() as i32 - line.matches('}').count() as i32;
+            if opened && depth <= 0 {
+                end = j;
+                break;
+            }
+        }
+        regions.push((i + 1, end + 1));
+        i = end + 1;
+    }
+    regions
 }
 
 #[cfg(test)]
@@ -194,9 +274,37 @@ mod tests {
     }
 
     #[test]
-    fn finds_rust_inline_test_module() {
-        let src = b"pub fn a() {}\n\n#[cfg(test)]\nmod tests {\n}\n";
-        assert_eq!(rust_test_region(src), Some(3));
-        assert_eq!(rust_test_region(b"#[cfg(test)]\nuse x;\nfn a() {}\n"), None);
+    fn finds_every_rust_test_module_and_where_it_ends() {
+        let src = b"pub fn a() {}\n\n#[cfg(test)]\nmod tests {\n    fn t() { let s = \"}\"; }\n}\n\npub fn price() -> u32 { 1 }\n";
+        assert_eq!(rust_test_regions(src), vec![(3, 6)]);
+        assert_eq!(
+            rust_test_regions(b"#[cfg(test)]\nuse x;\nfn a() {}\n"),
+            vec![]
+        );
+    }
+
+    #[test]
+    fn product_folders_are_not_test_folders() {
+        for p in ["src/e2e/crypto.py", "lib/spec/parser.ts", "app/specs/a.go"] {
+            assert_eq!(classify(p, &[]), Kind::Source, "{p}");
+        }
+        for p in [
+            "e2e/login.ts",
+            "spec/support/x.rb",
+            "src/test/java/A.java",
+            "shop/tests.py",
+            "test.js",
+            "test_main.c",
+        ] {
+            assert_eq!(classify(p, &[]), Kind::Test, "{p}");
+        }
+        assert!(only_named_like_a_test(
+            "shop/ab_test.py",
+            b"def split(u):\n    return u % 2\n"
+        ));
+        assert!(!only_named_like_a_test(
+            "shop/a_test.py",
+            b"def test_x():\n    pass\n"
+        ));
     }
 }

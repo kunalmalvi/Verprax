@@ -7,6 +7,10 @@ mod diff;
 mod engine;
 mod focus;
 mod git;
+mod harness;
+mod hook;
+mod install;
+mod json;
 mod mutate;
 mod page;
 mod report;
@@ -30,15 +34,20 @@ USAGE
     verprax                          finds your test command itself
     verprax -- pytest -q             or give one
     verprax --base main --html proof.html
+    verprax init                     make your agents run it before they stop
+    verprax init --list              every tool it plugs into
 
 OPTIONS
-    --base <REV>       compare against REV (default: uncommitted work, else the
-                       branch's commits since main)
+    --base <REV>       compare against REV (default: everything since your branch
+                       left main; on main, the uncommitted work)
     --html <FILE>      write the interactive proof map
     --md <FILE>        write a Markdown summary
     --json <FILE>      write the full result as JSON
+    --head <REV>       judge that commit instead of the working tree
     --scan-only        apply the diff rules only; run nothing
-    --hook             for agent stop hooks: exit 2 with tasks on stderr
+    --mark             for agent session-start hooks: remember where it began
+    --hook             for agent stop hooks: send unfinished work back
+    --for <TOOL>       which agent is asking, so it is answered in its own words
     --min-score <PCT>  exit 0 for a PARTIAL result scoring at least PCT
     --allow-behaviour-change
                        the old tests are expected to fail against the new code
@@ -73,8 +82,17 @@ struct Outputs {
     html: Option<PathBuf>,
     md: Option<PathBuf>,
     json: Option<PathBuf>,
+    mark: bool,
     min_score: Option<u8>,
     hook: bool,
+    agent: Option<&'static harness::Tool>,
+}
+
+impl Outputs {
+    /// Claude Code's answers are the ones most tools understand.
+    fn agent(&self) -> &'static harness::Tool {
+        self.agent.unwrap_or(&harness::TOOLS[0])
+    }
 }
 
 enum Parsed {
@@ -86,6 +104,8 @@ fn parse(args: &[String]) -> Result<Parsed, String> {
     let mut o = Options {
         dir: PathBuf::from("."),
         base: None,
+        head: None,
+        since: None,
         command: Vec::new(),
         build: None,
         setup: None,
@@ -130,6 +150,14 @@ fn parse(args: &[String]) -> Result<Parsed, String> {
                 )));
             }
             "--base" => o.base = Some(value()?),
+            "--head" => o.head = Some(value()?),
+            "--for" => {
+                let tool = value()?;
+                out.agent =
+                    Some(harness::tool(&tool).ok_or_else(|| {
+                        format!("unknown tool `{tool}`; see `verprax init --list`")
+                    })?);
+            }
             "--build" => o.build = Some(value()?),
             "--setup" => o.setup = Some(value()?),
             "--link" => o.links.push(value()?),
@@ -144,6 +172,7 @@ fn parse(args: &[String]) -> Result<Parsed, String> {
             "--html" => out.html = Some(PathBuf::from(value()?)),
             "--md" => out.md = Some(PathBuf::from(value()?)),
             "--json" => out.json = Some(PathBuf::from(value()?)),
+            "--mark" => out.mark = true,
             "--hook" => {
                 out.hook = true;
                 o.quiet = true;
@@ -164,54 +193,112 @@ fn parse(args: &[String]) -> Result<Parsed, String> {
     Ok(Parsed::Run(Box::new(o), out))
 }
 
-/// Claude Code sets this when a stop hook has already sent the agent back once.
-fn already_continued(payload: &str) -> bool {
-    let compact: String = payload.chars().filter(|c| !c.is_whitespace()).collect();
-    compact.contains("\"stop_hook_active\":true")
-}
-
 fn save(path: &PathBuf, content: &[u8]) -> Result<(), String> {
     std::fs::write(path, content).map_err(|e| format!("cannot write {}: {e}", path.display()))
 }
 
-fn run(args: &[String]) -> Result<u8, String> {
-    let (mut options, outputs) = match parse(args)? {
-        Parsed::Print(text) => {
-            print!("{text}");
-            return Ok(0);
-        }
-        Parsed::Run(options, outputs) => (options, outputs),
-    };
-    if outputs.hook && !std::io::stdin().is_terminal() {
-        let mut payload = String::new();
-        let _ = std::io::stdin().take(1 << 20).read_to_string(&mut payload);
-        if already_continued(&payload) {
-            return Ok(0);
-        }
+/// The hook event an agent tool writes to stdin.
+fn stdin_text() -> String {
+    let mut text = String::new();
+    if !std::io::stdin().is_terminal() {
+        let _ = std::io::stdin().take(1 << 20).read_to_string(&mut text);
     }
-    if options.command.is_empty() && !options.scan_only {
-        options.command = detect::test_command(&options.dir).ok_or(
-            "no test command found; pass one after `--`, for example `verprax -- pytest -q`",
-        )?;
-        if !options.quiet {
-            eprintln!(
-                "  · test command: {} (detected; pass your own after `--`)",
-                options.command.join(" ")
-            );
-        }
-    }
-    // A stop hook fires often. Work that was already accepted is not repeated.
-    let accepted = outputs
-        .hook
-        .then(|| engine::fingerprint(&options))
-        .transpose()?;
-    if let Some((marker, state)) = &accepted
-        && std::fs::read_to_string(marker).is_ok_and(|seen| seen == *state)
-    {
-        return Ok(0);
-    }
+    text
+}
 
+/// Fills in the test command, moving to the folder it belongs to.
+fn detect_command(options: &mut Options) -> Result<(), String> {
+    let (folder, command) = engine::command_of_commit(options)
+        .or_else(|| detect::test_command(&options.dir))
+        .ok_or("no test command found; pass one after `--`, for example `verprax -- pytest -q`")?;
+    if !options.quiet {
+        eprintln!(
+            "  · test command: {} (detected; pass your own after `--`)",
+            command.join(" ")
+        );
+    }
+    options.dir = folder;
+    options.command = command;
+    Ok(())
+}
+
+/// A hook can be started from the home folder or a tool's own folder. This
+/// finds the project from what the tool sent. `false` when there is none.
+fn find_project(options: &mut Options, payload: &harness::Payload) -> bool {
+    let repo = match git::Repo::discover(&options.dir) {
+        Ok(repo) => Some(repo),
+        Err(_) => payload.workspace().and_then(|folder| {
+            options.dir = folder;
+            git::Repo::discover(&options.dir).ok()
+        }),
+    };
+    let Some(repo) = repo else {
+        return false;
+    };
+    // Antigravity starts hooks in `.agents/`; tests run from the project.
+    if repo.prefix.to_string_lossy().starts_with('.') {
+        options.dir = repo.root;
+    }
+    true
+}
+
+/// The stop hook: check the work and send it back if something is missing.
+fn stop_hook(mut options: Options, outputs: &Outputs) -> Result<u8, String> {
+    let agent = outputs.agent();
+    let payload = harness::Payload::new(&stdin_text());
+    let quiet = || {
+        print!("{}", agent.quiet());
+        Ok(0)
+    };
+    // Hooks set up for a whole machine also run where there is nothing to check.
+    if payload.cut_short(agent) || !find_project(&mut options, &payload) {
+        return quiet();
+    }
+    if options.command.is_empty()
+        && let Err(why) = detect_command(&mut options)
+    {
+        // Deleting the tests must not be a way out: the diff rules still apply.
+        eprintln!("verprax: {why}");
+        options.scan_only = true;
+    }
+    let id = payload.session();
+    options.since = hook::since(&options.dir, &id);
+    let (folder, state) = engine::fingerprint(&options)?;
+    let session = hook::Session::new(folder, id, payload.continued());
+    let Some(_lock) = session.lock() else {
+        return quiet();
+    };
+    if session.settled(&state).is_some() {
+        return quiet();
+    }
     let report = engine::prove(&options)?;
+    write_reports(&report, outputs)?;
+    if report.only_unfinished() {
+        eprintln!("Verprax ran out of time before checking everything; run `verprax` to finish.");
+        session.accept(&state);
+    } else if accepted(&report, outputs) {
+        session.accept(&state);
+    } else if session.send_back(&state) {
+        let (answer, code) = agent.send_back(&report.instructions());
+        print!("{answer}");
+        return Ok(code);
+    } else {
+        eprintln!("Verprax still has findings; letting the agent stop after repeated attempts.");
+    }
+    quiet()
+}
+
+/// The session-start hook. It must never delay or disturb a session.
+fn start_hook(mut options: Options, outputs: &Outputs) -> u8 {
+    let payload = harness::Payload::new(&stdin_text());
+    if find_project(&mut options, &payload) {
+        let _ = hook::mark(&options.dir, &payload.session());
+    }
+    print!("{}", outputs.agent().quiet());
+    0
+}
+
+fn write_reports(report: &report::Report, outputs: &Outputs) -> Result<(), String> {
     if let Some(path) = &outputs.html {
         save(path, report.html().as_bytes())?;
     }
@@ -221,33 +308,63 @@ fn run(args: &[String]) -> Result<u8, String> {
     if let Some(path) = &outputs.json {
         save(path, report.json().as_bytes())?;
     }
+    Ok(())
+}
 
-    let good_enough = report.verdict == Verdict::Partial
-        && matches!((report.score(), outputs.min_score), (Some(s), Some(min)) if s >= min);
-    let code = if good_enough {
+fn accepted(report: &report::Report, outputs: &Outputs) -> bool {
+    report.verdict.exit_code() == 0
+        || report.verdict == Verdict::Partial
+            && matches!((report.score(), outputs.min_score), (Some(s), Some(min)) if s >= min)
+}
+
+fn run(args: &[String]) -> Result<u8, String> {
+    if args.first().is_some_and(|a| a == "init") {
+        print!("{}", install::run(&PathBuf::from("."), &args[1..])?);
+        return Ok(0);
+    }
+    let (mut options, outputs) = match parse(args)? {
+        Parsed::Print(text) => {
+            print!("{text}");
+            return Ok(0);
+        }
+        Parsed::Run(options, outputs) => (options, outputs),
+    };
+    if outputs.mark {
+        return Ok(start_hook(*options, &outputs));
+    }
+    if outputs.hook {
+        return stop_hook(*options, &outputs);
+    }
+    let mut missing = None;
+    if options.command.is_empty()
+        && !options.scan_only
+        && let Err(why) = detect_command(&mut options)
+    {
+        options.scan_only = true;
+        missing = Some(why);
+    }
+    let report = engine::prove(&options)?;
+    // Without tests to run, only the diff rules can still refuse the change.
+    if let Some(why) = missing
+        && report.verdict != Verdict::Suspect
+    {
+        return Err(why);
+    }
+    write_reports(&report, &outputs)?;
+    let color = std::io::stdout().is_terminal() && std::env::var_os("NO_COLOR").is_none();
+    print!("{}", report.terminal(color));
+    Ok(if accepted(&report, &outputs) {
         0
     } else {
         report.verdict.exit_code()
-    };
-
-    if outputs.hook {
-        if code == 0 {
-            if let Some((marker, state)) = &accepted {
-                let _ = std::fs::write(marker, state);
-            }
-            return Ok(0);
-        }
-        eprint!("{}", report.instructions());
-        return Ok(2);
-    }
-    let color = std::io::stdout().is_terminal() && std::env::var_os("NO_COLOR").is_none();
-    print!("{}", report.terminal(color));
-    Ok(code)
+    })
 }
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
-    match run(&args) {
+    let result = run(&args);
+    sandbox::cleanup();
+    match result {
         Ok(code) => ExitCode::from(code),
         Err(message) => {
             eprintln!("verprax: {message}");
@@ -281,11 +398,5 @@ mod tests {
         assert!(parse(&args("--nope -- x")).is_err());
         assert!(parse(&args("--jobs two -- x")).is_err());
         assert!(parse(&args("--budget -- x")).is_err());
-    }
-
-    #[test]
-    fn reads_the_stop_hook_flag() {
-        assert!(already_continued("{ \"stop_hook_active\" : true }"));
-        assert!(!already_continued("{\"stop_hook_active\":false}"));
     }
 }

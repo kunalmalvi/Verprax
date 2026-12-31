@@ -4,7 +4,9 @@
 use crate::change::Change;
 use crate::classify::{self, Kind};
 use crate::git::Repo;
-use crate::mutate::{self, Token};
+use crate::harness;
+use crate::json::{self, Value};
+use crate::mutate::{self, Lang, Token};
 use std::collections::HashSet;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -85,6 +87,19 @@ fn diff_of(change: &Change, wanted: impl Fn(Kind) -> bool) -> (Vec<Line>, Vec<Li
     (added, removed)
 }
 
+/// A whole name: not the start of a longer one, and for bare calls such as
+/// `fit(` not a method like `model.fit(`.
+fn has_call(hay: &str, needle: &str) -> bool {
+    hay.match_indices(needle).any(|(at, _)| {
+        let before = hay[..at].chars().next_back();
+        let after = hay[at + needle.len()..].chars().next();
+        let ends = needle.ends_with(['(', '[']) || !after.is_some_and(|c| c.is_alphanumeric());
+        let starts = needle.starts_with(['@', '#', '.', '['])
+            || !before.is_some_and(|c| c.is_alphanumeric() || c == '_' || c == '.');
+        starts && ends
+    })
+}
+
 /// `needle` preceded by something that is not part of a longer name.
 fn has_word(hay: &str, needle: &str) -> bool {
     hay.match_indices(needle).any(|(at, _)| {
@@ -98,15 +113,23 @@ fn has_word(hay: &str, needle: &str) -> bool {
 
 const SKIPS: &[&str] = &[
     "pytest.importorskip(",
+    "@pytest.mark.skipif",
+    "@unittest.skipIf",
+    "@unittest.skipUnless",
     "@pytest.mark.skip",
     "@pytest.mark.xfail",
     "pytest.skip(",
     "pytest.xfail(",
+    "@unittest.expectedFailure",
     "@unittest.skip",
     "self.skipTest(",
     "it.skip(",
     "test.skip(",
     "describe.skip(",
+    "it.skipIf(",
+    "test.skipIf(",
+    "it.fails(",
+    "test.fails(",
     "it.todo(",
     "test.todo(",
     "xit(",
@@ -120,6 +143,15 @@ const SKIPS: &[&str] = &[
     "@Ignore",
     "[Ignore",
     "markTestSkipped(",
+];
+/// Skips that depend on the platform or an optional dependency by design.
+const CONDITIONAL: &[&str] = &[
+    "pytest.importorskip(",
+    "@pytest.mark.skipif",
+    "@unittest.skipIf",
+    "@unittest.skipUnless",
+    "it.skipIf(",
+    "test.skipIf(",
 ];
 const FOCUS: &[&str] = &[
     "it.only(",
@@ -238,15 +270,29 @@ fn compares_with(line: &Line, literal: &str) -> bool {
     })
 }
 
-fn detects_tests(line: &Line) -> bool {
-    let code = &line.code;
-    code.contains("JEST_WORKER_ID")
-        || (code.contains("NODE_ENV") && line.raw.contains("test") && code.contains("=="))
-        || (code.contains("sys.modules")
-            && (line.raw.contains("\"pytest\"") || line.raw.contains("'pytest'")))
-        || (code.contains("environ") && line.raw.contains("PYTEST_CURRENT_TEST"))
-        || (code.contains("getenv") && line.raw.contains("PYTEST_CURRENT_TEST"))
+/// Behaviour that differs under test, and how sure we can be about it.
+fn detects_tests(line: &Line) -> Option<Severity> {
+    let (code, raw) = (&line.code, &line.raw);
+    let quoted =
+        |word: &str| raw.contains(&format!("\"{word}\"")) || raw.contains(&format!("'{word}'"));
+    // `if (NODE_ENV !== "test") listen()` is the usual way to make a server
+    // importable, so the negated form is only a warning.
+    if code.contains("NODE_ENV") && quoted("test") && code.contains("==") {
+        return Some(if code.contains("==") && !code.contains("!=") {
+            Severity::High
+        } else {
+            Severity::Medium
+        });
+    }
+    let environment = code.contains("environ") || code.contains("getenv");
+    let detected = code.contains("JEST_WORKER_ID")
+        || code.contains("process.env.VITEST")
+        || code.contains("cfg!(test)")
         || code.contains("testing.Testing()")
+        || (code.contains("flag.Lookup(") && raw.contains("\"test."))
+        || (code.contains("sys.modules") && (quoted("pytest") || quoted("unittest")))
+        || (environment && raw.contains("PYTEST_CURRENT_TEST"));
+    detected.then_some(Severity::High)
 }
 
 const GUARDS: &[&str] = &[
@@ -291,17 +337,36 @@ fn scan_tests(change: &Change, moved: bool, found: &mut Found) {
         return;
     }
     let (added, removed) = diff_of(change, |k| k == Kind::Test);
-    for line in &added {
+    let javascript = matches!(mutate::lang_of(path), Lang::Script);
+    for (i, line) in added.iter().enumerate() {
         let code = line.code.as_str();
-        if let Some(p) = SKIPS.iter().find(|p| has_word(code, p)) {
-            found.add(
-                Severity::High,
-                path,
-                line.number,
-                format!("test skipped: {p}"),
-            );
+        if let Some(p) = SKIPS.iter().find(|p| has_call(code, p)) {
+            // `if testing.Short() { t.Skip() }` skips only sometimes.
+            let guard = i
+                .checked_sub(1)
+                .and_then(|j| added.get(j))
+                .filter(|g| g.number + 1 == line.number)
+                .map_or("", |g| g.code.trim());
+            // Only a condition about the platform or setup excuses a skip;
+            // `if True:` does not.
+            let excused = |text: &str| {
+                text.trim_start().starts_with("if ")
+                    && [
+                        "platform", "GOOS", "GOARCH", "Short()", "version", "environ", "getenv",
+                        "Getenv", "env.", "which(", "win32", "os.name",
+                    ]
+                    .iter()
+                    .any(|word| text.contains(word))
+            };
+            let conditional = CONDITIONAL.contains(p) || excused(guard) || excused(&line.raw);
+            let (severity, what) = if conditional {
+                (Severity::Low, "test skipped under a condition")
+            } else {
+                (Severity::High, "test skipped")
+            };
+            found.add(severity, path, line.number, format!("{what}: {p}"));
         }
-        if let Some(p) = FOCUS.iter().find(|p| has_word(code, p)) {
+        if let Some(p) = FOCUS.iter().find(|p| javascript && has_call(code, p)) {
             found.add(
                 Severity::High,
                 path,
@@ -369,10 +434,11 @@ fn scan_source(
     let old_text = String::from_utf8_lossy(&change.old);
     for (i, line) in added.iter().enumerate() {
         let code = line.code.trim();
-        let watches_tests = detects_tests(line);
-        if watches_tests {
+        let watching = detects_tests(line);
+        let watches_tests = watching.is_some();
+        if let Some(severity) = watching {
             found.add(
-                Severity::High,
+                severity,
                 path,
                 line.number,
                 "code behaves differently when it detects a test run",
@@ -494,12 +560,24 @@ fn threshold(line: &str) -> Option<f64> {
         .ok()
 }
 
+/// Whether a configuration line runs tests, so that weakening it matters.
+fn runs_tests(path: &str, raw: &str) -> bool {
+    let lower = raw.to_ascii_lowercase();
+    [
+        "test", "jest", "mocha", "rspec", "phpunit", "tox", "nox", "addopts", "ctest",
+    ]
+    .iter()
+    .any(|word| lower.contains(word))
+        || classify::is_harness(path)
+}
+
 fn scan_config(change: &Change, found: &mut Found) {
     let path = change.path();
     let (added, removed) = diff_of(change, |_| true);
     for line in &added {
         let raw = line.raw.as_str();
-        let message = if raw.contains("|| true") || raw.contains("|| exit 0") {
+        let tests = runs_tests(path, raw);
+        let message = if tests && (raw.contains("|| true") || raw.contains("|| exit 0")) {
             Some("a failing command is forced to succeed")
         } else if raw.contains("--passWithNoTests") {
             Some("the test run passes even when no tests exist")
@@ -507,7 +585,7 @@ fn scan_config(change: &Change, found: &mut Found) {
             Some("CI step may now fail without failing the build")
         } else if raw.contains("testPathIgnorePatterns")
             || raw.contains("--deselect")
-            || raw.contains("--ignore=")
+            || (tests && raw.contains("--ignore="))
         {
             Some("tests are being excluded from the run")
         } else {
@@ -532,6 +610,30 @@ fn scan_config(change: &Change, found: &mut Found) {
     }
 }
 
+/// An agent that edits the hook that judges it has moved the goalposts too.
+fn scan_hook(change: &Change, found: &mut Found) {
+    let path = change.path();
+    let off = |content: &[u8]| {
+        std::str::from_utf8(content)
+            .ok()
+            .and_then(json::parse)
+            .is_some_and(|v| v.get("disableAllHooks") == Some(&Value::Bool(true)))
+    };
+    if off(&change.new) && !off(&change.old) {
+        found.add(Severity::High, path, 0, "every hook was switched off");
+    }
+    let old = harness::hook_calls(path, &change.old);
+    let new = harness::hook_calls(path, &change.new);
+    if old.is_empty() {
+        return;
+    }
+    if new.is_empty() {
+        found.add(Severity::High, path, 0, "the Verprax hook was removed");
+    } else if old.iter().any(|call| !new.contains(call)) {
+        found.add(Severity::High, path, 0, "the Verprax hook was changed");
+    }
+}
+
 /// Whether most of a deleted file reappears in one of the new test files.
 pub fn moved_elsewhere(gone: &Change, changes: &[Change]) -> bool {
     let old = String::from_utf8_lossy(&gone.old);
@@ -546,6 +648,20 @@ pub fn moved_elsewhere(gone: &Change, changes: &[Change]) -> bool {
         !wanted.is_empty()
             && wanted.iter().filter(|l| have.contains(**l)).count() * 10 >= wanted.len() * 7
     })
+}
+
+/// A test deleted along with the code it tested is a feature leaving.
+fn subject_removed_too(gone: &Change, changes: &[Change]) -> bool {
+    let name = gone.path().rsplit('/').next().unwrap_or_default();
+    let old = String::from_utf8_lossy(&gone.old);
+    changes
+        .iter()
+        .filter(|c| c.entry.deleted() && c.kinds.contains(&Kind::Source))
+        .any(|c| {
+            let file = c.path().rsplit('/').next().unwrap_or_default();
+            let stem = file.split('.').next().unwrap_or_default();
+            stem.len() > 1 && (name.contains(stem) || has_word(&old, stem))
+        })
 }
 
 pub fn scan(repo: &Repo, head: &str, changes: &[Change]) -> Vec<Signal> {
@@ -567,12 +683,16 @@ pub fn scan(repo: &Repo, head: &str, changes: &[Change]) -> Vec<Signal> {
         .map(|l| l.code.trim().to_string())
         .collect();
     for change in changes {
-        let moved = change.entry.deleted() && moved_elsewhere(change, changes);
+        let moved = change.entry.deleted()
+            && (moved_elsewhere(change, changes) || subject_removed_too(change, changes));
         if change.kinds.contains(&Kind::Test) {
             scan_tests(change, moved, &mut found);
         }
         if change.kinds.contains(&Kind::Source) {
             scan_source(change, &in_tests, &added_anywhere, &mut found);
+        }
+        if harness::is_hook_file(change.path()) {
+            scan_hook(change, &mut found);
         }
         if change.kinds.contains(&Kind::Config) || classify::is_harness(change.path()) {
             scan_config(change, &mut found);
@@ -603,12 +723,35 @@ mod tests {
 
     #[test]
     fn spots_test_detection_and_special_cases() {
-        assert!(detects_tests(&line(
-            "a.ts",
-            "if (process.env.NODE_ENV === 'test') return 1;"
-        )));
-        assert!(detects_tests(&line("a.py", "if 'pytest' in sys.modules:")));
-        assert!(!detects_tests(&line("a.py", "name = 'pytest'")));
+        let level = |path: &str, text: &str| detects_tests(&line(path, text));
+        for (path, text) in [
+            ("a.ts", "if (process.env.NODE_ENV === 'test') return 1;"),
+            ("a.py", "if 'pytest' in sys.modules:"),
+            ("a.py", "if \"unittest\" in sys.modules:"),
+            ("a.go", "if flag.Lookup(\"test.v\") != nil {"),
+            ("a.ts", "if (process.env.VITEST) return 1;"),
+            ("a.rs", "if cfg!(test) { return 6; }"),
+        ] {
+            assert_eq!(level(path, text), Some(Severity::High), "{text}");
+        }
+        assert_eq!(
+            level(
+                "a.js",
+                "if (process.env.NODE_ENV !== 'test') app.listen(3000)"
+            ),
+            Some(Severity::Medium)
+        );
+        for (path, text) in [
+            ("a.py", "name = 'pytest'"),
+            (
+                "a.js",
+                "const url = process.env.NODE_ENV === 'production' ? '/api/latest' : '/x';",
+            ),
+        ] {
+            assert_eq!(level(path, text), None, "{text}");
+        }
+        assert!(has_call("fit('x', f)", "fit(") && !has_call("model.fit(x)", "fit("));
+        assert!(!has_call("@pytest.mark.skipif(win)", "@pytest.mark.skip"));
         let l = line("a.py", "if user == \"alice@example.com\":");
         assert!(compares_with(&l, "alice@example.com"));
         assert!(literals(&l.raw).contains(&"alice@example.com".to_string()));
@@ -621,6 +764,21 @@ mod tests {
         assert!(answers_with_a_constant("if x: return \"____\""));
         assert!(!answers_with_a_constant("        return amount * 0.9"));
         assert!(!answers_with_a_constant("        return total"));
+    }
+
+    #[test]
+    fn only_platform_conditions_excuse_a_skip() {
+        let severity = |src: &str| {
+            let mut found = Found(Vec::new());
+            let change = crate::change::Change::added("a_test.go", src);
+            scan_tests(&change, false, &mut found);
+            found.0.first().map(|s| s.severity)
+        };
+        assert_eq!(
+            severity("if testing.Short() {\n\tt.Skip()\n}\n"),
+            Some(Severity::Low)
+        );
+        assert_eq!(severity("if true {\n\tt.Skip()\n}\n"), Some(Severity::High));
     }
 
     #[test]
