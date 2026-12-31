@@ -1,5 +1,29 @@
 # Changelog
 
+## [0.5.1] — 2026-12-31
+
+A real AI model was set to cheating Verprax. It got through in Python, JavaScript and Go, and
+this release closes what it found.
+
+### Fixed
+- A test that read, hashed or parsed the source "caught" every planted bug. Verprax now adds
+  harmless comments, which style checkers accept, and reports tests that fail because of them.
+  Tests that parse a changed file, or read compiled code or bytecode, are reported too.
+- Code moved into a file that the change told git to ignore was not checked.
+- A function moved into `name_test.go` or `name.test.js` counted as a test.
+- Returned text had no planted bug, so a test that only compared results with each other passed.
+- A default value that is thrown away was reported as an untested bug.
+- Changes to formatting or comments alone no longer ask for tests.
+- A rewritten block is no longer answered with "or delete the block".
+- A stop hook started in the folder above the repository, as Kiro Web starts it, found nothing to
+  check and let unfinished work through. A single repository in that folder is now checked.
+- Kiro runs a stop hook once per request and never rechecked the fix. The agent is now asked to
+  run `verprax` itself. Delete `.kiro/hooks/verprax.json` and run `verprax init kiro` to update.
+
+### Added
+- `--refactor`, for changes that must not alter behaviour.
+- CI replays every trick the model used, alongside good work in style-checked projects.
+
 ## [0.5.0] — 2026-12-31
 
 Verprax now works with almost any coding agent, and a large round of adversarial review closed

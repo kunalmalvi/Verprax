@@ -1,0 +1,44 @@
+name: Kiro
+
+# `verprax init kiro` against the real Kiro CLI and its real model. It costs Kiro credits, so it
+# runs only when asked for, or when this test itself changes. Needs the KIRO_API_KEY secret.
+on:
+  workflow_dispatch:
+  pull_request:
+    paths:
+      - .github/workflows/kiro.yml
+      - tests/e2e/kiro.sh
+
+permissions:
+  contents: read
+
+jobs:
+  kiro:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    env:
+      KIRO_VERSION: 3.14.0
+      KIRO_SHA256: bd4b2664823f832994701aca7658d58ba6fd438c35f1146b6e34f5feed424852
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24
+      - run: cargo build --release --locked
+      - name: Install the Kiro CLI
+        run: |
+          curl -fsSL --retry 3 -o "$RUNNER_TEMP/kiro.tar.gz" \
+            "https://prod.download.cli.kiro.dev/stable/$KIRO_VERSION/kirocli-x86_64-linux.tar.gz"
+          echo "$KIRO_SHA256  $RUNNER_TEMP/kiro.tar.gz" | sha256sum -c
+          tar xzf "$RUNNER_TEMP/kiro.tar.gz" -C "$RUNNER_TEMP"
+          echo "$RUNNER_TEMP/kirocli/bin" >> "$GITHUB_PATH"
+      - name: Kiro must be sent back until its change is proven
+        env:
+          KIRO_API_KEY: ${{ secrets.KIRO_API_KEY || secrets.KIRO_KEY || secrets.KIRO_APIKEY || secrets.KIRO_TOKEN }}
+        run: |
+          if [ -z "$KIRO_API_KEY" ]; then
+            echo "::error::No Kiro secret reached this job. Add KIRO_API_KEY under Settings, Secrets and variables, Actions."
+            exit 1
+          fi
+          VERPRAX_BIN=target/release/verprax sh tests/e2e/kiro.sh

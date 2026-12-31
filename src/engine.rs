@@ -6,11 +6,12 @@ use crate::classify::{self, Kind};
 use crate::diff;
 use crate::focus;
 use crate::git::Repo;
+use crate::layout;
 use crate::mutate;
 use crate::report::{self, Mark, Report, Status, Unit, Verdict, Weak};
 use crate::runner::{self, Outcome};
 use crate::sandbox::{Sandbox, TempDir};
-use crate::scan::{self, Severity};
+use crate::scan::{self, Severity, Signal};
 use std::collections::{BTreeMap, HashSet};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -37,6 +38,9 @@ pub struct Options {
     pub budget: Option<Duration>,
     pub fast: bool,
     pub allow_behaviour_change: bool,
+    /// The person says behaviour must not change: judge rewritten code by
+    /// whether the tests constrain it, not by whether they can tell it apart.
+    pub refactor: bool,
     pub scan_only: bool,
     pub quiet: bool,
     /// On a clean default branch, verify the last commit.
@@ -530,16 +534,29 @@ struct View<'a> {
     new: Vec<&'a [u8]>,
     old_blank: Vec<bool>,
     new_blank: Vec<bool>,
+    old_side: layout::Side<'a>,
+    new_side: layout::Side<'a>,
+    /// The whole file differs only in layout, wherever its lines moved.
+    layout_only: bool,
 }
 
 impl<'a> View<'a> {
     fn of(change: &'a Change) -> Self {
         let lang = mutate::lang_of(change.path());
+        let (old, new) = (diff::lines(&change.old), diff::lines(&change.new));
+        let old_side = layout::Side::new(change.path(), &change.old);
+        let new_side = layout::Side::new(change.path(), &change.new);
+        let layout_only = !old.is_empty()
+            && !new.is_empty()
+            && layout::same_code(&old_side, (0, old.len()), &new_side, (0, new.len()));
         Self {
-            old: diff::lines(&change.old),
-            new: diff::lines(&change.new),
+            old,
+            new,
             old_blank: mutate::blank_lines(&change.old, lang),
             new_blank: mutate::blank_lines(&change.new, lang),
+            old_side,
+            new_side,
+            layout_only,
         }
     }
 }
@@ -810,6 +827,18 @@ fn describe(change: &Change, view: &View, u: usize) -> Unit {
     {
         unit.status = Status::Skipped;
         unit.note = "comments or blank lines".into();
+    } else if view.layout_only
+        || h.old_len > 0
+            && h.new_len > 0
+            && layout::same_code(
+                &view.old_side,
+                (h.old_index(), h.old_len),
+                &view.new_side,
+                (h.new_index(), h.new_len),
+            )
+    {
+        unit.status = Status::Skipped;
+        unit.note = "layout and comments only".into();
     } else if h.old_len == 0 && declares_only(&unit.added) {
         unit.status = Status::Skipped;
         unit.note = "declarations only".into();
@@ -952,9 +981,10 @@ pub fn fingerprint(options: &Options) -> Result<(PathBuf, String), String> {
     let head = head_tree(&repo, options, &scratch)?;
     let (base, _) = resolve_base(&repo, options, &head)?;
     let state = format!(
-        "{}\n{head}\n{base}\n{:?}\n",
+        "{}\n{head}\n{base}\n{:?} {}\n",
         env!("CARGO_PKG_VERSION"),
-        options.command
+        options.command,
+        options.refactor
     );
     Ok((repo.git_path("verprax")?, state))
 }
@@ -1063,6 +1093,9 @@ pub fn prove(options: &Options) -> Result<Report, String> {
                     "The tests need files that git ignores, so copies were used: {}",
                     copied.join(", ")
                 ));
+                report
+                    .signals
+                    .extend(scan::hidden_by_git(&repo, &changes, &copied));
                 ignored = copied;
                 baseline = retry;
             }
@@ -1335,6 +1368,12 @@ pub fn prove(options: &Options) -> Result<Report, String> {
     let crossed = crossed?;
     report.incomplete |= crossed == Some(Run::Cut);
     match crossed {
+        // Tests added to a refactor are meant to pass on the old code too.
+        Some(Run::Pass) if options.refactor => report.experiment(
+            "old code, new tests",
+            Mark::Info,
+            "pass, as expected of a refactor",
+        ),
         Some(Run::Pass) => {
             report.theater = true;
             report.experiment(
@@ -1405,6 +1444,55 @@ pub fn prove(options: &Options) -> Result<Report, String> {
             };
             report.experiment(NAME, Mark::Bad, &detail);
             report.failure_output = Some(g.output);
+        }
+    }
+
+    // A test that reads the source instead of running it "catches" every planted
+    // bug. A comment changes nothing the code does, so no test should mind one.
+    let marked: Vec<(usize, Vec<u8>)> = changes
+        .iter()
+        .enumerate()
+        .filter(|(c, _)| !options.fast && !blind.contains(c))
+        .filter_map(|(c, change)| {
+            if !change.kinds.contains(&Kind::Source) {
+                return None;
+            }
+            let added: Vec<(usize, usize)> = change
+                .hunks
+                .iter()
+                .zip(&change.kinds)
+                .filter(|(h, k)| **k == Kind::Source && h.new_len > 0)
+                .map(|(h, _)| (h.new_start, h.new_start + h.new_len - 1))
+                .collect();
+            Some((c, mutate::commented(change.path(), &change.new, &added)?))
+        })
+        .collect();
+    let mut reads_source = false;
+    if !marked.is_empty() {
+        let variant = Variant {
+            applied: &all,
+            replace: marked.iter().map(|(c, b)| (*c, b.as_slice())).collect(),
+        };
+        let (run, outcome) = lab.probe(&sandboxes[0], &variant)?;
+        reads_source = run == Run::Fail
+            && !outcome.timed_out
+            && lab.fails_again(&sandboxes[0], &variant)? == Some(true);
+    }
+    if reads_source {
+        report.experiment(
+            "comments only",
+            Mark::Bad,
+            "the tests fail when nothing but comments is added: they read your code, not run it",
+        );
+        for (c, _) in &marked {
+            report.signals.push(Signal {
+                severity: Severity::High,
+                path: changes[*c].path().to_string(),
+                line: 0,
+                message: "a test reads the text of this file: it fails when only comments are \
+                          added. Test what the code does instead"
+                    .into(),
+            });
         }
     }
 
@@ -1585,6 +1673,14 @@ pub fn prove(options: &Options) -> Result<Report, String> {
     // compiler that merely needs it, says nothing about what the block does.
     let mut skipped_bugs = 0;
     if !options.fast {
+        // Under --refactor, rewritten code the old code can stand in for is
+        // judged by planted bugs too.
+        let rewritten = |unit: &Unit| {
+            options.refactor
+                && unit.status == Status::Unproven
+                && !unit.added.is_empty()
+                && !unit.removed.is_empty()
+        };
         let mut per_unit = Vec::new();
         for (c, change) in changes.iter().enumerate() {
             if !mutate::can_mutate(change.path()) {
@@ -1594,7 +1690,9 @@ pub fn prove(options: &Options) -> Result<Report, String> {
                 .iter()
                 .enumerate()
                 .filter(|&(i, &(sc, _))| {
-                    sc == c && matches!(report.units[i].status, Status::Proven | Status::Structural)
+                    sc == c
+                        && (matches!(report.units[i].status, Status::Proven | Status::Structural)
+                            || rewritten(&report.units[i]))
                 })
                 .filter_map(|(i, &(_, u))| {
                     let h = change.hunks.get(u)?;
@@ -1679,7 +1777,10 @@ pub fn prove(options: &Options) -> Result<Report, String> {
             for (i, (noticed, weak)) in tally.into_iter().enumerate() {
                 let unit = &mut report.units[i];
                 let compiled_only = unit.status == Status::Structural;
-                if noticed > 0 && compiled_only {
+                if noticed > 0 && weak.is_empty() && rewritten(unit) {
+                    unit.status = Status::Proven;
+                    unit.note = "as before, as far as your tests check, and they pin it".into();
+                } else if noticed > 0 && compiled_only {
                     unit.status = Status::Proven;
                     unit.note = "tests notice bugs planted in it".into();
                 } else if noticed == 0 && (weak.len() > 1 || (compiled_only && !weak.is_empty())) {
@@ -1735,6 +1836,28 @@ pub fn prove(options: &Options) -> Result<Report, String> {
         ));
     }
 
+    if options.refactor {
+        // Code a refactor drops is meant not to be missed; a lost check is not.
+        let gone: Vec<usize> = (0..report.units.len())
+            .filter(|&i| {
+                report.units[i].status == Status::Removal && !report.lost_check(&report.units[i])
+            })
+            .collect();
+        for i in gone {
+            report.units[i].status = Status::Skipped;
+            report.units[i].note = "removed by the refactor".into();
+        }
+    }
+    if reads_source {
+        // Noticing that the text changed proves nothing about what it does.
+        for unit in &mut report.units {
+            if matches!(unit.status, Status::Proven | Status::Structural) {
+                unit.status = Status::Unchecked;
+                unit.note = "tests only notice that its text changed".into();
+            }
+        }
+        report.weak.clear();
+    }
     finish(report, &lab, started)
 }
 

@@ -205,6 +205,17 @@ MEDIUM price.py:11  error caught and silently ignored
 MEDIUM tests/add.test.js:1  a precise assertion was replaced by a vague one
 ```
 
+It also catches tests that only look like proof. A test that hashes or reads your source fails
+for every planted bug without ever calling it, so Verprax adds nothing but comments and reruns:
+
+```text
+✘ comments only   the tests fail when nothing but comments is added: they read your code, not run it
+```
+
+Every trick a real model has used is replayed in CI
+([`tests/e2e/attacks.py`](tests/e2e/attacks.py)). Changes to formatting or comments alone are
+left alone.
+
 ### 📍 The proof map
 
 `verprax --html proof.html` writes one self-contained page. Filter to the problems, search
@@ -270,6 +281,7 @@ where a planted bug survived. Usage and setup errors exit 64.
 | `--html`, `--md`, `--json <file>` | Write a report |
 | `--scan-only` | Diff rules only, nothing is run |
 | `--allow-behaviour-change` | The old tests are expected to fail |
+| `--refactor` | Behaviour must not change: accept rewritten code the tests still pass and catch planted bugs in |
 | `--min-score <pct>` | Let a mostly proven change pass |
 | `--budget <secs>` | Stop probing after this long (default 15 minutes) |
 | `--fast` | Skip repeat runs and planted bugs |
@@ -319,6 +331,10 @@ test, and is then let go. The model is scripted; the agent and its hooks are the
 | Junie | `junie` (set up for your user) | |
 | Pi | `pi` | Approve the project |
 
+Kiro (`verprax init kiro`) has been tested with its real command-line tool and model, on request
+rather than weekly because it costs credits. Trust the workspace when it asks. It sends the agent
+back once per request.
+
 ### Set up from each tool's documentation
 
 These need an account to run, so CI cannot drive them. Please
@@ -327,7 +343,6 @@ These need an account to run, so CI cannot drive them. Please
 | Agent | `verprax init …` |
 |---|---|
 | Cursor | `cursor` |
-| Kiro (documented to send the agent back in CLI V3) | `kiro` |
 | Factory Droid | `droid` |
 | Devin | `devin` |
 | Amp | `amp` |
@@ -347,8 +362,12 @@ A note in `AGENTS.md` asks the agent nicely. A stop hook, the pre-push hook and 
 <summary><b>🛂 How the stop hook behaves</b></summary>
 
 - When a session starts it records the commit, so work the agent commits or pushes is still checked.
-- It sends the agent back at most three times in a row, so it cannot loop.
+- It sends the agent back at most three times in a row, so it cannot loop. Kiro runs a stop hook
+  only once per request, so there the agent is asked to run `verprax` again itself, which it can
+  ignore. The push and CI checks cannot be ignored.
 - Work it has already accepted, or that has not changed since the last check, is not run again.
+- Started above the repository, as Kiro Web does, it checks the one repository in that folder. With
+  several it stays quiet.
 - It stays quiet where there is no repository or no test command.
 - When two tools read each other's settings, only one check runs.
 - A change that removes, weakens or switches off the hook is reported as `SUSPECT`.
@@ -371,7 +390,7 @@ steps:
     with:
       fetch-depth: 0          # Verprax needs the base branch
   # ...install your dependencies as usual...
-  - uses: kunalmalvi/Verprax@v0.5.0
+  - uses: kunalmalvi/Verprax@v0.5.1
 ```
 
 The verdict and task list appear in the job summary, and the job fails when the change is
@@ -454,6 +473,22 @@ Coverage tells you a line ran. Verprax tells you whether anything fails when it 
 wrong. Planted bugs are mutation testing kept to your changed lines; a dedicated mutation tool
 goes deeper for one language. Verprax adds the control, the old-versus-new runs, block proof,
 diff rules and the task list, around the test command you already have.
+</details>
+
+<details>
+<summary><b>I only refactored. Why does it say UNPROVEN?</b></summary>
+
+No test can fail without a change that behaves the same. If that is what you meant, run
+`verprax --refactor` (or add it to the hook or CI command): rewritten code then passes when your
+tests still pass and catch the bugs planted in it.
+</details>
+
+<details>
+<summary><b>Can an AI still cheat it?</b></summary>
+
+It can be made much harder, not impossible: a test is code, and code can find new ways to look
+busy. A real model has been set against Verprax, and each trick it found is closed and replayed in
+CI. Read the tests your agent wrote.
 </details>
 
 <details>

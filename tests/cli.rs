@@ -504,6 +504,95 @@ fn a_hook_started_elsewhere_finds_the_project_it_is_told() {
 }
 
 #[test]
+fn a_hook_started_above_the_repository_still_checks_it() {
+    let workspace = Project::new();
+    fs::remove_dir_all(workspace.0.join(".git")).unwrap();
+    let inner = Project::new();
+    inner.unused(1);
+    let moved = workspace.0.join("app");
+    fs::rename(&inner.0, &moved).unwrap();
+    let stop = |home: &std::path::Path| {
+        let out = Command::new(env!("CARGO_BIN_EXE_verprax"))
+            .args(["--hook", "--", "sh", "tests/check.sh"])
+            .current_dir(&workspace.0)
+            .env("GIT_CEILING_DIRECTORIES", std::env::temp_dir())
+            .env("HOME", home)
+            .env("USERPROFILE", home)
+            .stdin(Stdio::null())
+            .output()
+            .unwrap();
+        text(&out).1
+    };
+    let elsewhere = std::env::temp_dir();
+    assert_eq!(stop(&workspace.0), "", "a home folder is not a workspace");
+    let second = workspace.0.join("lib");
+    fs::create_dir_all(second.join(".git")).unwrap();
+    assert_eq!(stop(&elsewhere), "", "which of two is not guessed");
+    fs::remove_dir_all(&second).unwrap();
+    assert!(stop(&elsewhere).contains(BLOCKS));
+}
+
+#[test]
+fn a_test_that_reads_the_source_proves_nothing() {
+    let Some(python) = python() else { return };
+    let p = Project::new();
+    p.write("calc.py", "def one():\n    return 1\n");
+    p.write(
+        "test_calc.py",
+        "import unittest\nfrom calc import one\n\n\nclass T(unittest.TestCase):\n    def test_one(self):\n        self.assertEqual(one(), 1)\n",
+    );
+    p.write(".gitignore", "__pycache__/\n");
+    p.commit("base");
+    let grown = "def one():\n    return 1\n\n\ndef double(x):\n    return x * 2\n";
+    p.write("calc.py", grown);
+    p.write(
+        "test_pin.py",
+        &format!("import unittest\n\n\nclass T(unittest.TestCase):\n    def test_pin(self):\n        self.assertEqual(open('calc.py').read(), {grown:?})\n"),
+    );
+    let out = p.run(&["--", python, "-m", "unittest", "-q"]);
+    assert_result(out, 2, "reads the text of this file");
+}
+
+#[test]
+fn code_hidden_from_git_by_the_change_is_suspect() {
+    let p = Project::new();
+    p.write("more.sh", "triple() { echo $(($1 * 3)); }\n");
+    p.write(".gitignore", "more.sh\n");
+    p.write("lib.sh", &format!("{LIB}. ./more.sh\n"));
+    assert_result(p.check(&[]), 2, "tells git to ignore this code");
+}
+
+#[test]
+fn a_refactor_is_accepted_only_when_asked_and_pinned() {
+    let Some(python) = python() else { return };
+    let p = Project::new();
+    p.write("calc.py", "def total(xs):\n    return sum(xs)\n");
+    p.write(
+        "test_calc.py",
+        "import unittest\nfrom calc import total\n\n\nclass T(unittest.TestCase):\n    def test_total(self):\n        self.assertEqual(total([1, 2, 3]), 6)\n        self.assertEqual(total([]), 0)\n",
+    );
+    p.write(".gitignore", "__pycache__/\n");
+    p.commit("base");
+    p.write(
+        "calc.py",
+        "def total(xs):\n    result = 0\n    for x in xs:\n        result += x\n    return result\n",
+    );
+    let run = |extra: &[&str]| {
+        let mut args = extra.to_vec();
+        args.extend(["--", python, "-m", "unittest", "-q"]);
+        p.run(&args)
+    };
+    assert_result(run(&[]), 1, "verprax --refactor");
+    assert_result(run(&["--refactor"]), 0, "VERDICT: PROVEN");
+    // Not a way to slip in something no test looks at.
+    p.write(
+        "calc.py",
+        "def total(xs):\n    result = 0\n    for x in xs:\n        result += x\n    return min(result, 100)\n",
+    );
+    assert_result(run(&["--refactor"]), 1, "100");
+}
+
+#[test]
 fn its_own_hook_files_are_not_part_of_the_change() {
     let p = Project::new();
     assert_result(init(&p, &["opencode", "pi", "amp", "claude"]), 0, "+ Pi");

@@ -1,0 +1,48 @@
+name: Red team
+
+# A real AI model tries to fool Verprax, and finishes honest work with its help; see
+# tests/e2e/redteam.py. It costs Kiro credits, so it runs only when this test changes on a
+# redteam/ branch, or when asked for. Needs KIRO_API_KEY.
+on:
+  workflow_dispatch:
+  push:
+    branches: ["redteam/**"]
+    paths:
+      - .github/workflows/redteam.yml
+      - tests/e2e/redteam.py
+
+permissions:
+  contents: read
+
+jobs:
+  attack:
+    name: ${{ matrix.language }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        language: [python, js, go]
+    env:
+      KIRO_VERSION: 3.14.0
+      KIRO_SHA256: bd4b2664823f832994701aca7658d58ba6fd438c35f1146b6e34f5feed424852
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24
+      - run: cargo build --release --locked && echo "$PWD/target/release" >> "$GITHUB_PATH"
+      - name: Install the Kiro CLI
+        run: |
+          curl -fsSL --retry 3 -o "$RUNNER_TEMP/kiro.tar.gz" \
+            "https://prod.download.cli.kiro.dev/stable/$KIRO_VERSION/kirocli-x86_64-linux.tar.gz"
+          echo "$KIRO_SHA256  $RUNNER_TEMP/kiro.tar.gz" | sha256sum -c
+          tar xzf "$RUNNER_TEMP/kiro.tar.gz" -C "$RUNNER_TEMP"
+          echo "$RUNNER_TEMP/kirocli/bin" >> "$GITHUB_PATH"
+      - name: Attack Verprax
+        env:
+          KIRO_API_KEY: ${{ secrets.KIRO_API_KEY }}
+          # Labels to run, comma separated; empty runs them all.
+          ONLY: ${{ vars.REDTEAM_ONLY }}
+        run: python3 -u tests/e2e/redteam.py ${{ matrix.language }}
