@@ -1,5 +1,11 @@
 # Changelog
 
+## [Unreleased]
+
+### Fixed
+- The GitHub Action failed to build in a repository whose `rust-toolchain.toml` pins an older
+  Rust, because that pin also chose the compiler for Verprax.
+
 ## [0.5.1] — 2026-12-31
 
 A real AI model was set to cheating Verprax. It got through in Python, JavaScript and Go, and

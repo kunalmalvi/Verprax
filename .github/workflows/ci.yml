@@ -85,9 +85,12 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
-      - uses: dtolnay/rust-toolchain@stable
+        with:
+          path: verprax-action
+      # No Rust setup, and a project that pins an old one: as a user may have it.
       - name: Make a small project with a tested change
         run: |
+          printf '[toolchain]\nchannel = "1.80.0"\n' > rust-toolchain.toml
           mkdir sample && cd sample
           git init -q
           printf 'def double(x):\n    return x * 2\n' > calc.py
@@ -96,7 +99,7 @@ jobs:
           git -c user.name=ci -c user.email=ci@example.com commit -qm base
           printf '\n\ndef triple(x):\n    return x * 3\n' >> calc.py
           printf '\n    def test_triple(self):\n        self.assertEqual(calc.triple(2), 6)\n' >> test_calc.py
-      - uses: ./
+      - uses: ./verprax-action
         with:
           working-directory: sample
           base: HEAD

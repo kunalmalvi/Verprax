@@ -7,7 +7,7 @@
   <a href="https://github.com/kunalmalvi/Verprax/releases/latest"><img src="https://img.shields.io/github/v/release/kunalmalvi/Verprax?color=D97706" alt="Latest release" /></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-Apache--2.0-D97706" alt="License: Apache 2.0" /></a>
   <img src="https://img.shields.io/badge/built%20with-Rust-334155" alt="Built with Rust" />
-  <img src="https://img.shields.io/badge/dependencies-0-16A34A" alt="No dependencies" />
+  <img src="https://img.shields.io/badge/third--party%20crates-0-16A34A" alt="No third-party crates" />
   <a href="CONTRIBUTING.md"><img src="https://img.shields.io/badge/PRs-welcome-F59E0B" alt="Pull requests welcome" /></a>
 </p>
 
@@ -20,8 +20,13 @@
 </p>
 
 <p align="center">
+  <sub>One small Rust program that removes each new block, plants small bugs in your change and reruns<br/>
+  your own tests to see what they notice. No model judges the result.</sub>
+</p>
+
+<p align="center">
   <b>Claude Code · Codex · Gemini CLI · Copilot · Cursor · Kiro · OpenCode · Goose · Qwen · Grok · OpenHands · and more</b><br/>
-  <sub>One command, <code>verprax init</code>, and your agent cannot call it done until it is proven.</sub>
+  <sub>One command, <code>verprax init</code>, and your agent is handed what is missing when it tries to call the work done.</sub>
 </p>
 
 <p align="center">
@@ -41,10 +46,10 @@
 <table align="center">
   <tr>
     <td align="center" width="20%"><h2>1</h2><sub>command, just<br/><code>verprax</code></sub></td>
-    <td align="center" width="20%"><h2>6</h2><sub>experiments on<br/>your change</sub></td>
+    <td align="center" width="20%"><h2>7</h2><sub>experiments on<br/>your change</sub></td>
     <td align="center" width="20%"><h2>13</h2><sub>agents tested with<br/>their real CLIs</sub></td>
     <td align="center" width="20%"><h2>8</h2><sub>languages checked<br/>in CI</sub></td>
-    <td align="center" width="20%"><h2>0</h2><sub>AI models, network<br/>calls or dependencies</sub></td>
+    <td align="center" width="20%"><h2>0</h2><sub>AI models, network<br/>calls or third-party crates</sub></td>
   </tr>
 </table>
 
@@ -125,7 +130,7 @@ DO THIS NEXT
     </td>
     <td valign="top">
       <h3><a href="#-works-with-your-agent">🛂 Stop-hook guard</a></h3>
-      The agent gets the tasks before it can call the work done.
+      The agent gets the tasks when it tries to stop.
     </td>
   </tr>
 </table>
@@ -306,8 +311,8 @@ That writes the hook or plugin each tool reads, adds to settings files you alrea
 touching what is in them, and leaves a short note in `AGENTS.md`. Commit the files and everyone
 who clones the repository gets the same guard, as long as `verprax` is on their `PATH`.
 
-From then on the agent cannot just announce it is finished. When it tries to stop, Verprax
-proves the change and, if something is missing, sends the task list straight back to it.
+From then on, saying it is finished is not the end of it. When an agent with a stop hook tries to
+stop, Verprax proves the change and, if something is missing, sends the task list straight back.
 
 ### Tested with the real CLI
 
@@ -356,7 +361,8 @@ These need an account to run, so CI cannot drive them. Please
 | `verprax init git` | A pre-push hook: unproven commits do not leave your machine, whoever wrote them |
 | `verprax init ci` | A GitHub Actions workflow that checks every pull request |
 
-A note in `AGENTS.md` asks the agent nicely. A stop hook, the pre-push hook and CI do not ask.
+A note in `AGENTS.md` only asks. A stop hook insists, up to three times. The pre-push hook refuses the
+push (unless you skip it with `--no-verify`), and a CI check you mark as required blocks the merge.
 
 <details>
 <summary><b>🛂 How the stop hook behaves</b></summary>
@@ -364,7 +370,7 @@ A note in `AGENTS.md` asks the agent nicely. A stop hook, the pre-push hook and 
 - When a session starts it records the commit, so work the agent commits or pushes is still checked.
 - It sends the agent back at most three times in a row, so it cannot loop. Kiro runs a stop hook
   only once per request, so there the agent is asked to run `verprax` again itself, which it can
-  ignore. The push and CI checks cannot be ignored.
+  ignore. The push and CI checks still apply.
 - Work it has already accepted, or that has not changed since the last check, is not run again.
 - Started above the repository, as Kiro Web does, it checks the one repository in that folder. With
   several it stays quiet.
@@ -381,26 +387,37 @@ To pass your own test command, add it after `--hook` in the file `init` wrote, f
 Cursor's print mode, `cursor-agent -p`, does not run stop hooks. Use `verprax init git` there.
 </details>
 
-<details>
-<summary><b>🔁 Run it on pull requests</b></summary>
+### 🔁 Run it on every pull request
+
+Save this as `.github/workflows/verprax.yml`, or let `verprax init ci` write it:
 
 ```yaml
-steps:
-  - uses: actions/checkout@v7
-    with:
-      fetch-depth: 0          # Verprax needs the base branch
-  # ...install your dependencies as usual...
-  - uses: kunalmalvi/Verprax@v0.5.1
+name: Verprax
+on: pull_request
+permissions:
+  contents: read
+jobs:
+  prove:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0          # Verprax needs the base branch
+      # Install what your tests need here, as your other workflows do. For example:
+      # - run: pip install -r requirements.txt
+      - uses: kunalmalvi/Verprax@v0.5.1
+        # with:
+        #   test-command: pytest -q    # only if the detected command is wrong
 ```
 
-The verdict and task list appear in the job summary, and the job fails when the change is
-not proven. Set `test-command` if detection picks the wrong one. [`action.yml`](action.yml)
-lists every input.
-</details>
+The verdict and task list appear in the job summary, and the job fails when the change is not
+proven. GitHub's own runners already have the Git and Rust it needs. In a container or on your own
+runner, add `- uses: dtolnay/rust-toolchain@stable` first (Rust 1.88 or newer).
+[`action.yml`](action.yml) lists every input.
 
 ## 🌍 Languages
 
-Verprax needs only an exit code from your tests. On every commit, CI runs it on a real
+Verprax needs only an exit code from your tests. On every push to `main` and every pull request targeting it, CI runs it on a real
 project in each of **Python, JavaScript, Go, Rust, Java, Ruby, PHP and C++**, and requires
 it to tell the tested function from the untested one. See
 [`tests/languages.sh`](tests/languages.sh).
@@ -413,17 +430,18 @@ it to tell the tested function from the untested one. See
 
 ## ⚡ Performance
 
-**Verprax's own overhead** on a one-line change, seven test runs, 8-CPU Linux, with `grep`
-standing in for the tests:
+**Verprax's own overhead**, measured with 0.5.1 on 8-CPU Linux: a change that adds one function,
+eight test runs, with `grep` standing in for the tests. Median of five:
 
 | Repository | Total time |
 |---|---|
-| 10 files | 0.11 s |
-| 1,000 files | 0.31 s |
-| 10,000 files | 1.31 s |
+| 10 files | 0.13 s |
+| 1,000 files | 0.33 s |
+| 10,000 files | 1.09 s |
 
-**On a real project:** a commit to [`click`](https://github.com/pallets/click), with about
-2,700 tests, was judged in **37 seconds** (21 test runs).
+**On a real project:** [`click`](https://github.com/pallets/click) commit `b15f2827`, about 2,700
+tests that take 7 seconds to run once, was judged `PROVEN` in under **2 minutes** (23 test runs) on
+the same machine. Expect a small multiple of your test time for each block in your change.
 
 Your test suite is the main cost, so Verprax spends runs carefully. It runs the relevant
 tests first, stops at the first failure, runs experiments side by side when your tests can
@@ -434,9 +452,9 @@ you exactly what a time budget did not reach.
 
 - **Control first.** A result is reported only after the tests show they can see the code.
 - **Flaky tests prove nothing.** The starting point must pass twice, and a failure that would prove a block must happen twice, the second time with nothing else running.
-- **Stale builds cannot fool it.** Every written file gets a new, later timestamp, Python bytecode is off and a shared Cargo target directory is ignored.
-- **Your work stays put.** Only throwaway copies are edited, even when Verprax runs inside a git hook.
-- **Nothing leaves your machine.** No network requests, no telemetry, no model.
+- **Guarded against stale builds.** Each changed file Verprax writes into a scratch copy gets a later timestamp than the one before, so tools that compare timestamps rebuild it. Python bytecode writing is off and an inherited `CARGO_TARGET_DIR` is dropped. If your tests still run some other copy, the control experiment says `INCONCLUSIVE`.
+- **Your work stays put.** Its experiments edit throwaway copies only, even inside a git hook. Ignored dependency folders are shared with them; [SECURITY.md](SECURITY.md) says what that means.
+- **Verprax sends nothing anywhere.** It makes no network requests and uses no telemetry or model. Your tests and your agent behave as they always do.
 - **Small enough to read.** No third-party crates and no `unsafe`.
 
 Your tests run with your own permissions, many times, so treat it like running them
