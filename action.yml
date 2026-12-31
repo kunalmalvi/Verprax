@@ -29,6 +29,9 @@ runs:
   steps:
     - name: Install Verprax
       shell: bash
+      # Built where Verprax's own toolchain file applies, so that a project which
+      # pins an older Rust does not decide what Verprax is compiled with.
+      working-directory: ${{ github.action_path }}
       run: cargo install --path "$GITHUB_ACTION_PATH" --locked --quiet
 
     - name: Prove the change
