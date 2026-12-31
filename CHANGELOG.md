@@ -5,6 +5,8 @@
 ### Fixed
 - A stop hook started in the folder above the repository, as Kiro Web starts it, found nothing to
   check and let unfinished work through. A single repository in that folder is now checked.
+- Kiro runs a stop hook once per request and never rechecked the fix. The agent is now asked to
+  run `verprax` itself. Delete `.kiro/hooks/verprax.json` and run `verprax init kiro` to update.
 
 ## [0.5.0] — 2026-12-31
 

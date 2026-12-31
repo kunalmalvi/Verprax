@@ -162,13 +162,13 @@ const KIRO: &str = r#"{
     {
       "name": "verprax-mark",
       "trigger": "SessionStart",
-      "action": { "type": "command", "command": "verprax --mark" },
+      "action": { "type": "command", "command": "verprax --mark --for kiro" },
       "timeout": 30
     },
     {
       "name": "verprax-proof",
       "trigger": "Stop",
-      "action": { "type": "command", "command": "verprax --hook" },
+      "action": { "type": "command", "command": "verprax --hook --for kiro" },
       "timeout": 600
     }
   ]
@@ -271,7 +271,7 @@ pub const TOOLS: &[Tool] = &[
             content: KIRO,
         }],
         user: false,
-        note: "Trust the workspace when Kiro asks. A stop hook sends the agent back in CLI V3.",
+        note: "Trust the workspace when Kiro asks. Kiro runs stop hooks once per request.",
         programs: &["kiro", "kiro-cli"],
         folders: &[".kiro"],
     },
@@ -554,7 +554,14 @@ pub fn is_ours(path: &str, old: &[u8], new: &[u8]) -> bool {
 impl Tool {
     /// The answer that sends the agent back to work.
     pub fn send_back(&self, reason: &str) -> (String, u8) {
-        let reason = quote(reason);
+        // Kiro does not run a stop hook again on the turn that the hook started.
+        let again = if self.name == "kiro" {
+            "Kiro asks this only once per request. When you have done that, run `verprax` \
+             in the repository and repeat until it ends in PROVEN.\n"
+        } else {
+            ""
+        };
+        let reason = quote(&format!("{reason}{again}"));
         let answer =
             |decision: &str| format!("{{\"decision\":\"{decision}\",\"reason\":{reason}}}\n");
         match self.reply {
@@ -709,6 +716,7 @@ mod tests {
             "{\"decision\":\"deny\",\"reason\":\"x\\n\"}\n"
         );
         assert_eq!(answer("openhands").1, 2);
+        assert!(answer("kiro").0.contains("run `verprax`"));
         assert_eq!(
             answer("antigravity").0,
             "{\"decision\":\"continue\",\"reason\":\"x\\n\"}\n"

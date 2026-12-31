@@ -319,6 +319,10 @@ test, and is then let go. The model is scripted; the agent and its hooks are the
 | Junie | `junie` (set up for your user) | |
 | Pi | `pi` | Approve the project |
 
+Kiro (`verprax init kiro`) has been tested with its real command-line tool and model, on request
+rather than weekly because it costs credits. Trust the workspace when it asks. It sends the agent
+back once per request.
+
 ### Set up from each tool's documentation
 
 These need an account to run, so CI cannot drive them. Please
@@ -327,7 +331,6 @@ These need an account to run, so CI cannot drive them. Please
 | Agent | `verprax init …` |
 |---|---|
 | Cursor | `cursor` |
-| Kiro: trust the workspace when asked. Documented to send the agent back in CLI V3. In Kiro Web, a hook in the workspace's `.kiro/hooks` did so when tried by hand; loading the copy `init` writes into a repository is unconfirmed there | `kiro` |
 | Factory Droid | `droid` |
 | Devin | `devin` |
 | Amp | `amp` |
@@ -347,7 +350,9 @@ A note in `AGENTS.md` asks the agent nicely. A stop hook, the pre-push hook and 
 <summary><b>🛂 How the stop hook behaves</b></summary>
 
 - When a session starts it records the commit, so work the agent commits or pushes is still checked.
-- It sends the agent back at most three times in a row, so it cannot loop.
+- It sends the agent back at most three times in a row, so it cannot loop. Kiro runs a stop hook
+  only once per request, so there the agent is asked to run `verprax` again itself, which it can
+  ignore. The push and CI checks cannot be ignored.
 - Work it has already accepted, or that has not changed since the last check, is not run again.
 - Started above the repository, as Kiro Web does, it checks the one repository in that folder. With
   several it stays quiet.

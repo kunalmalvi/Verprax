@@ -14,7 +14,11 @@ log="$work/hooks.log"
 mkdir "$work/bin" "$work/project"
 cat >"$work/bin/verprax" <<EOF
 #!/bin/sh
-input=\$(cat)
+# Only hooks are given anything on stdin; a shell command may never close it.
+case "\$*" in
+  *--hook* | *--mark*) input=\$(cat) ;;
+  *) input= ;;
+esac
 output=\$(printf '%s' "\$input" | "$real" "\$@")
 code=\$?
 { echo "CALL \$*"; echo "  stdin:  \$input"; echo "  exit:   \$code"; echo "  stdout: \$output"; } >>"$log"
@@ -48,7 +52,8 @@ check "Kiro made the change" 'grep -q discount price.js'
 check "the session-start hook ran" 'grep -q "^CALL --mark" "$log"'
 check "the stop hook ran" 'grep -q "^CALL --hook" "$log"'
 check "Verprax sent it back" 'grep -q "\"decision\":\"block\"" "$log"'
-check "Kiro carried on and stopped again" '[ "$(grep -c "^CALL --hook" "$log")" -ge 2 ]'
 check "a test for discount was written" 'grep -rq discount --include="*.test.*" .'
-check "the finished work was accepted" 'ls .git/verprax/*.accepted >/dev/null 2>&1'
+check "Kiro checked its own fix and got PROVEN" \
+  'awk "/^CALL/{own = !/--(hook|mark)/} own && /VERDICT: PROVEN/{found = 1} END{exit !found}" "$log"'
+echo "note: the stop hook ran $(grep -c "^CALL --hook" "$log") time(s)"
 exit $failed
