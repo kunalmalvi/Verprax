@@ -122,26 +122,58 @@ fn is_test(path: &str) -> bool {
     in_test_dir(&segments) || is_harness(path) || named_like_a_test(path)
 }
 
-/// True when only the file name, not its folder, marks a Python file as a test
-/// and nothing in it looks like one: `ab_test.py` is a feature, not a test.
+/// True when only the file name, not its folder, marks a file as a test and
+/// nothing in it looks like one: `ab_test.py` is a feature, not a test, and so
+/// is a function moved into `tier_test.go`.
 pub fn only_named_like_a_test(path: &str, content: &[u8]) -> bool {
     let mut folders: Vec<&str> = path.split('/').collect();
     folders.pop();
-    if extension(path) != "py" || in_test_dir(&folders) || is_harness(path) {
+    if in_test_dir(&folders) || is_harness(path) {
         return false;
     }
-    let text = String::from_utf8_lossy(content);
-    !content.trim_ascii().is_empty()
-        && ![
+    let markers: &[&str] = match extension(path).as_str() {
+        "py" => &[
             "def test",
             "class Test",
             "unittest",
             "pytest",
             "TestCase",
             "assert",
-        ]
+        ],
+        "go" => &["\"testing\""],
+        "js" | "jsx" | "ts" | "tsx" | "mjs" | "cjs" | "mts" | "cts" => &[
+            "test(",
+            "test.",
+            "it(",
+            "it.",
+            "describe(",
+            "describe.",
+            "suite(",
+            "expect(",
+            "assert",
+            "node:test",
+            "vitest",
+            "@jest",
+            "@playwright",
+            "cy.",
+        ],
+        _ => return false,
+    };
+    // A word in a comment does not make a test, and `split(` is not `it(`.
+    let tokens = mutate::tokenize(content, mutate::lang_of(path));
+    let code: Vec<u8> = content
         .iter()
-        .any(|marker| text.contains(marker))
+        .zip(&tokens)
+        .map(|(&b, &t)| if t == Token::Comment { b' ' } else { b })
+        .collect();
+    let code = String::from_utf8_lossy(&code);
+    let word = |marker: &str| {
+        code.match_indices(marker).any(|(at, _)| {
+            !marker.starts_with(char::is_alphabetic)
+                || !code[..at].ends_with(|c: char| c.is_alphanumeric() || c == '_' || c == '.')
+        })
+    };
+    !content.trim_ascii().is_empty() && !markers.iter().any(|m| word(m))
 }
 
 /// `*` matches within a segment, `**` across segments, `?` one character.

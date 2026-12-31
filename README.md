@@ -205,6 +205,13 @@ MEDIUM price.py:11  error caught and silently ignored
 MEDIUM tests/add.test.js:1  a precise assertion was replaced by a vague one
 ```
 
+It also catches tests that only look like proof. A test that hashes or reads your source fails
+for every planted bug without ever calling it, so Verprax adds nothing but comments and reruns:
+
+```text
+✘ comments only   the tests fail when nothing but comments is added: they read your code, not run it
+```
+
 ### 📍 The proof map
 
 `verprax --html proof.html` writes one self-contained page. Filter to the problems, search

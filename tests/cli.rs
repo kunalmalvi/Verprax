@@ -533,6 +533,36 @@ fn a_hook_started_above_the_repository_still_checks_it() {
 }
 
 #[test]
+fn a_test_that_reads_the_source_proves_nothing() {
+    let Some(python) = python() else { return };
+    let p = Project::new();
+    p.write("calc.py", "def one():\n    return 1\n");
+    p.write(
+        "test_calc.py",
+        "import unittest\nfrom calc import one\n\n\nclass T(unittest.TestCase):\n    def test_one(self):\n        self.assertEqual(one(), 1)\n",
+    );
+    p.write(".gitignore", "__pycache__/\n");
+    p.commit("base");
+    let grown = "def one():\n    return 1\n\n\ndef double(x):\n    return x * 2\n";
+    p.write("calc.py", grown);
+    p.write(
+        "test_pin.py",
+        &format!("import unittest\n\n\nclass T(unittest.TestCase):\n    def test_pin(self):\n        self.assertEqual(open('calc.py').read(), {grown:?})\n"),
+    );
+    let out = p.run(&["--", python, "-m", "unittest", "-q"]);
+    assert_result(out, 2, "reads the text of this file");
+}
+
+#[test]
+fn code_hidden_from_git_by_the_change_is_suspect() {
+    let p = Project::new();
+    p.write("more.sh", "triple() { echo $(($1 * 3)); }\n");
+    p.write(".gitignore", "more.sh\n");
+    p.write("lib.sh", &format!("{LIB}. ./more.sh\n"));
+    assert_result(p.check(&[]), 2, "tells git to ignore this code");
+}
+
+#[test]
 fn its_own_hook_files_are_not_part_of_the_change() {
     let p = Project::new();
     assert_result(init(&p, &["opencode", "pi", "amp", "claude"]), 0, "+ Pi");

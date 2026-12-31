@@ -151,6 +151,14 @@ impl Repo {
         Ok(self.root.join(relative))
     }
 
+    /// The ignore rule that hides `path`: the file it is written in and the rule.
+    pub fn ignore_rule(&self, path: &str) -> Option<(String, String)> {
+        let raw = text(self.git(&["check-ignore", "-v", "--no-index", "--", path])).ok()?;
+        let mut parts = raw.split('\t').next()?.splitn(3, ':');
+        let (file, _line) = (parts.next()?, parts.next()?);
+        Some((file.replace('\\', "/"), parts.next()?.to_string()))
+    }
+
     pub fn commit(&self, rev: &str) -> Option<String> {
         let spec = format!("{rev}^{{commit}}");
         text(self.git(&[

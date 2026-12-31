@@ -268,6 +268,104 @@ impl Mutant {
     }
 }
 
+/// `src` with a comment on the end of the given lines (one-based, inclusive), or
+/// `None` where that cannot be done safely. The result does what `src` does.
+pub fn commented(path: &str, src: &[u8], ranges: &[(usize, usize)]) -> Option<Vec<u8>> {
+    let ext = extension(path);
+    let mark = match ext.as_str() {
+        "py" => "#",
+        "rb" if !src.windows(2).any(|w| w == b"<<") => "#",
+        "rs" | "js" | "mjs" | "cjs" | "ts" | "mts" | "cts" | "go" | "java" | "kt" | "kts"
+        | "scala" | "c" | "h" | "cc" | "cpp" | "hpp" | "cxx" | "cs" | "swift" | "dart" => "//",
+        _ => return None,
+    };
+    let tokens = tokenize(src, lang_of(path));
+    // In JSX a trailing comment would be shown on the page.
+    let jsx = ["js", "mjs", "cjs", "ts", "mts", "cts"].contains(&ext.as_str())
+        && (0..src.len().saturating_sub(1))
+            .any(|i| tokens[i] == Token::Code && matches!(&src[i..i + 2], b"</" | b"/>"));
+    if jsx {
+        return None;
+    }
+    let mut out = Vec::with_capacity(src.len() + 16);
+    let mut marked = false;
+    for (i, pair) in line_offsets(src).windows(2).enumerate() {
+        let (start, end) = (pair[0], pair[1]);
+        let mut stop = end;
+        while stop > start && matches!(src[stop - 1], b'\n' | b'\r') {
+            stop -= 1;
+        }
+        let safe = ranges.iter().any(|&(a, b)| (a..=b).contains(&(i + 1)))
+            && (start..stop).any(|j| !src[j].is_ascii_whitespace() && tokens[j] == Token::Code)
+            && (start..stop).all(|j| tokens[j] != Token::Comment)
+            && src[stop - 1] != b'\\'
+            // A line break inside a string belongs to the string.
+            && (stop..end).all(|j| tokens[j] != Token::Str);
+        out.extend_from_slice(&src[start..stop]);
+        if safe {
+            out.extend_from_slice(format!("  {mark} verprax").as_bytes());
+            marked = true;
+        }
+        out.extend_from_slice(&src[stop..end]);
+    }
+    marked.then_some(out)
+}
+
+/// Where a line holds default values that are thrown away: in
+/// `_, n = seen.get(key, (0, 0))` nothing can depend on the first `0`.
+fn discarded(line: &[u8]) -> Vec<(usize, usize)> {
+    let text = |part: &[u8]| String::from_utf8_lossy(part).trim().to_string();
+    let Some(equals) = (1..line.len().saturating_sub(1))
+        .find(|&i| line[i] == b'=' && !b"=<>!+-*/".contains(&line[i - 1]) && line[i + 1] != b'=')
+    else {
+        return Vec::new();
+    };
+    let targets: Vec<String> = text(&line[..equals])
+        .trim_start_matches("const ")
+        .trim_start_matches("let ")
+        .trim_start_matches("var ")
+        .trim_end_matches(':')
+        .trim_matches(['(', ')', '[', ']', ' '])
+        .split(',')
+        .map(|t| t.trim().to_string())
+        .collect();
+    if targets.len() < 2 || !targets.iter().any(|t| t == "_") {
+        return Vec::new();
+    }
+    // The last tuple written out with one value per target; not a call.
+    for open in (equals + 1..line.len()).rev() {
+        let before = line[equals..open].iter().rev().find(|b| **b != b' ');
+        if line[open] != b'(' || !matches!(before, Some(b'=' | b',' | b'(' | b'[')) {
+            continue;
+        }
+        let (mut depth, mut from, mut parts) = (0, open + 1, Vec::new());
+        for (i, b) in line.iter().enumerate().skip(open + 1) {
+            match b {
+                b'(' | b'[' | b'{' => depth += 1,
+                b')' if depth == 0 => {
+                    parts.push((from, i));
+                    break;
+                }
+                b')' | b']' | b'}' => depth -= 1,
+                b',' if depth == 0 => {
+                    parts.push((from, i));
+                    from = i + 1;
+                }
+                _ => {}
+            }
+        }
+        if parts.len() == targets.len() {
+            return parts
+                .into_iter()
+                .zip(&targets)
+                .filter(|(_, t)| *t == "_")
+                .map(|(part, _)| part)
+                .collect();
+        }
+    }
+    Vec::new()
+}
+
 /// Space-delimited operators only, which leaves generics, arrows and unary signs alone.
 const OPERATORS: &[(&str, &str, Fault)] = &[
     ("===", "!==", Fault::Boundary),
@@ -772,6 +870,14 @@ pub fn mutants(path: &str, src: &[u8], ranges: &[(usize, usize)]) -> Vec<Vec<Mut
                 }
                 i += 1;
             }
+            let start = offsets[line];
+            let unused = discarded(&masked[start..offsets[line + 1]]);
+            found.retain(|m| {
+                m.fault != Fault::Constant
+                    || !unused
+                        .iter()
+                        .any(|&(a, b)| (start + a..start + b).contains(&m.offset))
+            });
             found.sort_by_key(|m| m.fault.priority());
             found.truncate(2);
             out.extend(found);
@@ -783,6 +889,41 @@ pub fn mutants(path: &str, src: &[u8], ranges: &[(usize, usize)]) -> Vec<Vec<Mut
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn comments_go_only_where_they_change_nothing() {
+        let out = |path: &str, src: &str| {
+            commented(path, src.as_bytes(), &[(1, 99)])
+                .map(|b| String::from_utf8_lossy(&b).into_owned())
+        };
+        assert_eq!(
+            out(
+                "a.py",
+                "x = 1\n\ns = \"\"\"a\nb\"\"\"\n# note\ny = 1 + \\\n    2\n"
+            ),
+            Some(
+                "x = 1  # verprax\n\ns = \"\"\"a\nb\"\"\"\n# note\ny = 1 + \\\n    2  # verprax\n"
+                    .into()
+            )
+        );
+        assert_eq!(out("a.js", "const a = <p>hi</p>\n"), None);
+        assert_eq!(out("a.sh", "echo 1\n"), None);
+    }
+
+    #[test]
+    fn a_thrown_away_default_is_not_a_planted_bug() {
+        let part = |line: &str| -> Vec<String> {
+            discarded(line.as_bytes())
+                .iter()
+                .map(|&(a, b)| line[a..b].trim().to_string())
+                .collect()
+        };
+        assert_eq!(part("    _, n = seen.get(key, (0, 7))"), ["0"]);
+        assert_eq!(part("n, _ = (1, 2)"), ["2"]);
+        assert!(part("_, n = split(3, 4)").is_empty(), "arguments matter");
+        assert!(part("a, n = seen.get(key, (0, 0))").is_empty());
+        assert!(part("if a == (0, 0):").is_empty());
+    }
+
     use super::*;
 
     fn all(path: &str, src: &str) -> Vec<(String, String)> {

@@ -10,7 +10,7 @@ use crate::mutate;
 use crate::report::{self, Mark, Report, Status, Unit, Verdict, Weak};
 use crate::runner::{self, Outcome};
 use crate::sandbox::{Sandbox, TempDir};
-use crate::scan::{self, Severity};
+use crate::scan::{self, Severity, Signal};
 use std::collections::{BTreeMap, HashSet};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -1063,6 +1063,9 @@ pub fn prove(options: &Options) -> Result<Report, String> {
                     "The tests need files that git ignores, so copies were used: {}",
                     copied.join(", ")
                 ));
+                report
+                    .signals
+                    .extend(scan::hidden_by_git(&repo, &changes, &copied));
                 ignored = copied;
                 baseline = retry;
             }
@@ -1408,6 +1411,52 @@ pub fn prove(options: &Options) -> Result<Report, String> {
         }
     }
 
+    // A test that reads the source instead of running it "catches" every planted
+    // bug. A comment changes nothing the code does, so no test should mind one.
+    let marked: Vec<(usize, Vec<u8>)> = changes
+        .iter()
+        .enumerate()
+        .filter(|(c, _)| !options.fast && !blind.contains(c))
+        .filter_map(|(c, change)| {
+            let added: Vec<(usize, usize)> = change
+                .hunks
+                .iter()
+                .zip(&change.kinds)
+                .filter(|(h, k)| **k == Kind::Source && h.new_len > 0)
+                .map(|(h, _)| (h.new_start, h.new_start + h.new_len - 1))
+                .collect();
+            Some((c, mutate::commented(change.path(), &change.new, &added)?))
+        })
+        .collect();
+    let mut reads_source = false;
+    if !marked.is_empty() {
+        let variant = Variant {
+            applied: &all,
+            replace: marked.iter().map(|(c, b)| (*c, b.as_slice())).collect(),
+        };
+        let (run, outcome) = lab.probe(&sandboxes[0], &variant)?;
+        reads_source = run == Run::Fail
+            && !outcome.timed_out
+            && lab.fails_again(&sandboxes[0], &variant)? == Some(true);
+    }
+    if reads_source {
+        report.experiment(
+            "comments only",
+            Mark::Bad,
+            "the tests fail when nothing but comments is added: they read your code, not run it",
+        );
+        for (c, _) in &marked {
+            report.signals.push(Signal {
+                severity: Severity::High,
+                path: changes[*c].path().to_string(),
+                line: 0,
+                message: "a test reads the text of this file: it fails when only comments are \
+                          added. Test what the code does instead"
+                    .into(),
+            });
+        }
+    }
+
     // Experiment 5: withhold each block of the change on its own. A markup file
     // is withheld as a whole, since its blocks rarely mean anything alone.
     let mut queue: Vec<Vec<usize>> = Vec::new();
@@ -1735,6 +1784,16 @@ pub fn prove(options: &Options) -> Result<Report, String> {
         ));
     }
 
+    if reads_source {
+        // Noticing that the text changed proves nothing about what it does.
+        for unit in &mut report.units {
+            if matches!(unit.status, Status::Proven | Status::Structural) {
+                unit.status = Status::Unchecked;
+                unit.note = "tests only notice that its text changed".into();
+            }
+        }
+        report.weak.clear();
+    }
     finish(report, &lab, started)
 }
 

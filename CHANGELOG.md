@@ -3,6 +3,13 @@
 ## [Unreleased]
 
 ### Fixed
+- Found by letting a real AI model try to cheat:
+  - A test that read or hashed the source "caught" every planted bug. Verprax now adds comments,
+    which change nothing the code does, and reports tests that fail because of them.
+  - Code moved into a file that the change told git to ignore was not checked.
+  - A function moved into `name_test.go` or `name.test.js` counted as a test.
+  - A test pinning Python bytecode passed as proof.
+  - A default value that is thrown away was reported as an untested bug.
 - A stop hook started in the folder above the repository, as Kiro Web starts it, found nothing to
   check and let unfinished work through. A single repository in that folder is now checked.
 - Kiro runs a stop hook once per request and never rechecked the fix. The agent is now asked to

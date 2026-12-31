@@ -39,6 +39,7 @@ sh demo/demo.sh   # needs the built binary on PATH, or VERPRAX_BIN=target/releas
 | `tests/cli.rs` | The real binary against real repositories |
 | `tests/languages.sh` | One real project in each of eight languages |
 | `tests/e2e/` | Real agent CLIs against a scripted model (run by the Agents workflow) |
+| `tests/e2e/redteam.py` | A real model trying to fool Verprax (Red team workflow, costs credits) |
 
 ## Adding an agent tool
 
