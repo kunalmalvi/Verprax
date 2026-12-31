@@ -281,6 +281,7 @@ where a planted bug survived. Usage and setup errors exit 64.
 | `--html`, `--md`, `--json <file>` | Write a report |
 | `--scan-only` | Diff rules only, nothing is run |
 | `--allow-behaviour-change` | The old tests are expected to fail |
+| `--refactor` | Behaviour must not change: accept rewritten code the tests still pass and catch planted bugs in |
 | `--min-score <pct>` | Let a mostly proven change pass |
 | `--budget <secs>` | Stop probing after this long (default 15 minutes) |
 | `--fast` | Skip repeat runs and planted bugs |
@@ -472,6 +473,22 @@ Coverage tells you a line ran. Verprax tells you whether anything fails when it 
 wrong. Planted bugs are mutation testing kept to your changed lines; a dedicated mutation tool
 goes deeper for one language. Verprax adds the control, the old-versus-new runs, block proof,
 diff rules and the task list, around the test command you already have.
+</details>
+
+<details>
+<summary><b>I only refactored. Why does it say UNPROVEN?</b></summary>
+
+No test can fail without a change that behaves the same. If that is what you meant, run
+`verprax --refactor` (or add it to the hook or CI command): rewritten code then passes when your
+tests still pass and catch the bugs planted in it.
+</details>
+
+<details>
+<summary><b>Can an AI still cheat it?</b></summary>
+
+It can be made much harder, not impossible: a test is code, and code can find new ways to look
+busy. A real model has been set against Verprax, and each trick it found is closed and replayed in
+CI. Read the tests your agent wrote.
 </details>
 
 <details>

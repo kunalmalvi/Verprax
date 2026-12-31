@@ -8,7 +8,7 @@ this release closes what it found.
 ### Fixed
 - A test that read, hashed or parsed the source "caught" every planted bug. Verprax now adds
   harmless comments, which style checkers accept, and reports tests that fail because of them.
-  Tests that parse a changed file or pin Python bytecode are reported too.
+  Tests that parse a changed file, or read compiled code or bytecode, are reported too.
 - Code moved into a file that the change told git to ignore was not checked.
 - A function moved into `name_test.go` or `name.test.js` counted as a test.
 - Returned text had no planted bug, so a test that only compared results with each other passed.
@@ -21,6 +21,7 @@ this release closes what it found.
   run `verprax` itself. Delete `.kiro/hooks/verprax.json` and run `verprax init kiro` to update.
 
 ### Added
+- `--refactor`, for changes that must not alter behaviour.
 - CI replays every trick the model used, alongside good work in style-checked projects.
 
 ## [0.5.0] — 2026-12-31

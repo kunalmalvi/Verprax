@@ -674,10 +674,14 @@ fn scan_compiled_code(change: &Change, found: &mut Found) {
                     "debug/pe",
                     "debug/gosym",
                     "/proc/self/",
+                    "os.Executable(",
+                    "ReadFile(os.Args[0]",
                 ]
                 .iter()
                 .any(|m| has(m))
         }
+        // A code object written out, or hashed, is the same trick in Python.
+        "py" => has("__code__") && (has("marshal") || has("hashlib")),
         "rs" => has("as *const u8") && has("from_raw_parts"),
         _ => false,
     };
