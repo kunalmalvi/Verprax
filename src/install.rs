@@ -260,7 +260,7 @@ fn put(base: &Path, file: &Path, content: &'static str) -> Result<Done, String> 
         write(file, content)?;
         return Ok(Done::Wrote);
     };
-    if existing == content {
+    if harness::same_text(existing.as_bytes(), content.as_bytes()) {
         return Ok(Done::Already);
     }
     let name = file

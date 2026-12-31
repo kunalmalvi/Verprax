@@ -263,7 +263,7 @@ pub const TOOLS: &[Tool] = &[
             content: claude_shape!(" --for qwen"),
         }],
         user: false,
-        note: "Approve the hook when Qwen Code asks.",
+        note: "Qwen Code runs project hooks only in trusted folders (security.folderTrust).",
         programs: &["qwen"],
         folders: &[".qwen"],
     },
@@ -360,7 +360,7 @@ pub const TOOLS: &[Tool] = &[
             content: OPENCODE,
         }],
         user: false,
-        note: "For interactive sessions; `opencode run` may exit before it can be sent back.",
+        note: "OpenCode 1 leaves `opencode run` before a plugin can answer; its apps and OpenCode 2 do not.",
         programs: &["opencode"],
         folders: &[".opencode", ".config/opencode"],
     },
@@ -373,7 +373,7 @@ pub const TOOLS: &[Tool] = &[
             content: OPENCODE,
         }],
         user: false,
-        note: "For interactive sessions.",
+        note: "`kilo run` leaves before a plugin can answer; the Kilo apps do not.",
         programs: &["kilo", "kilocode"],
         folders: &[".kilo", ".kilocode", ".config/kilo"],
     },
@@ -414,13 +414,24 @@ pub fn is_hook_file(path: &str) -> bool {
     TOOLS.iter().flat_map(|t| t.files).any(|f| f.path == path) || path == ".factory/settings.json"
 }
 
-/// A file exactly as `init` writes it: not part of anyone's change.
+/// Whether two texts differ only in how their lines end.
+pub fn same_text(a: &[u8], b: &[u8]) -> bool {
+    let plain = |t: &[u8]| {
+        t.iter()
+            .copied()
+            .filter(|&c| c != b'\r')
+            .collect::<Vec<u8>>()
+    };
+    plain(a) == plain(b)
+}
+
+/// A file as `init` writes it: not part of anyone's change.
 pub fn is_ours(path: &str, content: &[u8]) -> bool {
     TOOLS
         .iter()
         .filter(|t| !t.user)
         .flat_map(|t| t.files)
-        .any(|f| f.path == path && f.content.as_bytes() == content)
+        .any(|f| f.path == path && same_text(f.content.as_bytes(), content))
 }
 
 impl Tool {
@@ -524,6 +535,15 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn knows_its_own_files_whatever_the_line_endings() {
+        let path = ".opencode/plugins/verprax.js";
+        let crlf = OPENCODE.replace('\n', "\r\n");
+        assert!(is_ours(path, crlf.as_bytes()));
+        assert!(!is_ours(path, format!("{OPENCODE}evil()\n").as_bytes()));
+        assert!(!is_ours("src/opencode.js", OPENCODE.as_bytes()));
     }
 
     #[test]

@@ -14,6 +14,8 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
+import urllib.request
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -47,7 +49,7 @@ class Agent:
         self.env.update(HOME=str(self.home), TERM="dumb", SHELL="/bin/bash", USER="e2e",
                         XDG_CONFIG_HOME=str(self.home / ".config"), XDG_DATA_HOME=str(self.home / ".local/share"),
                         XDG_STATE_HOME=str(self.home / ".local/state"), XDG_CACHE_HOME=str(self.home / ".cache"))
-        self.command = []
+        self.command, self.server = [], None
 
     def write(self, path, value, root=None):
         path = (root or self.home) / path
@@ -71,7 +73,8 @@ class Agent:
 
     def gemini(self):
         self.write(".gemini/settings.json", {"security": {"auth": {"selectedType": "gemini-api-key"}}})
-        self.env.update(GEMINI_API_KEY="fake", GOOGLE_GEMINI_BASE_URL=self.url)
+        # Trusting the folder is what a person does the first time they open it.
+        self.env.update(GEMINI_API_KEY="fake", GOOGLE_GEMINI_BASE_URL=self.url, GEMINI_CLI_TRUST_WORKSPACE="true")
         self.command = ["gemini", "--approval-mode=yolo", "--skip-trust", "-p", PROMPT]
 
     def antigravity(self):
@@ -87,6 +90,8 @@ class Agent:
         self.command = ["copilot", "--allow-all", "-p", PROMPT]
 
     def qwen(self):
+        self.write(".qwen/settings.json", {"security": {"folderTrust": {"enabled": True}}})
+        self.write(".qwen/trustedFolders.json", {str(self.project): "TRUST_FOLDER"})
         self.env.update(OPENAI_API_KEY="fake", OPENAI_BASE_URL=self.url + "/v1", OPENAI_MODEL="fake-model")
         self.command = ["qwen", "--auth-type", "openai", "--yolo", "-p", PROMPT]
 
@@ -136,13 +141,54 @@ class Agent:
                                                 "models": {"m": {}}}},
                           "model": "fake/m", "permission": "allow"})
 
+    # OpenCode 1 and Kilo leave a `run` the moment the model stops, before any
+    # plugin can answer. Their TUI, desktop and editor apps talk to a server
+    # that stays up, so that is what is driven here.
     def opencode1(self):
         self.v1_settings(".config/opencode/opencode.json")
-        self.command = ["opencode", "run", "--model", "fake/m", PROMPT]
+        self.command = ["opencode", "serve", "--port", "4571"]
+        self.server = "http://127.0.0.1:4571"
 
     def kilo(self):
         self.v1_settings(".config/kilo/kilo.json")
-        self.command = ["kilo", "run", "--auto", "--model", "fake/m", PROMPT]
+        self.command = ["kilo", "serve", "--port", "4572"]
+        self.server = "http://127.0.0.1:4572"
+
+
+def call(url, body):
+    request = urllib.request.Request(url, data=json.dumps(body).encode(),
+                                     headers={"Content-Type": "application/json"})
+    with urllib.request.urlopen(request, timeout=240) as reply:
+        return json.loads(reply.read() or b"{}")
+
+
+def through_server(agent, program, log):
+    """Sends the prompt to the agent's server and waits for Verprax to be satisfied."""
+    server = subprocess.Popen([program, *agent.command[1:]], env=agent.env, cwd=agent.project,
+                              stdout=log, stderr=log, stdin=subprocess.DEVNULL)
+    try:
+        session = None
+        for _ in range(60):
+            try:
+                session = call(f"{agent.server}/session", {})["id"]
+                break
+            except (OSError, ValueError, KeyError):
+                time.sleep(2)
+        if session is None:
+            return "the server did not start"
+        call(f"{agent.server}/session/{session}/message",
+             {"model": {"providerID": "fake", "modelID": "m"}, "parts": [{"type": "text", "text": PROMPT}]})
+        state = agent.project / ".git" / "verprax"
+        for _ in range(90):
+            if state.is_dir() and any(p.suffix == ".accepted" for p in state.iterdir()):
+                break
+            time.sleep(2)
+        return 0
+    except (OSError, ValueError) as problem:
+        return str(problem)
+    finally:
+        server.terminate()
+        server.wait(timeout=30)
 
 
 def git(project, *args):
@@ -179,12 +225,17 @@ def test(name, verprax):
 
     program = shutil.which(agent.command[0], path=agent.env["PATH"]) or agent.command[0]
     print("$", " ".join(agent.command), flush=True)
-    try:
-        done = subprocess.run([program, *agent.command[1:]], env=agent.env, cwd=project, capture_output=True,
-                              text=True, errors="replace", timeout=300, stdin=subprocess.DEVNULL)
-        code, output = done.returncode, done.stdout[-3000:] + "\n" + done.stderr[-3000:]
-    except subprocess.TimeoutExpired as late:
-        code, output = "timeout", f"{late.stdout!r}"[-3000:] + f"{late.stderr!r}"[-3000:]
+    if agent.server:
+        with open(temp / "server.log", "w") as log:
+            code = through_server(agent, program, log)
+        output = (temp / "server.log").read_text(errors="replace")[-3000:]
+    else:
+        try:
+            done = subprocess.run([program, *agent.command[1:]], env=agent.env, cwd=project, capture_output=True,
+                                  text=True, errors="replace", timeout=300, stdin=subprocess.DEVNULL)
+            code, output = done.returncode, done.stdout[-3000:] + "\n" + done.stderr[-3000:]
+        except subprocess.TimeoutExpired as late:
+            code, output = "timeout", f"{late.stdout!r}"[-3000:] + f"{late.stderr!r}"[-3000:]
 
     state = project / ".git" / "verprax"
     kept = sorted(p.name for p in state.iterdir()) if state.is_dir() else []
