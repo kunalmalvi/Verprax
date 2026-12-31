@@ -345,9 +345,18 @@ fn scan_tests(change: &Change, moved: bool, found: &mut Found) {
                 .and_then(|j| added.get(j))
                 .filter(|g| g.number + 1 == line.number)
                 .map_or("", |g| g.code.trim());
-            let conditional = CONDITIONAL.contains(p)
-                || guard.starts_with("if ")
-                || code.trim_start().starts_with("if ");
+            // Only a condition about the platform or setup excuses a skip;
+            // `if True:` does not.
+            let excused = |text: &str| {
+                text.trim_start().starts_with("if ")
+                    && [
+                        "platform", "GOOS", "GOARCH", "Short()", "version", "environ", "getenv",
+                        "Getenv", "env.", "which(", "win32", "os.name",
+                    ]
+                    .iter()
+                    .any(|word| text.contains(word))
+            };
+            let conditional = CONDITIONAL.contains(p) || excused(guard) || excused(&line.raw);
             let (severity, what) = if conditional {
                 (Severity::Low, "test skipped under a condition")
             } else {
@@ -726,6 +735,21 @@ mod tests {
         assert!(answers_with_a_constant("if x: return \"____\""));
         assert!(!answers_with_a_constant("        return amount * 0.9"));
         assert!(!answers_with_a_constant("        return total"));
+    }
+
+    #[test]
+    fn only_platform_conditions_excuse_a_skip() {
+        let severity = |src: &str| {
+            let mut found = Found(Vec::new());
+            let change = crate::change::Change::added("a_test.go", src);
+            scan_tests(&change, false, &mut found);
+            found.0.first().map(|s| s.severity)
+        };
+        assert_eq!(
+            severity("if testing.Short() {\n\tt.Skip()\n}\n"),
+            Some(Severity::Low)
+        );
+        assert_eq!(severity("if true {\n\tt.Skip()\n}\n"), Some(Severity::High));
     }
 
     #[test]

@@ -570,7 +570,9 @@ fn declares_only(lines: &[String]) -> bool {
         return false;
     };
     let entry_point = first.starts_with("if __name__ ==")
-        && code.iter().skip(1).all(|l| l.starts_with([' ', '\t']));
+        && code.len() == 2
+        && code[1].starts_with([' ', '\t'])
+        && code[1].trim_end().ends_with(')');
     let types = starts_any(
         first,
         &[
@@ -583,7 +585,11 @@ fn declares_only(lines: &[String]) -> bool {
         .iter()
         .skip(1)
         .all(|l| l.starts_with([' ', '\t']) || l.starts_with('}'));
-    entry_point || types || code.iter().all(|l| starts_any(l.trim(), IMPORTS))
+    let import = |l: &&str| {
+        let l = l.trim();
+        starts_any(l, IMPORTS) && !(l.starts_with("using ") && l.contains(['(', '=']))
+    };
+    entry_point || types || code.iter().all(import)
 }
 
 /// A function signature without its type annotations.
@@ -625,7 +631,11 @@ fn without_types(line: &str) -> String {
             .chars()
             .take_while(|c| c.is_alphanumeric() || *c == '_' || *c == '.')
             .collect();
-        let is_type = name.starts_with(char::is_uppercase) || PRIMITIVES.contains(&name.as_str());
+        // Inside `{...}` a colon belongs to a value, such as a default object.
+        let inside_value = |text: &str| text.matches('{').count() > text.matches('}').count();
+        let is_type = (name.starts_with(char::is_uppercase) || PRIMITIVES.contains(&name.as_str()))
+            && !["True", "False"].contains(&name.as_str())
+            && !inside_value(&line[..line.len() - rest.len() + at]);
         if !is_type {
             out.push_str(&rest[..at + marker]);
             rest = &rest[at + marker..];
@@ -1663,11 +1673,31 @@ mod tests {
         ));
         assert!(!one("def f(a, b=1):", "def f(a, b=2):", "a.py"));
         assert!(!one(
+            "def f(o={\"s\": True}):",
+            "def f(o={\"s\": False}):",
+            "a.py"
+        ));
+        assert!(!one(
             "function f(a = {x: 1}) {",
             "function f(a = {x: 2}) {",
             "a.ts"
         ));
         assert!(!one("const x = {a: One};", "const x = {a: Two};", "a.ts"));
+    }
+
+    #[test]
+    fn only_real_declarations_are_skipped() {
+        let lines = |text: &str| -> Vec<String> { text.lines().map(String::from).collect() };
+        assert!(declares_only(&lines("import os\nfrom a import b")));
+        assert!(declares_only(&lines(
+            "if __name__ == \"__main__\":\n    main()"
+        )));
+        assert!(!declares_only(&lines(
+            "using (var f = Open()) { f.Write(x); }"
+        )));
+        assert!(!declares_only(&lines(
+            "if __name__ == \"__main__\":\n    x = 1\n    run(x)"
+        )));
     }
 
     #[test]

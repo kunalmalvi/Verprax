@@ -47,6 +47,29 @@ impl Change {
     pub fn is_binary(&self) -> bool {
         self.hunks.is_empty()
     }
+
+    /// A newly added test file, for tests of the rules that read changes.
+    #[cfg(test)]
+    pub fn added(path: &str, content: &str) -> Self {
+        Self {
+            entry: Entry {
+                path: path.into(),
+                old_mode: "000000".into(),
+                new_mode: "100644".into(),
+                old_oid: String::new(),
+                new_oid: String::new(),
+            },
+            old: Vec::new(),
+            new: content.into(),
+            hunks: vec![Hunk {
+                old_start: 0,
+                old_len: 0,
+                new_start: 1,
+                new_len: content.lines().count(),
+            }],
+            kinds: vec![Kind::Test],
+        }
+    }
 }
 
 fn indent(line: &[u8]) -> Option<usize> {
