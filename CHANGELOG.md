@@ -1,10 +1,14 @@
 # Changelog
 
-## [Unreleased]
+## [0.5.2] — 2026-12-31
 
 ### Fixed
 - The GitHub Action failed to build in a repository whose `rust-toolchain.toml` pins an older
   Rust, because that pin also chose the compiler for Verprax.
+
+### Changed
+- The README's claims about agent enforcement, dependencies, CI, stale builds and speed now say
+  exactly what the code does, and show a complete pull request workflow.
 
 ## [0.5.1] — 2026-12-31
 

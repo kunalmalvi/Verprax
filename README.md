@@ -405,7 +405,7 @@ jobs:
           fetch-depth: 0          # Verprax needs the base branch
       # Install what your tests need here, as your other workflows do. For example:
       # - run: pip install -r requirements.txt
-      - uses: kunalmalvi/Verprax@v0.5.1
+      - uses: kunalmalvi/Verprax@v0.5.2
         # with:
         #   test-command: pytest -q    # only if the detected command is wrong
 ```
